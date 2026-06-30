@@ -24,7 +24,9 @@ def is_continuation(prev: dict, block: RawTextBlock, page_dims: list[dict]) -> b
         cur_h = page_dims[block["page"]]["h"]
         near_bottom = (last["y"] + last["h"]) > prev_h * 0.82
         near_top = y1 < cur_h * 0.22
-        return near_bottom and near_top
+        same_column = int(last["x"] // 240) == int(x0 // 240)
+        aligned = abs(x0 - last["x"]) < 36
+        return near_bottom and near_top and same_column and aligned
     return False
 
 

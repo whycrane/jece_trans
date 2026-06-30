@@ -39,3 +39,28 @@ def test_group_body_paragraphs_merges_cross_page_continuation():
 
     assert len(items) == 1
     assert items[0]["text"] == "The paragraph continues on the next page."
+
+
+def test_group_body_paragraphs_does_not_merge_cross_page_different_column():
+    blocks = [
+        {"page": 0, "bbox": [72, 760, 300, 780], "text": "The paragraph continues", "size": 10},
+        {"page": 1, "bbox": [360, 60, 520, 80], "text": "Unrelated side column text.", "size": 10},
+    ]
+    pages = [{"w": 595, "h": 842}, {"w": 595, "h": 842}]
+
+    items = group_body_paragraphs(blocks, pages)
+
+    assert [it["text"] for it in items] == ["The paragraph continues", "Unrelated side column text."]
+
+
+def test_group_body_paragraphs_sorts_blocks_by_page_column_and_y():
+    blocks = [
+        {"page": 0, "bbox": [300, 100, 500, 114], "text": "Right column", "size": 10},
+        {"page": 0, "bbox": [72, 120, 220, 134], "text": "Left second.", "size": 10},
+        {"page": 0, "bbox": [72, 80, 220, 94], "text": "Left first.", "size": 10},
+    ]
+    pages = [{"w": 595, "h": 842}]
+
+    items = group_body_paragraphs(blocks, pages)
+
+    assert [it["text"] for it in items] == ["Left first.", "Left second.", "Right column"]
