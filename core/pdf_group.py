@@ -34,9 +34,16 @@ def group_body_paragraphs(blocks: list[RawTextBlock], page_dims: list[dict]) -> 
     items: list[dict] = []
     for block in sorted(blocks, key=block_sort_key):
         rect = rect_of(block["page"], block["bbox"])
-        if items and is_continuation(items[-1], block, page_dims):
+        if items and block["page"] == items[-1]["rects"][-1]["page"] and is_continuation(items[-1], block, page_dims):
             items[-1]["text"] += " " + block["text"]
             items[-1]["rects"].append(rect)
             continue
-        items.append({"type": "text", "text": block["text"], "rects": [rect], "size": block.get("size", 10)})
+        for candidate in reversed(items):
+            if candidate["rects"][-1]["page"] == block["page"] - 1 and is_continuation(candidate, block, page_dims):
+                candidate["text"] += " " + block["text"]
+                candidate["rects"].append(rect)
+                break
+        else:
+            items.append({"type": "text", "text": block["text"], "rects": [rect], "size": block.get("size", 10)})
+            continue
     return items

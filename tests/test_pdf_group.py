@@ -41,6 +41,22 @@ def test_group_body_paragraphs_merges_cross_page_continuation():
     assert items[0]["text"] == "The paragraph continues on the next page."
 
 
+def test_group_body_paragraphs_merges_cross_page_same_right_column_with_left_column_intervening():
+    blocks = [
+        {"page": 0, "bbox": [320, 760, 520, 780], "text": "Right column continues", "size": 10},
+        {"page": 1, "bbox": [72, 60, 220, 80], "text": "Left column starts.", "size": 10},
+        {"page": 1, "bbox": [320, 60, 520, 80], "text": "on the next page.", "size": 10},
+    ]
+    pages = [{"w": 595, "h": 842}, {"w": 595, "h": 842}]
+
+    items = group_body_paragraphs(blocks, pages)
+
+    assert [it["text"] for it in items] == [
+        "Right column continues on the next page.",
+        "Left column starts.",
+    ]
+
+
 def test_group_body_paragraphs_does_not_merge_cross_page_different_column():
     blocks = [
         {"page": 0, "bbox": [72, 760, 300, 780], "text": "The paragraph continues", "size": 10},
