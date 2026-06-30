@@ -493,8 +493,21 @@ def _render_translated_images(src, out_dir, items, page_dims) -> Path:
                         base = _rect_from_item_rect(r)
                         if base is None:
                             continue
-                        box = fitz.Rect(base.x0, base.y1 + 2, base.x1, min(page.rect.height - 2, base.y1 + 70))
-                        _fit_textbox(out_page, box, text, 8, (0, 0, 1), box.y1)
+                        page_bottom = page.rect.y1 - 2
+                        below_top = min(page_bottom, base.y1 + 2)
+                        below_bottom = min(page_bottom, base.y1 + 70)
+                        if below_bottom - below_top >= 12:
+                            box = fitz.Rect(base.x0, below_top, base.x1, below_bottom)
+                        else:
+                            box = fitz.Rect(base.x0 + 2, max(2, page_bottom - 80), base.x1 - 2, page_bottom)
+                        box = fitz.Rect(
+                            max(page.rect.x0, box.x0),
+                            max(page.rect.y0, box.y0),
+                            min(page.rect.x1, box.x1),
+                            min(page.rect.y1, box.y1),
+                        )
+                        if box.width > 2 and box.height > 2:
+                            _fit_textbox(out_page, box, text, 8, (0, 0, 1), box.y1)
                     elif typ == "table":
                         r = it.get("rect")
                         if not isinstance(r, dict) or r.get("page") != pno:

@@ -144,6 +144,8 @@ async def api_document(file: UploadFile = File(...), mode: list[str] = Form(["re
     if ext not in DOC_EXTS:
         raise HTTPException(400, f"支持的格式：{', '.join(sorted(DOC_EXTS))}")
     modes = mode or ["reader"]   # 多选；reader/layout/pure 由 translate_document 按格式归一
+    if ext != ".pdf" and "images" in modes:
+        raise HTTPException(400, "翻译图片仅支持 PDF 文件")
     job_id = jobs.create("document", file.filename or f"input{ext}")
     src = await _save_upload(file, job_id)
 
