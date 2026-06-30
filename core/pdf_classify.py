@@ -1,12 +1,12 @@
 from __future__ import annotations
 
 import re
-from collections import Counter
+from collections import defaultdict
 
 from core.pdf_models import RawTextBlock
 
-TITLE_BLOCK_RE = re.compile(
-    r"\b(DWG|DRAWING|TITLE|REV|SHEET|DRAWN|CHECKED|APPROVED|PROJECT|CLIENT)\b",
+TITLE_BLOCK_STRONG_RE = re.compile(
+    r"\b(DWG|DRAWING|TITLE|DRAWN|CHECKED|APPROVED|PROJECT|CLIENT)\b",
     re.IGNORECASE,
 )
 
@@ -18,7 +18,7 @@ def normalize_artifact_text(text: str) -> str:
 
 
 def looks_like_title_block(text: str) -> bool:
-    return bool(TITLE_BLOCK_RE.search(text or ""))
+    return bool(TITLE_BLOCK_STRONG_RE.search(text or ""))
 
 
 def is_top_or_bottom_band(block: RawTextBlock, page_height: float, band_ratio: float = 0.10) -> bool:
@@ -45,8 +45,15 @@ def mark_repeated_artifacts(
         if is_top_or_bottom_band(block, page_height):
             candidates.append((block, artifact_key(block, page_height)))
 
-    counts = Counter(key for _, key in candidates)
-    repeated_ids = {id(block) for block, key in candidates if counts[key] >= min_pages}
+    pages_by_key: dict[tuple[str, str, int], set[int]] = defaultdict(set)
+    for block, key in candidates:
+        pages_by_key[key].add(block["page"])
+
+    repeated_ids = {
+        id(block)
+        for block, key in candidates
+        if len(pages_by_key[key]) >= min_pages
+    }
 
     body: list[RawTextBlock] = []
     artifacts: list[RawTextBlock] = []

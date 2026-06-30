@@ -40,3 +40,29 @@ def test_mark_repeated_artifacts_preserves_title_block():
 
     assert len(body) == 2
     assert artifacts == []
+
+
+def test_sheet_page_footer_is_filtered_not_preserved_as_title_block():
+    pages = [{"w": 595, "h": 842}, {"w": 595, "h": 842}]
+    blocks = [
+        {"page": 0, "bbox": [72, 812, 200, 824], "text": "Sheet 1 of 2", "size": 9},
+        {"page": 1, "bbox": [72, 812, 200, 824], "text": "Sheet 2 of 2", "size": 9},
+    ]
+
+    body, artifacts = mark_repeated_artifacts(blocks, pages)
+
+    assert body == []
+    assert len(artifacts) == 2
+
+
+def test_repeated_artifacts_require_distinct_pages():
+    pages = [{"w": 595, "h": 842}, {"w": 595, "h": 842}]
+    blocks = [
+        {"page": 0, "bbox": [72, 812, 200, 824], "text": "Page 1 of 2", "size": 9},
+        {"page": 0, "bbox": [72, 812, 200, 824], "text": "Page 1 of 2", "size": 9},
+    ]
+
+    body, artifacts = mark_repeated_artifacts(blocks, pages)
+
+    assert len(body) == 2
+    assert artifacts == []
