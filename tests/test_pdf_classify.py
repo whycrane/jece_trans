@@ -42,6 +42,23 @@ def test_mark_repeated_artifacts_preserves_title_block():
     assert artifacts == []
 
 
+def test_mark_repeated_artifacts_preserves_title_block_neighbor_fields():
+    pages = [{"w": 595, "h": 842}, {"w": 595, "h": 842}]
+    blocks = [
+        {"page": 0, "bbox": [300, 790, 470, 805], "text": "DWG NO A-1 TITLE", "size": 8},
+        {"page": 0, "bbox": [475, 790, 540, 805], "text": "REV 0", "size": 8},
+        {"page": 0, "bbox": [475, 808, 560, 823], "text": "SHEET 1 OF 20", "size": 8},
+        {"page": 1, "bbox": [300, 790, 470, 805], "text": "DWG NO A-2 TITLE", "size": 8},
+        {"page": 1, "bbox": [475, 790, 540, 805], "text": "REV 0", "size": 8},
+        {"page": 1, "bbox": [475, 808, 560, 823], "text": "SHEET 2 OF 20", "size": 8},
+    ]
+
+    body, artifacts = mark_repeated_artifacts(blocks, pages)
+
+    assert [b["text"] for b in body] == [b["text"] for b in blocks]
+    assert artifacts == []
+
+
 def test_sheet_page_footer_is_filtered_not_preserved_as_title_block():
     pages = [{"w": 595, "h": 842}, {"w": 595, "h": 842}]
     blocks = [

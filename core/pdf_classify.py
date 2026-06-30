@@ -34,6 +34,24 @@ def artifact_key(block: RawTextBlock, page_height: float) -> tuple[str, str, int
     return (band, normalize_artifact_text(block["text"]), x_bucket)
 
 
+def _title_context_rect(block: RawTextBlock) -> tuple[float, float, float, float]:
+    x0, y0, x1, y1 = block["bbox"]
+    return (x0 - 220, y0 - 80, x1 + 220, y1 + 80)
+
+
+def _in_title_context(
+    block: RawTextBlock,
+    title_contexts: dict[int, list[tuple[float, float, float, float]]],
+) -> bool:
+    x0, y0, x1, y1 = block["bbox"]
+    cx = (x0 + x1) / 2
+    cy = (y0 + y1) / 2
+    return any(
+        ctx_x0 <= cx <= ctx_x1 and ctx_y0 <= cy <= ctx_y1
+        for ctx_x0, ctx_y0, ctx_x1, ctx_y1 in title_contexts[block["page"]]
+    )
+
+
 def mark_repeated_artifacts(
     blocks: list[RawTextBlock],
     page_dims: list[dict],
@@ -54,11 +72,19 @@ def mark_repeated_artifacts(
         for block, key in candidates
         if len(pages_by_key[key]) >= min_pages
     }
+    title_contexts: dict[int, list[tuple[float, float, float, float]]] = defaultdict(list)
+    for block, _ in candidates:
+        if looks_like_title_block(block["text"]):
+            title_contexts[block["page"]].append(_title_context_rect(block))
 
     body: list[RawTextBlock] = []
     artifacts: list[RawTextBlock] = []
     for block in blocks:
-        if id(block) in repeated_ids and not looks_like_title_block(block["text"]):
+        in_title_context = looks_like_title_block(block["text"]) or _in_title_context(
+            block,
+            title_contexts,
+        )
+        if id(block) in repeated_ids and not in_title_context:
             artifacts.append(block)
         else:
             body.append(block)
