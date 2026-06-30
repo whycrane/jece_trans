@@ -339,13 +339,15 @@ async def _translate_items(items: list[dict], progress) -> None:
             if it.get("text", "").strip():
                 slots.append(("figure", it))
                 units.append(it["text"])
-        else:
+        elif it["type"] == "table":
             it["cells"] = [[{"en": c, "zh": ""} for c in row] for row in it["rows"]]
             for ri, row in enumerate(it["rows"]):
                 for ci, c in enumerate(row):
                     if c.strip():
                         slots.append(("cell", it, ri, ci))
                         units.append(c)
+        else:
+            continue
 
     translations = await translate_segments(units, progress)
     for tr, slot in zip(translations, slots):
@@ -381,11 +383,22 @@ def _build_reader(src, out_dir, items, page_dims, progress=None) -> Path:
         if it["type"] == "table":
             out_items.append({"i": idx, "type": "table", "rect": it["rect"], "rows": it["cells"]})
         elif it["type"] == "figure":
-            # Figure rendering is added by the next task.
-            continue
+            if it.get("text") or it.get("zh"):
+                out_items.append({
+                    "i": idx,
+                    "type": "text",
+                    "rects": [it["rect"]],
+                    "en": it.get("text", ""),
+                    "zh": it.get("zh", ""),
+                })
+            else:
+                # Figure rendering is added by the next task.
+                continue
         else:
             out_items.append({"i": idx, "type": "text", "rects": it["rects"],
                               "en": it["text"], "zh": it.get("zh", "")})
+    if items and not out_items:
+        raise ValueError("该 PDF 只包含图片/图纸，但未能识别出可翻译文字；请在 /admin 配置视觉模型后重试。")
     data = {"filename": Path(src).name, "pages": pages, "items": out_items}
     (rdir / "reader.json").write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
     return rdir
@@ -550,11 +563,14 @@ def _find_tables(page, pno: int) -> list[dict]:
 
 
 def _item_sort_key(it: dict):
-    """阅读顺序：表格按 bbox 顶；文本按首个矩形。"""
-    if it["type"] in {"table", "figure"}:
-        return (it["rect"]["page"], it["rect"]["y"])
-    r = it["rects"][0]
-    return (r["page"], r["y"])
+    """Column-aware reading order for structured reader items."""
+    if it["type"] == "table":
+        r = it["rect"]
+    elif it["type"] == "figure":
+        r = it["rect"]
+    else:
+        r = it["rects"][0]
+    return (r["page"], int(r["x"] // 240), r["y"], r["x"])
 
 
 def _extract_structured_pdf(src: Path) -> tuple[list[dict], list[dict]]:
