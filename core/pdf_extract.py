@@ -42,13 +42,13 @@ def extract_pdf_structure(src: Path) -> tuple[list[RawTextBlock], list[dict], li
                 table_rects.append(region)
 
             page_chars = 0
-            page_has_large_image = False
+            page_has_image = False
             for block in page.get_text("dict")["blocks"]:
                 bbox = list(block["bbox"])
                 if block.get("type") != 0:
+                    page_has_image = True
                     ib = fitz.Rect(bbox)
                     if ib.width >= 80 and ib.height >= 80:
-                        page_has_large_image = True
                         png = page.get_pixmap(matrix=fitz.Matrix(2.0, 2.0), clip=ib).tobytes("png")
                         figures.append({"type": "figure", "rect": rect_of(pno, bbox), "png": png, "text": "", "zh": ""})
                     continue
@@ -63,7 +63,7 @@ def extract_pdf_structure(src: Path) -> tuple[list[RawTextBlock], list[dict], li
                 text_blocks.append({"page": pno, "bbox": bbox, "text": text, "size": spans[0]["size"] if spans else 10.0})
                 page_chars += len(text)
 
-            if page_chars < 20 and page_has_large_image and not any(f["rect"]["page"] == pno for f in figures):
+            if page_chars < 20 and page_has_image and not any(f["rect"]["page"] == pno for f in figures):
                 png = page.get_pixmap(matrix=fitz.Matrix(2.0, 2.0)).tobytes("png")
                 figures.append({"type": "figure", "rect": rect_of(pno, list(page.rect)), "png": png, "text": "", "zh": ""})
         return text_blocks, tables, figures, page_dims
