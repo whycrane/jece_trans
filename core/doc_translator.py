@@ -187,8 +187,7 @@ async def _emit_pdf(src, out_dir, stem, modes: set, progress) -> dict:
     out: dict = {}
     total = 0
     if "reader" in modes:
-        items, page_dims, ocr_targets = await asyncio.to_thread(_extract_pdf_paras, src)
-        await _ocr_into_items(items, ocr_targets, progress)   # 图片英文 OCR
+        items, page_dims = await asyncio.to_thread(_extract_structured_pdf, src)
         await _vlm_read_tables(items, progress)               # 表格区域 VLM 读准网格
         if not items:
             raise ValueError(
@@ -318,22 +317,41 @@ def _build_viewer(src, out_dir, texts, blocks, translations, progress=None) -> P
 
 
 async def _translate_items(items: list[dict], progress) -> None:
-    """把 items 摊平成翻译单元（text→整段；table→每个非空单元格），一次翻译后回填。
-    text item 得 it['zh']；table item 得 it['cells']=[[{en,zh}]]（空格不译）。"""
+    """Translate structured PDF items: paragraphs, table cells, and figure OCR text."""
+    cfg = config_store.get()
+    figures = [it for it in items if it["type"] == "figure" and it.get("png")]
+    for idx, it in enumerate(figures):
+        if cfg.get("vision_model") or cfg.get("use_mock"):
+            async with global_sem():
+                try:
+                    it["text"] = (await llm.vision_extract(it["png"], cfg)).strip()
+                except Exception:
+                    it["text"] = ""
+        await _report(progress, "识别图片文字…", idx + 1, len(figures))
+
     units: list[str] = []
     slots: list[tuple] = []
     for it in items:
         if it["type"] == "text":
-            slots.append(("text", it)); units.append(it["text"])
+            slots.append(("text", it))
+            units.append(it["text"])
+        elif it["type"] == "figure":
+            if it.get("text", "").strip():
+                slots.append(("figure", it))
+                units.append(it["text"])
         else:
             it["cells"] = [[{"en": c, "zh": ""} for c in row] for row in it["rows"]]
             for ri, row in enumerate(it["rows"]):
                 for ci, c in enumerate(row):
                     if c.strip():
-                        slots.append(("cell", it, ri, ci)); units.append(c)
+                        slots.append(("cell", it, ri, ci))
+                        units.append(c)
+
     translations = await translate_segments(units, progress)
     for tr, slot in zip(translations, slots):
         if slot[0] == "text":
+            slot[1]["zh"] = tr
+        elif slot[0] == "figure":
             slot[1]["zh"] = tr
         else:
             _, it, ri, ci = slot
