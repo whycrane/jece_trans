@@ -453,6 +453,18 @@ def _render_translated_images(src, out_dir, items, page_dims) -> Path:
                         r = it["rect"]
                         box = fitz.Rect(r["x"], r["y"] + r["h"] + 2, r["x"] + r["w"], min(page.rect.height - 2, r["y"] + r["h"] + 70))
                         _fit_textbox(out_page, box, it["zh"], 8, (0, 0, 1), box.y1)
+                    elif it["type"] == "table" and it["rect"]["page"] == pno:
+                        lines = []
+                        for row in it.get("cells", []):
+                            vals = [(c.get("zh") or c.get("en") or "").strip() for c in row]
+                            vals = [v for v in vals if v]
+                            if vals:
+                                lines.append(" | ".join(vals))
+                        text = "\n".join(lines)
+                        if text:
+                            r = it["rect"]
+                            box = fitz.Rect(r["x"], r["y"], r["x"] + r["w"], min(page.rect.height - 2, r["y"] + r["h"] + 80))
+                            _fit_textbox(out_page, box, text, 7, (0, 0, 1), box.y1)
                 png_name = f"page-{pno + 1}.png"
                 out_page.get_pixmap(matrix=mat).save(idir / png_name)
             finally:
