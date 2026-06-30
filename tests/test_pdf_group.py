@@ -14,3 +14,28 @@ def test_group_body_paragraphs_merges_wrapped_lines():
     assert items[0]["type"] == "text"
     assert items[0]["text"] == "This sentence continues onto the next visual line."
     assert len(items[0]["rects"]) == 2
+
+
+def test_group_body_paragraphs_does_not_merge_after_period():
+    blocks = [
+        {"page": 0, "bbox": [72, 100, 300, 114], "text": "First sentence.", "size": 10},
+        {"page": 0, "bbox": [72, 116, 310, 130], "text": "Second sentence.", "size": 10},
+    ]
+    pages = [{"w": 595, "h": 842}]
+
+    items = group_body_paragraphs(blocks, pages)
+
+    assert [it["text"] for it in items] == ["First sentence.", "Second sentence."]
+
+
+def test_group_body_paragraphs_merges_cross_page_continuation():
+    blocks = [
+        {"page": 0, "bbox": [72, 760, 300, 780], "text": "The paragraph continues", "size": 10},
+        {"page": 1, "bbox": [72, 60, 300, 80], "text": "on the next page.", "size": 10},
+    ]
+    pages = [{"w": 595, "h": 842}, {"w": 595, "h": 842}]
+
+    items = group_body_paragraphs(blocks, pages)
+
+    assert len(items) == 1
+    assert items[0]["text"] == "The paragraph continues on the next page."
