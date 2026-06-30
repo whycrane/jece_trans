@@ -1,0 +1,94 @@
+/* 可重排双语阅读器：左原版式、右重排中文 */
+body.reader { height: 100vh; overflow: hidden; display: flex; flex-direction: column; }
+
+/* 顶栏沿用 viewer 同款（class 复用 .vtop/.vback/.vtitle/.vtools/.vsync/.vzoom/.vhint/.vlabel 见 viewer.css？这里独立定义） */
+.vtop {
+  display: flex; align-items: center; gap: 16px; padding: 12px 20px;
+  border-bottom: 1px solid var(--border); background: var(--sidebar-bg); backdrop-filter: var(--blur);
+}
+.vback { text-decoration: none; color: var(--muted); font-size: 14px; }
+.vback:hover { color: var(--ink); }
+.vtitle { font-size: 15px; font-weight: 600; color: var(--ink); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.vtitle span { color: var(--faint); font-weight: 400; }
+.vtools { margin-left: auto; display: flex; align-items: center; gap: 10px; }
+.vsync { font-size: 13px; color: var(--muted); display: flex; align-items: center; gap: 6px; cursor: pointer; }
+.vsync input { accent-color: var(--g2); }
+.vzoom { display: flex; align-items: center; gap: 6px; }
+.vzoom #zoomVal { font-size: 12.5px; color: var(--muted); min-width: 42px; text-align: center; }
+.vzoom .icon-btn { width: 26px; height: 26px; font-size: 15px; }
+#expMd, #expTxt { width: auto; padding: 0 9px; font-size: 12px; gap: 0; }
+
+.vhint { font-size: 12.5px; color: var(--muted); padding: 8px 20px; background: var(--accent-soft); border-bottom: 1px solid var(--border); }
+.vhint b { color: var(--accent-ink); }
+
+.rpanes { flex: 1; min-height: 0; display: flex; }
+.rpane { flex: 1; min-width: 0; overflow: auto; position: relative; }
+.rpane.left { border-right: 1px solid var(--border); background: var(--surface-2); --page-w: 100%; }
+.vlabel {
+  position: sticky; top: 0; z-index: 5; padding: 7px 16px; font-size: 12px; font-weight: 600;
+  color: var(--muted); background: var(--surface); border-bottom: 1px solid var(--border); backdrop-filter: var(--blur);
+}
+.vlabel.zh { color: var(--accent-ink); }
+
+/* 左：原文页图 + 段落热区 */
+.rpages { padding: 18px; display: flex; flex-direction: column; align-items: center; gap: 18px; }
+.rpage {
+  position: relative; width: var(--page-w); max-width: 880px; line-height: 0;
+  box-shadow: var(--shadow-card); border-radius: 6px; overflow: hidden; background: #fff;
+}
+.rpage img { width: 100%; height: auto; display: block; user-select: none; }
+.rzone { position: absolute; border-radius: 3px; cursor: pointer; transition: background .1s, box-shadow .1s; }
+.rzone:hover, .rzone.hl { background: rgba(99, 102, 241, .20); box-shadow: 0 0 0 1.5px var(--g2); }
+
+/* 右：重排双语正文流 */
+.rflow { padding: 26px clamp(20px, 4vw, 56px); max-width: 820px; margin: 0 auto; }
+.rp {
+  padding: 12px 14px; border-radius: 10px; cursor: pointer; margin-bottom: 6px;
+  border: 1px solid transparent; transition: background .12s, border-color .12s;
+}
+.rp:hover, .rp.hl { background: var(--accent-soft); border-color: var(--accent-line); }
+.rp.jump { animation: rflash 1s ease; }
+@keyframes rflash { 0%,100% { background: var(--accent-soft); } 35% { background: rgba(139,92,246,.28); } }
+.rp .zh { font-size: 16px; line-height: 1.85; color: var(--ink); }
+.rp .en { margin-top: 7px; font-size: 13px; line-height: 1.6; color: var(--faint); }
+body.hide-en .en { display: none; }
+
+/* 表格：还原网格 */
+.rtable {
+  border-collapse: collapse; width: 100%; margin: 6px 0 14px; font-size: 14px;
+  border: 1px solid var(--border-strong); border-radius: 8px; cursor: pointer;
+}
+.rtable.hl { box-shadow: 0 0 0 2px var(--g2); }
+.rtable.jump { animation: rflash 1s ease; }
+.rtable td {
+  border: 1px solid var(--border); padding: 7px 10px; vertical-align: top;
+}
+.rtable tr:first-child td { background: var(--surface-2); font-weight: 600; }
+.rtable .zh { color: var(--ink); line-height: 1.5; }
+.rtable .en { margin-top: 3px; font-size: 11.5px; color: var(--faint); line-height: 1.35; }
+
+.rfigure {
+  margin: 0 0 18px;
+  padding: 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--card);
+}
+
+.rfigure img {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  margin-bottom: 10px;
+}
+
+.rfigure figcaption {
+  display: grid;
+  gap: 6px;
+}
+
+@media (max-width: 760px) {
+  .rpanes { flex-direction: column; }
+  .rpane.left { border-right: 0; border-bottom: 1px solid var(--border); }
+  .vhint { display: none; }
+}
