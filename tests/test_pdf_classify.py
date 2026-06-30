@@ -9,3 +9,7 @@ def test_normalize_artifact_text_removes_page_numbers():
 def test_title_block_keywords_are_preserved():
     assert looks_like_title_block("DWG NO. 123 REV 0 TITLE PIPING PLAN")
     assert looks_like_title_block("DRAWN CHECKED APPROVED SHEET 1")
+
+
+def test_plain_body_text_is_not_title_block():
+    assert not looks_like_title_block("Normal operating instructions for the pump.")
