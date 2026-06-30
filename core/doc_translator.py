@@ -384,17 +384,27 @@ def _build_reader(src, out_dir, items, page_dims, progress=None) -> Path:
         if it["type"] == "table":
             out_items.append({"i": idx, "type": "table", "rect": it["rect"], "rows": it["cells"]})
         elif it["type"] == "figure":
-            figure_no += 1
-            img_name = f"fig{figure_no}.png"
-            (rdir / img_name).write_bytes(it.get("png", b""))
-            out_items.append({
-                "i": idx,
-                "type": "figure",
-                "rect": it["rect"],
-                "img": img_name,
-                "en": it.get("text", ""),
-                "zh": it.get("zh", ""),
-            })
+            png = it.get("png")
+            if png:
+                figure_no += 1
+                img_name = f"fig{figure_no}.png"
+                (rdir / img_name).write_bytes(png)
+                out_items.append({
+                    "i": idx,
+                    "type": "figure",
+                    "rect": it["rect"],
+                    "img": img_name,
+                    "en": it.get("text", ""),
+                    "zh": it.get("zh", ""),
+                })
+            elif it.get("text") or it.get("zh"):
+                out_items.append({
+                    "i": idx,
+                    "type": "text",
+                    "rects": [it["rect"]],
+                    "en": it.get("text", ""),
+                    "zh": it.get("zh", ""),
+                })
         else:
             out_items.append({"i": idx, "type": "text", "rects": it["rects"],
                               "en": it["text"], "zh": it.get("zh", "")})
