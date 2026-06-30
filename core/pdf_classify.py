@@ -5,7 +5,7 @@ from collections import defaultdict
 
 from core.pdf_models import RawTextBlock
 
-TITLE_BLOCK_STRONG_RE = re.compile(
+TITLE_BLOCK_RE = re.compile(
     r"\b(DWG|DRAWING|TITLE|DRAWN|CHECKED|APPROVED|PROJECT|CLIENT)\b",
     re.IGNORECASE,
 )
@@ -18,7 +18,7 @@ def normalize_artifact_text(text: str) -> str:
 
 
 def looks_like_title_block(text: str) -> bool:
-    return bool(TITLE_BLOCK_STRONG_RE.search(text or ""))
+    return bool(TITLE_BLOCK_RE.search(text or ""))
 
 
 def is_top_or_bottom_band(block: RawTextBlock, page_height: float, band_ratio: float = 0.10) -> bool:
