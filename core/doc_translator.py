@@ -380,6 +380,9 @@ def _build_reader(src, out_dir, items, page_dims, progress=None) -> Path:
     for idx, it in enumerate(items):
         if it["type"] == "table":
             out_items.append({"i": idx, "type": "table", "rect": it["rect"], "rows": it["cells"]})
+        elif it["type"] == "figure":
+            # Figure rendering is added by the next task.
+            continue
         else:
             out_items.append({"i": idx, "type": "text", "rects": it["rects"],
                               "en": it["text"], "zh": it.get("zh", "")})
