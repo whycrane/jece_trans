@@ -1,0 +1,34 @@
+{% extends "base.html" %}
+{% block title %}文档翻译 · JCEC 工译{% endblock %}
+{% block content %}
+<div class="content-head">
+  <h1>文档翻译</h1>
+  <p>支持 docx / pdf / txt / md，下面三种产出<b>可多选</b>。文字多的文档建议用<b>对照阅读</b>（整段翻译、中文重排、不挤不叠）；图纸/版式重要的用<b>原版式对照</b>。</p>
+</div>
+<div class="wrap">
+  <section class="card" data-kind="document">
+    <label class="drop">
+      <span class="up-ic">⬆</span>
+      <span class="drop-text">点击选择，或把文档拖到这里</span>
+      <span class="hint">支持 docx / pdf / txt / md</span>
+      <input type="file" accept=".docx,.pdf,.txt,.md" />
+    </label>
+    <div class="fname"></div>
+    <div class="modes">
+      <label><input type="checkbox" name="mode" value="reader" checked> <span class="mt">📖 对照阅读<small>整段翻译·中文重排</small></span></label>
+      <label><input type="checkbox" name="mode" value="layout"> <span class="mt">🖼 原版式对照<small>版式不变·并排</small></span></label>
+      <label><input type="checkbox" name="mode" value="pure"> <span class="mt">📄 纯中文<small>就地替换原文</small></span></label>
+      <label><input type="checkbox" name="mode" value="images"> <span class="mt">🖼 翻译图片<small>按页PNG·中文覆盖</small></span></label>
+    </div>
+    <button type="button" class="btn" disabled>开始翻译</button>
+    {% include "_progress.html" %}
+    <div class="dl"></div>
+  </section>
+
+  <div class="recent" id="recent" data-kind="document" style="display:none">
+    <h3>最近任务（本机记录，重启服务后旧链接可能失效）</h3>
+    <ul></ul>
+  </div>
+</div>
+{% endblock %}
+{% block scripts %}<script src="/static/app.js"></script>{% endblock %}

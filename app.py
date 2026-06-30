@@ -1,0 +1,344 @@
+"""FastAPI 入口：
+- 普通用户：Excel / 文档 上传 -> 后台异步翻译 -> 进度查询 -> 下载（无需登录）。
+- 管理员：/admin 密码登录后配置大模型（base_url/api_key/model/mock 等），运行时生效。
+"""
+from __future__ import annotations
+
+import asyncio
+import hmac
+import json
+import logging
+import shutil
+import time
+from pathlib import Path
+
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
+from fastapi.staticfiles import StaticFiles
+from fastapi.templating import Jinja2Templates
+from starlette.middleware.sessions import SessionMiddleware
+
+import config_store
+import jobs
+from config import BASE_DIR, OUTPUT_DIR, UPLOAD_DIR, settings
+from core.doc_translator import SUPPORTED as DOC_EXTS
+from core.doc_translator import translate_document
+from core.excel_translator import translate_excel
+from core.llm_client import llm
+
+MASK = "********"
+
+app = FastAPI(title="PID 翻译工具")
+app.add_middleware(SessionMiddleware, secret_key=settings.session_secret)
+
+# 安全：部署前若仍用默认管理员密码/会话密钥，醒目告警，防止管理页裸奔上线
+if settings.admin_password == "admin" or settings.session_secret == "change-me-please":
+    logging.getLogger("uvicorn.error").warning(
+        "⚠️  检测到默认 ADMIN_PASSWORD 或 SESSION_SECRET！"
+        "请在 .env 中改成自己的值再部署，否则管理员配置页可被任意访问。"
+    )
+app.mount("/static", StaticFiles(directory=BASE_DIR / "web" / "static"), name="static")
+templates = Jinja2Templates(directory=BASE_DIR / "web" / "templates")
+
+# 持有后台翻译任务的强引用，防止 asyncio 提前回收
+_bg_tasks: set = set()
+# job_id -> 翻译任务，供「停止」接口取消
+_tasks: dict[str, asyncio.Task] = {}
+
+
+def _spawn(coro, job_id: str | None = None) -> None:
+    task = asyncio.create_task(coro)
+    _bg_tasks.add(task)
+    task.add_done_callback(_bg_tasks.discard)
+    if job_id:
+        _tasks[job_id] = task
+        task.add_done_callback(lambda _t, jid=job_id: _tasks.pop(jid, None))
+
+
+# 定期清理过期的上传/产出，防止磁盘无限增长
+def _clean_old() -> None:
+    cutoff = time.time() - settings.clean_retention_hours * 3600
+    for base in (UPLOAD_DIR, OUTPUT_DIR):
+        for p in base.iterdir():
+            try:
+                if p.stat().st_mtime >= cutoff:
+                    continue
+                if p.is_dir():
+                    shutil.rmtree(p, ignore_errors=True)
+                else:
+                    p.unlink()
+            except OSError:
+                pass
+
+
+async def _cleanup_loop() -> None:
+    while True:
+        await asyncio.to_thread(_clean_old)
+        await asyncio.sleep(3600)  # 每小时扫一次
+
+
+@app.on_event("startup")
+async def _start_cleanup() -> None:
+    _spawn(_cleanup_loop())
+
+
+# ===================== 普通用户：翻译 =====================
+def _page_ctx(active: str) -> dict:
+    cfg = config_store.get()
+    return {"mock": cfg["use_mock"], "model": cfg["model"], "active": active}
+
+
+@app.get("/", response_class=HTMLResponse)
+async def index():
+    return RedirectResponse("/excel", status_code=307)
+
+
+@app.get("/excel", response_class=HTMLResponse)
+async def excel_page(request: Request):
+    return templates.TemplateResponse(request, "excel.html", _page_ctx("excel"))
+
+
+@app.get("/document", response_class=HTMLResponse)
+async def document_page(request: Request):
+    return templates.TemplateResponse(request, "document.html", _page_ctx("document"))
+
+
+async def _save_upload(upload: UploadFile, job_id: str) -> Path:
+    data = await upload.read()
+    max_bytes = settings.max_upload_mb * 1024 * 1024
+    if len(data) > max_bytes:
+        raise HTTPException(413, f"文件超过 {settings.max_upload_mb} MB 上限，请压缩或分批上传。")
+    ext = Path(upload.filename or "").suffix.lower()
+    dst = UPLOAD_DIR / f"{job_id}{ext}"
+    await asyncio.to_thread(dst.write_bytes, data)
+    return dst
+
+
+@app.post("/api/excel")
+async def api_excel(file: UploadFile = File(...)):
+    if not (file.filename or "").lower().endswith((".xlsx", ".xlsm")):
+        raise HTTPException(400, "请上传 .xlsx 文件")
+    job_id = jobs.create("excel", file.filename or "input.xlsx")
+    src = await _save_upload(file, job_id)
+    out = OUTPUT_DIR / f"{job_id}_{Path(file.filename).stem}_translated.xlsx"
+
+    async def run():
+        try:
+            stats = await translate_excel(
+                src, out, progress=lambda s, d, t: jobs.set_progress(job_id, s, d, t)
+            )
+            jobs.finish(job_id, {"result": out}, stats)
+        except asyncio.CancelledError:
+            jobs.mark_cancelled(job_id)
+            raise
+        except Exception as err:  # noqa: BLE001
+            jobs.fail(job_id, str(err))
+
+    _spawn(run(), job_id)
+    return {"job_id": job_id}
+
+
+@app.post("/api/document")
+async def api_document(file: UploadFile = File(...), mode: list[str] = Form(["reader"])):
+    ext = Path(file.filename or "").suffix.lower()
+    if ext not in DOC_EXTS:
+        raise HTTPException(400, f"支持的格式：{', '.join(sorted(DOC_EXTS))}")
+    modes = mode or ["reader"]   # 多选；reader/layout/pure 由 translate_document 按格式归一
+    job_id = jobs.create("document", file.filename or f"input{ext}")
+    src = await _save_upload(file, job_id)
+
+    async def run():
+        try:
+            out = await translate_document(
+                src, OUTPUT_DIR / job_id, modes=modes,
+                progress=lambda s, d, t: jobs.set_progress(job_id, s, d, t),
+            )
+            total = out.pop("total", 0)
+            jobs.finish(job_id, out, {"total": total})
+        except asyncio.CancelledError:
+            jobs.mark_cancelled(job_id)
+            raise
+        except Exception as err:  # noqa: BLE001
+            jobs.fail(job_id, str(err))
+
+    _spawn(run(), job_id)
+    return {"job_id": job_id}
+
+
+@app.get("/api/jobs/{job_id}")
+async def api_job(job_id: str):
+    view = jobs.public_view(job_id)
+    if not view:
+        raise HTTPException(404, "任务不存在")
+    return JSONResponse(view)
+
+
+@app.post("/api/jobs/{job_id}/cancel")
+async def api_job_cancel(job_id: str):
+    job = jobs.get(job_id)
+    if not job:
+        raise HTTPException(404, "任务不存在")
+    if job["status"] == "running":
+        task = _tasks.get(job_id)
+        if task:
+            task.cancel()
+        jobs.mark_cancelled(job_id)
+    return JSONResponse(jobs.public_view(job_id))
+
+
+@app.get("/api/download/{job_id}/{variant}")
+async def api_download(job_id: str, variant: str):
+    path = jobs.output_path(job_id, variant)
+    if not path or not path.exists() or path.is_dir():
+        raise HTTPException(404, "结果不存在")
+    job = jobs.get(job_id)
+    base = Path(job["filename"]).stem if job else "result"
+    suffix = {"result": "_译文", "pure": "_中文", "bilingual": "_中英对照", "images": "_翻译图片"}.get(variant, "")
+    return FileResponse(path, filename=f"{base}{suffix}{path.suffix}")
+
+
+# ---- 交互式中英对照查看 ----
+def _viewer_dir(job_id: str) -> Path:
+    vdir = jobs.output_path(job_id, "viewer")
+    if not vdir or not Path(vdir).is_dir():
+        raise HTTPException(404, "对照视图不存在或已过期（服务重启后旧任务会失效）")
+    return Path(vdir)
+
+
+@app.get("/view/{job_id}", response_class=HTMLResponse)
+async def view_page(request: Request, job_id: str):
+    _viewer_dir(job_id)
+    job = jobs.get(job_id)
+    name = Path(job["filename"]).name if job else "对照"
+    return templates.TemplateResponse(request, "viewer.html", {"job_id": job_id, "filename": name})
+
+
+@app.get("/api/view/{job_id}/data")
+async def view_data(job_id: str):
+    p = _viewer_dir(job_id) / "data.json"
+    if not p.exists():
+        raise HTTPException(404, "数据不存在")
+    return JSONResponse(json.loads(p.read_text(encoding="utf-8")))
+
+
+@app.get("/api/view/{job_id}/img/{name}")
+async def view_img(job_id: str, name: str):
+    if "/" in name or "\\" in name or ".." in name or not name.endswith(".png"):
+        raise HTTPException(400, "非法文件名")
+    p = _viewer_dir(job_id) / name
+    if not p.exists():
+        raise HTTPException(404, "图片不存在")
+    return FileResponse(p)
+
+
+# ---- 可重排双语阅读器 ----
+def _reader_dir(job_id: str) -> Path:
+    rdir = jobs.output_path(job_id, "reader")
+    if not rdir or not Path(rdir).is_dir():
+        raise HTTPException(404, "阅读视图不存在或已过期（服务重启后旧任务会失效）")
+    return Path(rdir)
+
+
+@app.get("/read/{job_id}", response_class=HTMLResponse)
+async def read_page(request: Request, job_id: str):
+    _reader_dir(job_id)
+    job = jobs.get(job_id)
+    name = Path(job["filename"]).name if job else "对照"
+    return templates.TemplateResponse(request, "reader.html", {"job_id": job_id, "filename": name})
+
+
+@app.get("/api/read/{job_id}/data")
+async def read_data(job_id: str):
+    p = _reader_dir(job_id) / "reader.json"
+    if not p.exists():
+        raise HTTPException(404, "数据不存在")
+    return JSONResponse(json.loads(p.read_text(encoding="utf-8")))
+
+
+@app.get("/api/read/{job_id}/img/{name}")
+async def read_img(job_id: str, name: str):
+    if "/" in name or "\\" in name or ".." in name or not name.endswith(".png"):
+        raise HTTPException(400, "非法文件名")
+    p = _reader_dir(job_id) / name
+    if not p.exists():
+        raise HTTPException(404, "图片不存在")
+    return FileResponse(p)
+
+
+# ===================== 管理员：配置 =====================
+def require_admin(request: Request) -> None:
+    if not request.session.get("admin"):
+        raise HTTPException(401, "需要管理员登录")
+
+
+def _masked(cfg: dict) -> dict:
+    out = dict(cfg)
+    out["api_key"] = MASK if cfg.get("api_key") else ""
+    return out
+
+
+def _resolve(body: dict) -> dict:
+    """用表单值覆盖已存配置；api_key 为空/掩码则沿用已存值。"""
+    cfg = config_store.get()
+    for k in ("base_url", "model", "vision_model", "temperature", "json_mode", "use_mock"):
+        if k in body and body[k] is not None:
+            cfg[k] = body[k]
+    ak = body.get("api_key")
+    if ak and ak != MASK:
+        cfg["api_key"] = ak
+    return cfg
+
+
+@app.get("/admin", response_class=HTMLResponse)
+async def admin_page(request: Request):
+    return templates.TemplateResponse(
+        request, "admin.html",
+        {"logged_in": bool(request.session.get("admin")), **_page_ctx("admin")},
+    )
+
+
+@app.post("/admin/login")
+async def admin_login(request: Request, password: str = Form(...)):
+    if hmac.compare_digest(password, settings.admin_password):
+        request.session["admin"] = True
+        return RedirectResponse("/admin", status_code=303)
+    return templates.TemplateResponse(
+        request, "admin.html",
+        {"logged_in": False, "error": "密码错误", **_page_ctx("admin")},
+        status_code=401,
+    )
+
+
+@app.post("/admin/logout")
+async def admin_logout(request: Request):
+    request.session.clear()
+    return RedirectResponse("/admin", status_code=303)
+
+
+@app.get("/api/admin/config", dependencies=[Depends(require_admin)])
+async def admin_get_config():
+    return _masked(config_store.get())
+
+
+@app.post("/api/admin/config", dependencies=[Depends(require_admin)])
+async def admin_save_config(body: dict):
+    saved = config_store.save(_resolve(body))
+    return _masked(saved)
+
+
+@app.post("/api/admin/models", dependencies=[Depends(require_admin)])
+async def admin_list_models(body: dict):
+    try:
+        return {"models": await llm.list_models(_resolve(body))}
+    except Exception as err:  # noqa: BLE001
+        raise HTTPException(502, f"获取模型列表失败：{err}")
+
+
+@app.post("/api/admin/test", dependencies=[Depends(require_admin)])
+async def admin_test(body: dict):
+    cfg = _resolve(body)
+    try:
+        out = await llm.translate_text("Centrifugal pump and control valve.", cfg=cfg)
+        return {"ok": True, "sample": out}
+    except Exception as err:  # noqa: BLE001
+        return {"ok": False, "error": str(err)}

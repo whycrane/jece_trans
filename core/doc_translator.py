@@ -116,7 +116,7 @@ async def translate_document(
     src: Path, out_dir: Path, modes=("reader",), progress: ProgressCb | None = None
 ) -> dict:
     """modes：可多选的产出集合。
-    - PDF：reader（重排双语阅读，默认）| layout（固定版面对照）| pure（纯中文）。
+    - PDF：reader（重排双语阅读）| layout（固定版面对照）| pure（纯中文）| images（翻译页 PNG）。
     - docx/txt/md：pure（纯中文）| 其它一律视作双语对照（逐段堆叠）。
     返回 {variant: path/dir, 'total': n}。"""
     ext = src.suffix.lower()
@@ -128,7 +128,7 @@ async def translate_document(
 
     await _report(progress, "解析文档…", 0, 0)
     if ext == ".pdf":
-        mset &= {"reader", "layout", "pure"}
+        mset &= {"reader", "layout", "pure", "images"}
         return await _emit_pdf(src, out_dir, stem, mset or {"reader"}, progress)
     # docx / txt / md：pure 出纯中文，reader/layout 一律出逐段堆叠双语
     want_pure = "pure" in mset
@@ -179,8 +179,9 @@ def _build_docx_inplace(src, path, translations, bilingual: bool) -> None:
 
 
 async def _emit_pdf(src, out_dir, stem, modes: set, progress) -> dict:
-    """按所选 modes（可多选）产出。reader 用段落级；layout/pure 共用一次块级翻译。
+    """按所选 modes（可多选）产出。reader/images 用段落级；layout/pure 共用一次块级翻译。
     - reader：段落级整段翻译 -> 可重排双语阅读资源；
+    - images：段落级整段翻译 -> 按页 PNG，蓝色中文覆盖；
     - layout：块级 -> 固定版面图像查看器 + 并排对照 PDF；
     - pure：块级 -> 纯中文就地版 PDF。
     """
@@ -196,6 +197,20 @@ async def _emit_pdf(src, out_dir, stem, modes: set, progress) -> dict:
         await _translate_items(items, progress)   # 段落整段 + 表格逐格，走文本模型 + 术语库
         out["reader"] = await asyncio.to_thread(_build_reader, src, out_dir, items, page_dims, progress)
         total = len(items)
+        if "images" in modes:
+            await _report(progress, "生成翻译图片…", 0, 0)
+            out["images"] = await asyncio.to_thread(_render_translated_images, src, out_dir, items, page_dims)
+    if "images" in modes and "reader" not in modes:
+        items, page_dims = await asyncio.to_thread(_extract_structured_pdf, src)
+        await _vlm_read_tables(items, progress)
+        if not items:
+            raise ValueError(
+                "该 PDF 看起来是扫描/图片型，但未配置视觉模型（请到 /admin 设「视觉模型」），或图中无可识别英文。"
+            )
+        await _translate_items(items, progress)
+        await _report(progress, "生成翻译图片…", 0, 0)
+        out["images"] = await asyncio.to_thread(_render_translated_images, src, out_dir, items, page_dims)
+        total = total or len(items)
     if modes & {"layout", "pure"}:
         texts, blocks = await asyncio.to_thread(_extract_pdf, src)
         btrans = await translate_segments(texts, progress)   # layout 与 pure 共用这次翻译
@@ -413,6 +428,43 @@ def _build_reader(src, out_dir, items, page_dims, progress=None) -> Path:
     data = {"filename": Path(src).name, "pages": pages, "items": out_items}
     (rdir / "reader.json").write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
     return rdir
+
+
+def _render_translated_images(src, out_dir, items, page_dims) -> Path:
+    import zipfile
+
+    idir = out_dir / "translated_images"
+    idir.mkdir(parents=True, exist_ok=True)
+    pdf = fitz.open(src)
+    mat = fitz.Matrix(2.0, 2.0)
+    try:
+        for pno, page in enumerate(pdf):
+            pix = page.get_pixmap(matrix=mat)
+            img_pdf = fitz.open()
+            try:
+                out_page = img_pdf.new_page(width=page.rect.width, height=page.rect.height)
+                out_page.insert_image(page.rect, pixmap=pix)
+                for it in items:
+                    if it["type"] == "text":
+                        for r in it.get("rects", []):
+                            if r["page"] == pno and it.get("zh"):
+                                _fit_textbox(out_page, fitz.Rect(r["x"], r["y"], r["x"] + r["w"], r["y"] + r["h"] + 40), it["zh"], 9, (0, 0, 1), r["y"] + r["h"] + 40)
+                    elif it["type"] == "figure" and it["rect"]["page"] == pno and it.get("zh"):
+                        r = it["rect"]
+                        box = fitz.Rect(r["x"], r["y"] + r["h"] + 2, r["x"] + r["w"], min(page.rect.height - 2, r["y"] + r["h"] + 70))
+                        _fit_textbox(out_page, box, it["zh"], 8, (0, 0, 1), box.y1)
+                png_name = f"page-{pno + 1}.png"
+                out_page.get_pixmap(matrix=mat).save(idir / png_name)
+            finally:
+                img_pdf.close()
+    finally:
+        pdf.close()
+
+    zpath = out_dir / "translated_images.zip"
+    with zipfile.ZipFile(zpath, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for p in sorted(idir.glob("*.png")):
+            zf.write(p, arcname=p.name)
+    return zpath
 
 
 _MIN_FONT = 5.0   # 可读下限（密集处难免偏小，查看器可悬停/缩放看清）
