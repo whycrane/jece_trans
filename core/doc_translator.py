@@ -195,6 +195,10 @@ async def _emit_pdf(src, out_dir, stem, modes: set, progress) -> dict:
                 "该 PDF 看起来是扫描/图片型，但未配置视觉模型（请到 /admin 设「视觉模型」），或图中无可识别英文。"
             )
         await _translate_items(items, progress)   # 段落整段 + 表格逐格，走文本模型 + 术语库
+        if not _has_translatable_item_text(items):
+            raise ValueError(
+                "该 PDF 只包含图片/图纸，但未能识别出可翻译文字；请在 /admin 配置视觉模型后重试。"
+            )
         out["reader"] = await asyncio.to_thread(_build_reader, src, out_dir, items, page_dims, progress)
         total = len(items)
         if "images" in modes:
@@ -208,6 +212,10 @@ async def _emit_pdf(src, out_dir, stem, modes: set, progress) -> dict:
                 "该 PDF 看起来是扫描/图片型，但未配置视觉模型（请到 /admin 设「视觉模型」），或图中无可识别英文。"
             )
         await _translate_items(items, progress)
+        if not _has_translatable_item_text(items):
+            raise ValueError(
+                "该 PDF 只包含图片/图纸，但未能识别出可翻译文字；请在 /admin 配置视觉模型后重试。"
+            )
         await _report(progress, "生成翻译图片…", 0, 0)
         out["images"] = await asyncio.to_thread(_render_translated_images, src, out_dir, items, page_dims)
         total = total or len(items)
@@ -373,6 +381,25 @@ async def _translate_items(items: list[dict], progress) -> None:
         else:
             _, it, ri, ci = slot
             it["cells"][ri][ci]["zh"] = tr
+
+
+def _has_translatable_item_text(items: list[dict]) -> bool:
+    """True when structured items contain recognized text that can appear as translation."""
+    for it in items:
+        typ = it.get("type")
+        if typ == "text" and (it.get("text") or it.get("zh")):
+            return True
+        if typ == "figure" and (it.get("text") or it.get("zh")):
+            return True
+        if typ == "table":
+            for row in it.get("cells", []):
+                for cell in row:
+                    if isinstance(cell, dict) and (cell.get("en") or cell.get("zh")):
+                        return True
+            for row in it.get("rows", []):
+                if any(c for c in row):
+                    return True
+    return False
 
 
 def _build_reader(src, out_dir, items, page_dims, progress=None) -> Path:
