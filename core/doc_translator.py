@@ -438,8 +438,10 @@ def _rect_from_item_rect(r: dict) -> fitz.Rect | None:
 
 
 def _union_rects(rects: list[dict], page_no: int) -> fitz.Rect | None:
+    if not isinstance(rects, list):
+        return None
     boxes = []
-    for r in rects or []:
+    for r in rects:
         if not isinstance(r, dict):
             continue
         if r.get("page") != page_no:
