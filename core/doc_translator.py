@@ -455,6 +455,10 @@ def _union_rects(rects: list[dict], page_no: int) -> fitz.Rect | None:
     return out
 
 
+def _safe_text(value) -> str:
+    return value.strip() if isinstance(value, str) else ""
+
+
 def _render_translated_images(src, out_dir, items, page_dims) -> Path:
     import zipfile
 
@@ -474,20 +478,21 @@ def _render_translated_images(src, out_dir, items, page_dims) -> Path:
                         continue
                     typ = it.get("type")
                     if typ == "text":
-                        text = it.get("zh")
+                        text = _safe_text(it.get("zh"))
                         box = _union_rects(it.get("rects", []), pno)
                         if text and box is not None:
                             box.y1 = min(page.rect.height - 2, box.y1 + 40)
                             _fit_textbox(out_page, box, text, 9, (0, 0, 1), box.y1)
                     elif typ == "figure":
                         r = it.get("rect")
-                        if not isinstance(r, dict) or r.get("page") != pno or not it.get("zh"):
+                        text = _safe_text(it.get("zh"))
+                        if not isinstance(r, dict) or r.get("page") != pno or not text:
                             continue
                         base = _rect_from_item_rect(r)
                         if base is None:
                             continue
                         box = fitz.Rect(base.x0, base.y1 + 2, base.x1, min(page.rect.height - 2, base.y1 + 70))
-                        _fit_textbox(out_page, box, it["zh"], 8, (0, 0, 1), box.y1)
+                        _fit_textbox(out_page, box, text, 8, (0, 0, 1), box.y1)
                     elif typ == "table":
                         r = it.get("rect")
                         if not isinstance(r, dict) or r.get("page") != pno:
@@ -506,8 +511,9 @@ def _render_translated_images(src, out_dir, items, page_dims) -> Path:
                             for c in row:
                                 if not isinstance(c, dict):
                                     continue
-                                vals.append((c.get("zh") or c.get("en") or "").strip())
-                            vals = [v for v in vals if v]
+                                value = _safe_text(c.get("zh")) or _safe_text(c.get("en"))
+                                if value:
+                                    vals.append(value)
                             if vals:
                                 lines.append(" | ".join(vals))
                         text = "\n".join(lines)
