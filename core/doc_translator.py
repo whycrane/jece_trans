@@ -430,6 +430,31 @@ def _build_reader(src, out_dir, items, page_dims, progress=None) -> Path:
     return rdir
 
 
+def _rect_from_item_rect(r: dict) -> fitz.Rect | None:
+    try:
+        return fitz.Rect(r["x"], r["y"], r["x"] + r["w"], r["y"] + r["h"])
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def _union_rects(rects: list[dict], page_no: int) -> fitz.Rect | None:
+    boxes = []
+    for r in rects or []:
+        if not isinstance(r, dict):
+            continue
+        if r.get("page") != page_no:
+            continue
+        box = _rect_from_item_rect(r)
+        if box is not None:
+            boxes.append(box)
+    if not boxes:
+        return None
+    out = fitz.Rect(boxes[0])
+    for box in boxes[1:]:
+        out |= box
+    return out
+
+
 def _render_translated_images(src, out_dir, items, page_dims) -> Path:
     import zipfile
 
@@ -444,26 +469,50 @@ def _render_translated_images(src, out_dir, items, page_dims) -> Path:
             try:
                 out_page = img_pdf.new_page(width=page.rect.width, height=page.rect.height)
                 out_page.insert_image(page.rect, pixmap=pix)
-                for it in items:
-                    if it["type"] == "text":
-                        for r in it.get("rects", []):
-                            if r["page"] == pno and it.get("zh"):
-                                _fit_textbox(out_page, fitz.Rect(r["x"], r["y"], r["x"] + r["w"], r["y"] + r["h"] + 40), it["zh"], 9, (0, 0, 1), r["y"] + r["h"] + 40)
-                    elif it["type"] == "figure" and it["rect"]["page"] == pno and it.get("zh"):
-                        r = it["rect"]
-                        box = fitz.Rect(r["x"], r["y"] + r["h"] + 2, r["x"] + r["w"], min(page.rect.height - 2, r["y"] + r["h"] + 70))
+                for it in items or []:
+                    if not isinstance(it, dict):
+                        continue
+                    typ = it.get("type")
+                    if typ == "text":
+                        text = it.get("zh")
+                        box = _union_rects(it.get("rects", []), pno)
+                        if text and box is not None:
+                            box.y1 = min(page.rect.height - 2, box.y1 + 40)
+                            _fit_textbox(out_page, box, text, 9, (0, 0, 1), box.y1)
+                    elif typ == "figure":
+                        r = it.get("rect")
+                        if not isinstance(r, dict) or r.get("page") != pno or not it.get("zh"):
+                            continue
+                        base = _rect_from_item_rect(r)
+                        if base is None:
+                            continue
+                        box = fitz.Rect(base.x0, base.y1 + 2, base.x1, min(page.rect.height - 2, base.y1 + 70))
                         _fit_textbox(out_page, box, it["zh"], 8, (0, 0, 1), box.y1)
-                    elif it["type"] == "table" and it["rect"]["page"] == pno:
+                    elif typ == "table":
+                        r = it.get("rect")
+                        if not isinstance(r, dict) or r.get("page") != pno:
+                            continue
+                        base = _rect_from_item_rect(r)
+                        if base is None:
+                            continue
                         lines = []
-                        for row in it.get("cells", []):
-                            vals = [(c.get("zh") or c.get("en") or "").strip() for c in row]
+                        cells = it.get("cells", [])
+                        if not isinstance(cells, list):
+                            cells = []
+                        for row in cells:
+                            if not isinstance(row, list):
+                                continue
+                            vals = []
+                            for c in row:
+                                if not isinstance(c, dict):
+                                    continue
+                                vals.append((c.get("zh") or c.get("en") or "").strip())
                             vals = [v for v in vals if v]
                             if vals:
                                 lines.append(" | ".join(vals))
                         text = "\n".join(lines)
                         if text:
-                            r = it["rect"]
-                            box = fitz.Rect(r["x"], r["y"], r["x"] + r["w"], min(page.rect.height - 2, r["y"] + r["h"] + 80))
+                            box = fitz.Rect(base.x0, base.y0, base.x1, min(page.rect.height - 2, base.y1 + 80))
                             _fit_textbox(out_page, box, text, 7, (0, 0, 1), box.y1)
                 png_name = f"page-{pno + 1}.png"
                 out_page.get_pixmap(matrix=mat).save(idir / png_name)
