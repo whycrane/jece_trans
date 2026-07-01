@@ -325,8 +325,6 @@ def _validate_base_url(base_url: str) -> None:
 
 
 def _validate_for_models(cfg: dict) -> None:
-    if cfg.get("use_mock"):
-        raise HTTPException(400, "MOCK 模式不拉取真实模型列表，请关闭 MOCK 后再试。")
     _validate_base_url(cfg.get("base_url", ""))
 
 
@@ -340,6 +338,11 @@ def _validate_for_test(cfg: dict) -> None:
 
 def _same_connection_inputs(a: dict, b: dict) -> bool:
     keys = ("base_url", "api_key", "model", "temperature", "json_mode", "use_mock")
+    return all(a.get(k) == b.get(k) for k in keys)
+
+
+def _same_gateway_inputs(a: dict, b: dict) -> bool:
+    keys = ("base_url", "api_key", "use_mock")
     return all(a.get(k) == b.get(k) for k in keys)
 
 
@@ -382,13 +385,15 @@ async def admin_save_config(body: dict):
 
 @app.post("/api/admin/models", dependencies=[Depends(require_admin)])
 async def admin_list_models(body: dict):
+    cfg = _resolve(body)
     try:
-        cfg = _resolve(body)
         _validate_for_models(cfg)
-        return {"models": await llm.list_models(cfg)}
+        return {"models": await llm.list_models(cfg), "config": _masked(config_store.get())}
     except Exception as err:  # noqa: BLE001
         if isinstance(err, HTTPException):
             raise err
+        if _same_gateway_inputs(config_store.get(), cfg):
+            config_store.mark_connection("failed", str(err))
         raise HTTPException(502, f"获取模型列表失败：{err}")
 
 

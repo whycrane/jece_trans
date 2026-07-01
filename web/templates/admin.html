@@ -101,7 +101,9 @@
   $("btn-models").onclick = async () => {
     msg("拉取中…", true);
     try {
-      const { models } = await post("/api/admin/models", form());
+      const r = await post("/api/admin/models", form());
+      const models = r.models || [];
+      if (r.config) applyStatus(r.config);
       // 文本模型 + 视觉模型两个下拉都用同一份列表填充，各自保留原选中
       [["model", ""], ["vision_model", "（不启用读图，扫描/图片型 PDF 跳过）"]].forEach(([id, ph]) => {
         const sel = $(id); const cur = sel.value;
@@ -110,7 +112,10 @@
         if (cur && models.includes(cur)) sel.value = cur;
       });
       msg(`已获取 ${models.length} 个模型`, true);
-    } catch (e) { msg("拉取失败：" + e.message, false); }
+    } catch (e) {
+      try { applyStatus(await (await fetch("/api/admin/config")).json()); } catch (_) {}
+      msg("拉取失败：" + e.message, false);
+    }
   };
 
   $("btn-test").onclick = async () => {
