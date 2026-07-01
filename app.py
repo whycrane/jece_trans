@@ -11,6 +11,7 @@ import logging
 import shutil
 import time
 from pathlib import Path
+from urllib.parse import urlparse
 
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
@@ -85,7 +86,32 @@ async def _start_cleanup() -> None:
 # ===================== 普通用户：翻译 =====================
 def _page_ctx(active: str) -> dict:
     cfg = config_store.get()
-    return {"mock": cfg["use_mock"], "model": cfg["model"], "active": active}
+    status = _model_status(cfg)
+    return {
+        "mock": cfg["use_mock"],
+        "model": cfg["model"],
+        "model_status": status,
+        "active": active,
+    }
+
+
+def _model_status(cfg: dict) -> dict:
+    """Human-facing connection state. Configuration alone never means connected."""
+    if cfg.get("use_mock"):
+        return {"key": "mock", "label": "MOCK", "class": "mock", "detail": "当前使用占位译文"}
+    if not (cfg.get("base_url") or "").strip() or not (cfg.get("model") or "").strip():
+        return {"key": "missing", "label": "未配置", "class": "missing", "detail": "缺少网关地址或模型"}
+    status = cfg.get("connection_status") or "unverified"
+    if status == "connected":
+        return {"key": "connected", "label": "已连接", "class": "connected", "detail": "最近一次测试成功"}
+    if status == "failed":
+        return {
+            "key": "failed",
+            "label": "连接失败",
+            "class": "failed",
+            "detail": cfg.get("connection_error") or "最近一次测试失败",
+        }
+    return {"key": "unverified", "label": "未验证", "class": "unverified", "detail": "保存后尚未测试连接"}
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -276,6 +302,7 @@ def require_admin(request: Request) -> None:
 def _masked(cfg: dict) -> dict:
     out = dict(cfg)
     out["api_key"] = MASK if cfg.get("api_key") else ""
+    out["model_status"] = _model_status(cfg)
     return out
 
 
@@ -289,6 +316,31 @@ def _resolve(body: dict) -> dict:
     if ak and ak != MASK:
         cfg["api_key"] = ak
     return cfg
+
+
+def _validate_base_url(base_url: str) -> None:
+    parsed = urlparse((base_url or "").strip())
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        raise HTTPException(400, "请填写有效的模型网关地址，例如 http://10.0.0.5:80/v1")
+
+
+def _validate_for_models(cfg: dict) -> None:
+    if cfg.get("use_mock"):
+        raise HTTPException(400, "MOCK 模式不拉取真实模型列表，请关闭 MOCK 后再试。")
+    _validate_base_url(cfg.get("base_url", ""))
+
+
+def _validate_for_test(cfg: dict) -> None:
+    if cfg.get("use_mock"):
+        return
+    _validate_base_url(cfg.get("base_url", ""))
+    if not (cfg.get("model") or "").strip():
+        raise HTTPException(400, "请先选择或填写文本模型。")
+
+
+def _same_connection_inputs(a: dict, b: dict) -> bool:
+    keys = ("base_url", "api_key", "model", "temperature", "json_mode", "use_mock")
+    return all(a.get(k) == b.get(k) for k in keys)
 
 
 @app.get("/admin", response_class=HTMLResponse)
@@ -331,8 +383,12 @@ async def admin_save_config(body: dict):
 @app.post("/api/admin/models", dependencies=[Depends(require_admin)])
 async def admin_list_models(body: dict):
     try:
-        return {"models": await llm.list_models(_resolve(body))}
+        cfg = _resolve(body)
+        _validate_for_models(cfg)
+        return {"models": await llm.list_models(cfg)}
     except Exception as err:  # noqa: BLE001
+        if isinstance(err, HTTPException):
+            raise err
         raise HTTPException(502, f"获取模型列表失败：{err}")
 
 
@@ -340,7 +396,22 @@ async def admin_list_models(body: dict):
 async def admin_test(body: dict):
     cfg = _resolve(body)
     try:
+        _validate_for_test(cfg)
         out = await llm.translate_text("Centrifugal pump and control valve.", cfg=cfg)
-        return {"ok": True, "sample": out}
+        if cfg.get("use_mock"):
+            config_store.save(cfg)
+            saved = config_store.mark_connection("mock")
+        else:
+            config_store.save(cfg)
+            saved = config_store.mark_connection("connected")
+        return {"ok": True, "sample": out, "config": _masked(saved)}
     except Exception as err:  # noqa: BLE001
-        return {"ok": False, "error": str(err)}
+        msg = err.detail if isinstance(err, HTTPException) else str(err)
+        if not cfg.get("use_mock"):
+            current = config_store.get()
+            if _same_connection_inputs(current, cfg):
+                saved = config_store.mark_connection("failed", msg)
+            else:
+                saved = {**cfg, "connection_status": "failed", "connection_error": msg, "connected_at": ""}
+            return {"ok": False, "error": msg, "config": _masked(saved)}
+        return {"ok": False, "error": msg, "config": _masked(config_store.get())}

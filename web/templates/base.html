@@ -1,0 +1,78 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>{% block title %}JCEC 工译{% endblock %}</title>
+  <!-- 主题先于绘制套用，避免闪烁；默认日间 -->
+  <script>
+    (function () {
+      try { document.documentElement.dataset.theme = localStorage.getItem("jcec-theme") || "light"; }
+      catch (e) { document.documentElement.dataset.theme = "light"; }
+    })();
+  </script>
+  <link rel="stylesheet" href="/static/app.css" />
+  {% block head %}{% endblock %}
+</head>
+<body>
+  <div class="app">
+    <aside class="sidebar">
+      <div class="brand">
+        <svg class="logo" viewBox="0 0 40 40" aria-hidden="true">
+          <defs>
+            <linearGradient id="logograd" x1="0" y1="0" x2="1" y2="1">
+              <stop offset="0" stop-color="#3b82f6" />
+              <stop offset="1" stop-color="#8b5cf6" />
+            </linearGradient>
+          </defs>
+          <rect x="2" y="2" width="36" height="36" rx="11" fill="url(#logograd)" />
+          <text x="13" y="18" text-anchor="middle" font-size="13" font-weight="700" fill="#fff"
+                font-family="PingFang SC, Microsoft YaHei, sans-serif">文</text>
+          <text x="27" y="31" text-anchor="middle" font-size="15" font-weight="800" fill="#fff"
+                font-family="Segoe UI, Arial, sans-serif">A</text>
+          <path d="M11 24 q8 6 17 -7" stroke="#fff" stroke-width="1.6" fill="none" opacity=".55"
+                stroke-linecap="round" />
+        </svg>
+        <span><b>JCEC 工译</b><small>ProTrans · 工艺室</small></span>
+      </div>
+      <nav class="nav">
+        <a href="/excel" class="{% if active == 'excel' %}active{% endif %}"><span class="ic">📊</span> 图纸表格翻译</a>
+        <a href="/document" class="{% if active == 'document' %}active{% endif %}"><span class="ic">📄</span> 文档翻译</a>
+      </nav>
+      <div class="side-busy" id="side-busy" hidden>
+        <div class="side-busy-h">进行中 <span id="busy-n">0</span></div>
+        <ul id="busy-list"></ul>
+      </div>
+      <div class="side-foot">
+        <div class="model">模型 <b>{{ model or "(未设置)" }}</b></div>
+        <div class="foot-row">
+          <span class="badge {{ model_status.class }}" title="{{ model_status.detail }}">{{ model_status.label }}</span>
+          <div class="foot-actions">
+            <button type="button" id="theme-toggle" class="icon-btn" title="切换日间 / 夜间">☾</button>
+            <a href="/admin" class="icon-btn {% if active == 'admin' %}active{% endif %}" title="管理员配置">⚙</a>
+          </div>
+        </div>
+      </div>
+    </aside>
+    <main class="content">
+      {% block content %}{% endblock %}
+    </main>
+  </div>
+
+  <script>
+    (function () {
+      var root = document.documentElement, btn = document.getElementById("theme-toggle");
+      function upd() { if (btn) btn.textContent = root.dataset.theme === "dark" ? "☀" : "☾"; }
+      upd();
+      if (btn) btn.addEventListener("click", function () {
+        var t = root.dataset.theme === "dark" ? "light" : "dark";
+        root.dataset.theme = t;
+        try { localStorage.setItem("jcec-theme", t); } catch (e) {}
+        upd();
+      });
+    })();
+  </script>
+  <script src="/static/sidebar.js"></script>
+  {% block scripts %}{% endblock %}
+</body>
+</html>

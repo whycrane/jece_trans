@@ -1,0 +1,109 @@
+"""运行时大模型配置：持久化到 data/config.json，由管理员界面修改。
+
+只存「运行时可变」项：base_url / api_key / model / temperature / json_mode / use_mock。
+首次不存在时用 config.LLM_DEFAULTS 播种。内存缓存 + 文件，进程内单例。
+"""
+from __future__ import annotations
+
+import json
+import threading
+from datetime import datetime, timezone
+
+from config import CONFIG_PATH, LLM_DEFAULTS
+
+_ALLOWED = set(LLM_DEFAULTS.keys())
+_lock = threading.Lock()
+_cache: dict | None = None
+
+
+def _read_file() -> dict:
+    try:
+        data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            return data
+    except (FileNotFoundError, json.JSONDecodeError):
+        pass
+    return {}
+
+
+def get() -> dict:
+    """返回当前运行时配置（缺项用默认补全）。"""
+    global _cache
+    with _lock:
+        if _cache is None:
+            merged = {**LLM_DEFAULTS, **_read_file()}
+            _cache = {k: merged[k] for k in _ALLOWED}
+            _normalize(_cache)
+            if not CONFIG_PATH.exists():
+                _write(_cache)
+        return dict(_cache)
+
+
+def save(patch: dict) -> dict:
+    """合并更新允许的字段并持久化，返回最新完整配置。"""
+    global _cache
+    with _lock:
+        current = dict(_cache) if _cache is not None else {**LLM_DEFAULTS, **_read_file()}
+        old = dict(current)
+        for k, v in patch.items():
+            if k in _ALLOWED and v is not None:
+                current[k] = v
+        current = {k: current.get(k, LLM_DEFAULTS[k]) for k in _ALLOWED}
+        current["temperature"] = float(current["temperature"])
+        current["json_mode"] = bool(current["json_mode"])
+        current["use_mock"] = bool(current["use_mock"])
+        if _connection_inputs_changed(old, current):
+            current["connection_status"] = "mock" if current["use_mock"] else "unverified"
+            current["connection_error"] = ""
+            current["connected_at"] = ""
+        _normalize(current)
+        _write(current)
+        _cache = current
+        return dict(current)
+
+
+def mark_connection(status: str, error: str = "") -> dict:
+    """记录最近一次真实连接测试结果。status: connected | failed | unverified | mock。"""
+    global _cache
+    with _lock:
+        current = dict(_cache) if _cache is not None else {**LLM_DEFAULTS, **_read_file()}
+        current = {k: current.get(k, LLM_DEFAULTS[k]) for k in _ALLOWED}
+        current["connection_status"] = status
+        current["connection_error"] = error or ""
+        current["connected_at"] = (
+            datetime.now(timezone.utc).isoformat(timespec="seconds") if status == "connected" else ""
+        )
+        _normalize(current)
+        _write(current)
+        _cache = current
+        return dict(current)
+
+
+def _connection_inputs_changed(old: dict, new: dict) -> bool:
+    keys = ("base_url", "api_key", "model", "temperature", "json_mode", "use_mock")
+    return any(old.get(k) != new.get(k) for k in keys)
+
+
+def _normalize(cfg: dict) -> None:
+    cfg["temperature"] = float(cfg.get("temperature", LLM_DEFAULTS["temperature"]))
+    cfg["json_mode"] = bool(cfg.get("json_mode", LLM_DEFAULTS["json_mode"]))
+    cfg["use_mock"] = bool(cfg.get("use_mock", LLM_DEFAULTS["use_mock"]))
+    status = cfg.get("connection_status") or ("mock" if cfg["use_mock"] else "unverified")
+    if cfg["use_mock"]:
+        status = "mock"
+    elif status == "mock":
+        # Backward compatibility: old config files did not store connection_status,
+        # so they inherited the default MOCK status even when use_mock was false.
+        status = "unverified"
+    if status not in {"mock", "unverified", "connected", "failed"}:
+        status = "unverified"
+    cfg["connection_status"] = status
+    if status != "failed":
+        cfg["connection_error"] = ""
+    if status != "connected":
+        cfg["connected_at"] = ""
+
+
+def _write(cfg: dict) -> None:
+    CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+    CONFIG_PATH.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
