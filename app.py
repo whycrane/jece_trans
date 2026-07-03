@@ -312,14 +312,23 @@ def _resolve(body: dict) -> dict:
     for k in ("base_url", "model", "vision_model", "temperature", "json_mode", "use_mock"):
         if k in body and body[k] is not None:
             cfg[k] = body[k]
+    cfg["base_url"] = _normalize_base_url(cfg.get("base_url", ""))
     ak = body.get("api_key")
     if ak and ak != MASK:
         cfg["api_key"] = ak
     return cfg
 
 
+def _normalize_base_url(base_url: str) -> str:
+    value = (base_url or "").strip().rstrip("/")
+    parsed = urlparse(value)
+    if parsed.scheme in {"http", "https"} and parsed.netloc and not parsed.path:
+        return f"{value}/v1"
+    return value
+
+
 def _validate_base_url(base_url: str) -> None:
-    parsed = urlparse((base_url or "").strip())
+    parsed = urlparse(_normalize_base_url(base_url))
     if parsed.scheme not in {"http", "https"} or not parsed.netloc:
         raise HTTPException(400, "请填写有效的模型网关地址，例如 http://10.0.0.5:80/v1")
 
@@ -388,7 +397,7 @@ async def admin_list_models(body: dict):
     cfg = _resolve(body)
     try:
         _validate_for_models(cfg)
-        return {"models": await llm.list_models(cfg), "config": _masked(config_store.get())}
+        return {"models": await llm.list_models(cfg), "config": _masked(cfg)}
     except Exception as err:  # noqa: BLE001
         if isinstance(err, HTTPException):
             raise err

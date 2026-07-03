@@ -66,6 +66,10 @@
     return `连接状态：${s.label || "未知"}${s.detail ? "（" + s.detail + "）" : ""}`;
   };
   const applyStatus = c => { $("model_status").textContent = statusText(c); };
+  const applyConfig = c => {
+    if (c && c.base_url) $("base_url").value = c.base_url;
+    applyStatus(c);
+  };
 
   function form() {
     return {
@@ -94,7 +98,7 @@
       if (c.model) { const o = document.createElement("option"); o.value = c.model; o.textContent = c.model; o.selected = true; $("model").appendChild(o); }
       if (c.vision_model) { const o = document.createElement("option"); o.value = c.vision_model; o.textContent = c.vision_model; o.selected = true; $("vision_model").appendChild(o); }
       if (c.api_key) $("api_key").placeholder = "已配置，留空则不修改";
-      applyStatus(c);
+      applyConfig(c);
     } catch (e) { msg("载入配置失败：" + e.message, false); }
   })();
 
@@ -103,7 +107,7 @@
     try {
       const r = await post("/api/admin/models", form());
       const models = r.models || [];
-      if (r.config) applyStatus(r.config);
+      if (r.config) applyConfig(r.config);
       // 文本模型 + 视觉模型两个下拉都用同一份列表填充，各自保留原选中
       [["model", ""], ["vision_model", "（不启用读图，扫描/图片型 PDF 跳过）"]].forEach(([id, ph]) => {
         const sel = $(id); const cur = sel.value;
@@ -122,7 +126,7 @@
     msg("测试中…", true);
     try {
       const r = await post("/api/admin/test", form());
-      if (r.config) applyStatus(r.config);
+      if (r.config) applyConfig(r.config);
       r.ok ? msg("连接正常，示例译文：" + r.sample, true) : msg("失败：" + r.error, false);
     } catch (e) { msg("失败：" + e.message, false); }
   };
@@ -131,7 +135,7 @@
     try {
       const c = await post("/api/admin/config", form());
       $("api_key").value = ""; $("api_key").placeholder = c.api_key ? "已配置，留空则不修改" : "EMPTY";
-      applyStatus(c);
+      applyConfig(c);
       msg("已保存，当前配置尚未验证。请点击「测试连接」确认模型可用。当前模型：" + (c.model || "(未设置)"), true);
     } catch (e) { msg("保存失败：" + e.message, false); }
   };
