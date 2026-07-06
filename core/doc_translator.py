@@ -344,10 +344,10 @@ async def _translate_items(items: list[dict], progress) -> None:
     cfg = config_store.get()
     figures = [it for it in items if it["type"] == "figure" and it.get("png")]
     for idx, it in enumerate(figures):
-        if cfg.get("vision_model") or cfg.get("use_mock"):
+        if cfg.get("ocr_backend") == "unlimited" or cfg.get("vision_model") or cfg.get("use_mock"):
             async with global_sem():
                 try:
-                    it["text"] = (await llm.vision_extract(it["png"], cfg)).strip()
+                    it["text"] = (await llm.ocr_extract(it["png"], cfg)).strip()
                 except Exception:
                     it["text"] = ""
         await _report(progress, "识别图片文字…", idx + 1, len(figures))
@@ -829,13 +829,13 @@ async def _ocr_into_items(items: list[dict], ocr_targets: list[dict], progress) 
     if not ocr_targets:
         return
     cfg = config_store.get()
-    if not (cfg.get("vision_model") or cfg.get("use_mock")):
+    if not (cfg.get("ocr_backend") == "unlimited" or cfg.get("vision_model") or cfg.get("use_mock")):
         return
     n = len(ocr_targets)
     for k, t in enumerate(ocr_targets):
         async with global_sem():
             try:
-                text = (await llm.vision_extract(t["png"], cfg)).strip()
+                text = (await llm.ocr_extract(t["png"], cfg)).strip()
             except Exception:
                 text = ""
         if text:

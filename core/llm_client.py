@@ -1,0 +1,231 @@
+"""OpenAI 兼容大模型客户端封装（运行时配置版）。
+
+- 配置在**调用时**读 config_store.get()（管理员改完即时生效），可传 cfg 覆盖（测试连接用）。
+- AsyncOpenAI 按 (base_url, api_key) 缓存复用，变更时自动重建。
+- 批量翻译 translate_batch：输入 {id: 英文} -> 输出 {id: 中文}，按 id 对应（不依赖顺序）。
+- 单条翻译 translate_text：兜底用。mock 模式返回占位译文。
+- 带指数退避重试；JSON 解析做容错提取。
+"""
+from __future__ import annotations
+
+import asyncio
+import base64
+import json
+import re
+
+import config_store
+from config import settings
+
+SYSTEM_PROMPT = (
+    "你是石油化工领域 PID 工艺图纸的专业翻译，把英文术语/短句准确译为简体中文。"
+    "只输出译文，不要解释、不要加引号、不保留英文原文。"
+)
+
+_global_sem: "asyncio.Semaphore | None" = None
+
+
+def global_sem() -> "asyncio.Semaphore":
+    """进程级总并发上限：无论多少任务/多少用户同时翻译，对模型的总并发恒定，
+    避免成倍并发压垮内网模型。首次在协程内惰性创建，绑定当前事件循环。"""
+    global _global_sem
+    if _global_sem is None:
+        _global_sem = asyncio.Semaphore(settings.max_concurrency)
+    return _global_sem
+
+
+class LLMClient:
+    def __init__(self) -> None:
+        self._clients: dict[tuple[str, str], object] = {}
+
+    def _client(self, base_url: str, api_key: str):
+        key = (base_url, api_key)
+        if key not in self._clients:
+            from openai import AsyncOpenAI
+
+            self._clients[key] = AsyncOpenAI(
+                base_url=base_url, api_key=api_key or "EMPTY",
+                timeout=settings.timeout, max_retries=0,
+            )
+        return self._clients[key]
+
+    async def list_models(self, cfg: dict) -> list[str]:
+        client = self._client(cfg["base_url"], cfg["api_key"])
+        resp = await client.models.list()
+        return sorted(m.id for m in resp.data)
+
+    async def translate_batch(
+        self, items: dict[str, str], glossary_prompt: str = "", cfg: dict | None = None
+    ) -> dict[str, str]:
+        cfg = cfg or config_store.get()
+        if not items:
+            return {}
+        if cfg["use_mock"]:
+            return {k: _mock(v) for k, v in items.items()}
+
+        payload = json.dumps(items, ensure_ascii=False, indent=0)
+        user = (
+            f"{glossary_prompt}"
+            "下面是一个 JSON 对象，键是行号、值是英文。请逐条翻译为简体中文，"
+            "返回**同样键集合**的 JSON 对象，键不变、值替换为中文译文。"
+            "只输出 JSON，不要 markdown 代码块、不要多余文字。\n\n"
+            f"{payload}"
+        )
+        content = await self._chat(user, cfg)
+        parsed = _extract_json(content)
+        return {k: str(parsed[k]).strip() for k in items if k in parsed and parsed[k]}
+
+    async def translate_text(
+        self, text: str, glossary_prompt: str = "", cfg: dict | None = None
+    ) -> str:
+        cfg = cfg or config_store.get()
+        text = text.strip()
+        if not text:
+            return ""
+        if cfg["use_mock"]:
+            return _mock(text)
+        user = f"{glossary_prompt}把下面内容翻译成简体中文，只输出译文：\n\n{text}"
+        return (await self._chat(user, cfg)).strip()
+
+    async def _chat(self, user: str, cfg: dict) -> str:
+        messages = [
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user", "content": user},
+        ]
+        rf = {"type": "json_object"} if cfg["json_mode"] else None
+        return await self._call(messages, cfg["model"], cfg, rf)
+
+    async def _call(self, messages: list, model: str, cfg: dict, response_format=None) -> str:
+        kwargs = dict(model=model, temperature=cfg["temperature"], messages=messages)
+        if response_format:
+            kwargs["response_format"] = response_format
+        client = self._client(cfg["base_url"], cfg["api_key"])
+        last_err: Exception | None = None
+        for attempt in range(settings.max_retries):
+            try:
+                resp = await client.chat.completions.create(**kwargs)
+                return resp.choices[0].message.content or ""
+            except Exception as err:  # 网络/限流/服务端错误统一退避重试
+                last_err = err
+                await asyncio.sleep(min(2**attempt, 10))
+        raise RuntimeError(f"模型调用失败（已重试 {settings.max_retries} 次）: {last_err}")
+
+    async def vision_extract(self, image_bytes: bytes, cfg: dict | None = None) -> str:
+        """用视觉模型（qwen-vl 类）读出图片中的英文，原样返回（不翻译）。
+        未配置 vision_model 时返回空串（优雅跳过）；mock 返回占位文本便于无模型时验证管线。"""
+        cfg = cfg or config_store.get()
+        if cfg["use_mock"]:
+            return "Pump station inlet\nFlow control valve\nPressure gauge"
+        model = (cfg.get("vision_model") or "").strip()
+        if not model:
+            return ""
+        b64 = base64.b64encode(image_bytes).decode()
+        messages = [{"role": "user", "content": [
+            {"type": "text", "text": (
+                "请提取这张图片里所有英文文字，按自然阅读顺序逐行输出；"
+                "只输出原文文字本身，不要翻译、不要解释、不要加序号。"
+            )},
+            {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64}"}},
+        ]}]
+        return (await self._call(messages, model, cfg)).strip()
+
+    async def vision_table(self, image_bytes: bytes, cfg: dict | None = None) -> list[list[str]]:
+        """用视觉模型把表格图读成结构化网格（只取英文原文，不翻译——翻译交文本模型走术语库）。
+        返回二维数组（行×列）；未配 vision_model 返回 []（降级到 find_tables）。"""
+        cfg = cfg or config_store.get()
+        if cfg["use_mock"]:
+            return [["Tag", "Description", "Value"], ["FT-101", "Flow transmitter", "12 m3/h"]]
+        model = (cfg.get("vision_model") or "").strip()
+        if not model:
+            return []
+        b64 = base64.b64encode(image_bytes).decode()
+        messages = [{"role": "user", "content": [
+            {"type": "text", "text": (
+                "这是一张表格图片。请按原始行列结构识别其内容，输出一个二维 JSON 数组 "
+                "（外层数组是行，内层数组是该行各单元格的英文原文字符串）。"
+                "保持行列对齐、空单元格用空字符串；只输出 JSON，不要翻译、不要解释、不要 markdown。"
+            )},
+            {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64}"}},
+        ]}]
+        content = await self._call(messages, model, cfg)
+        rows = _extract_grid(content)
+        if not rows:
+            return []
+        ncol = max(len(r) for r in rows)
+        return [[str(c).strip() if c is not None else "" for c in r] + [""] * (ncol - len(r)) for r in rows]
+
+    async def ocr_extract(self, image_bytes: bytes, cfg: dict | None = None, *, multi_page: bool = False) -> str:
+        """专用 OCR 入口。启用 Unlimited-OCR 时走独立 OCR 服务，否则回退到通用视觉模型。"""
+        cfg = cfg or config_store.get()
+        if cfg["use_mock"]:
+            return "Pump station inlet\nFlow control valve\nPressure gauge"
+        if cfg.get("ocr_backend") != "unlimited":
+            return await self.vision_extract(image_bytes, cfg)
+        model = (cfg.get("ocr_model") or "").strip()
+        base_url = (cfg.get("ocr_base_url") or "").strip()
+        if not model or not base_url:
+            return ""
+        b64 = base64.b64encode(image_bytes).decode()
+        prompt = "Multi page parsing." if multi_page else "document parsing."
+        messages = [{"role": "user", "content": [
+            {"type": "text", "text": prompt},
+            {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64}"}},
+        ]}]
+        client = self._client(base_url, cfg.get("ocr_api_key") or "EMPTY")
+        resp = await client.chat.completions.create(
+            model=model,
+            temperature=0,
+            messages=messages,
+            extra_body={
+                "images_config": {"image_mode": "base" if multi_page else "gundam"},
+                "custom_params": {"ngram_size": 35, "window_size": 1024 if multi_page else 128},
+            },
+        )
+        return (resp.choices[0].message.content or "").strip()
+
+
+def _mock(text: str) -> str:
+    return f"【译】{text}"
+
+
+def _extract_grid(content: str) -> list:
+    """容错解析视觉模型返回的二维数组：去代码块、截首[到末]、dict 则取其中的 list。
+    只接受「列表的列表」，否则返回 []。"""
+    content = (content or "").strip()
+    if content.startswith("```"):
+        content = re.sub(r"^```[a-zA-Z]*\n?|\n?```$", "", content).strip()
+    data = None
+    try:
+        data = json.loads(content)
+    except json.JSONDecodeError:
+        start, end = content.find("["), content.rfind("]")
+        if 0 <= start < end:
+            try:
+                data = json.loads(content[start : end + 1])
+            except json.JSONDecodeError:
+                data = None
+    if isinstance(data, dict):  # {"rows":[[...]]} 之类
+        data = next((v for v in data.values() if isinstance(v, list)), None)
+    if isinstance(data, list) and data and all(isinstance(r, list) for r in data):
+        return data
+    return []
+
+
+def _extract_json(content: str) -> dict:
+    """容错解析：先直接 loads，失败则截取首个 { 到末个 } 再 loads。"""
+    content = content.strip()
+    if content.startswith("```"):
+        content = re.sub(r"^```[a-zA-Z]*\n?|\n?```$", "", content).strip()
+    try:
+        return json.loads(content)
+    except json.JSONDecodeError:
+        start, end = content.find("{"), content.rfind("}")
+        if 0 <= start < end:
+            try:
+                return json.loads(content[start : end + 1])
+            except json.JSONDecodeError:
+                pass
+    return {}
+
+
+# 单例（惰性建 client，import 时无副作用）
+llm = LLMClient()

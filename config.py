@@ -59,4 +59,10 @@ LLM_DEFAULTS: dict = {
     "connection_status": "mock" if _bool("USE_MOCK", True) else "unverified",
     "connection_error": "",
     "connected_at": "",
+    "ocr_backend": os.getenv("OCR_BACKEND", "vision"),  # vision | unlimited
+    "ocr_base_url": os.getenv("OCR_BASE_URL", "http://127.0.0.1:10000/v1"),
+    "ocr_api_key": os.getenv("OCR_API_KEY", "EMPTY"),
+    "ocr_model": os.getenv("OCR_MODEL", "Unlimited-OCR"),
+    "ocr_status": "unverified",
+    "ocr_error": "",
 }

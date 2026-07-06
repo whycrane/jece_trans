@@ -302,20 +302,29 @@ def require_admin(request: Request) -> None:
 def _masked(cfg: dict) -> dict:
     out = dict(cfg)
     out["api_key"] = MASK if cfg.get("api_key") else ""
+    out["ocr_api_key"] = MASK if cfg.get("ocr_api_key") else ""
     out["model_status"] = _model_status(cfg)
+    out["ocr_status_view"] = _ocr_status(cfg)
     return out
 
 
 def _resolve(body: dict) -> dict:
     """用表单值覆盖已存配置；api_key 为空/掩码则沿用已存值。"""
     cfg = config_store.get()
-    for k in ("base_url", "model", "vision_model", "temperature", "json_mode", "use_mock"):
+    for k in (
+        "base_url", "model", "vision_model", "temperature", "json_mode", "use_mock",
+        "ocr_backend", "ocr_base_url", "ocr_model",
+    ):
         if k in body and body[k] is not None:
             cfg[k] = body[k]
     cfg["base_url"] = _normalize_base_url(cfg.get("base_url", ""))
+    cfg["ocr_base_url"] = _normalize_base_url(cfg.get("ocr_base_url", ""))
     ak = body.get("api_key")
     if ak and ak != MASK:
         cfg["api_key"] = ak
+    ocr_ak = body.get("ocr_api_key")
+    if ocr_ak and ocr_ak != MASK:
+        cfg["ocr_api_key"] = ocr_ak
     return cfg
 
 
@@ -345,6 +354,18 @@ def _validate_for_test(cfg: dict) -> None:
         raise HTTPException(400, "请先选择或填写文本模型。")
 
 
+def _validate_for_ocr_test(cfg: dict) -> None:
+    if cfg.get("use_mock"):
+        return
+    if cfg.get("ocr_backend") == "unlimited":
+        _validate_base_url(cfg.get("ocr_base_url", ""))
+        if not (cfg.get("ocr_model") or "").strip():
+            raise HTTPException(400, "请填写 OCR 模型名，例如 Unlimited-OCR。")
+        return
+    if not (cfg.get("vision_model") or "").strip():
+        raise HTTPException(400, "当前 OCR 后端为通用视觉模型，请先选择视觉模型，或切换到 Unlimited-OCR。")
+
+
 def _same_connection_inputs(a: dict, b: dict) -> bool:
     keys = ("base_url", "api_key", "model", "temperature", "json_mode", "use_mock")
     return all(a.get(k) == b.get(k) for k in keys)
@@ -353,6 +374,43 @@ def _same_connection_inputs(a: dict, b: dict) -> bool:
 def _same_gateway_inputs(a: dict, b: dict) -> bool:
     keys = ("base_url", "api_key", "use_mock")
     return all(a.get(k) == b.get(k) for k in keys)
+
+
+def _same_ocr_inputs(a: dict, b: dict) -> bool:
+    keys = ("ocr_backend", "ocr_base_url", "ocr_api_key", "ocr_model", "vision_model", "use_mock")
+    return all(a.get(k) == b.get(k) for k in keys)
+
+
+def _ocr_status(cfg: dict) -> dict:
+    if cfg.get("ocr_backend") != "unlimited":
+        if cfg.get("vision_model") or cfg.get("use_mock"):
+            return {"key": "vision", "label": "通用视觉", "class": "unverified", "detail": "使用视觉模型读图"}
+        return {"key": "missing", "label": "未配置", "class": "missing", "detail": "未配置视觉模型或 OCR 服务"}
+    if not (cfg.get("ocr_base_url") or "").strip() or not (cfg.get("ocr_model") or "").strip():
+        return {"key": "missing", "label": "未配置", "class": "missing", "detail": "缺少 OCR 地址或模型名"}
+    status = cfg.get("ocr_status") or "unverified"
+    if status == "connected":
+        return {"key": "connected", "label": "OCR 已连接", "class": "connected", "detail": "最近一次 OCR 测试成功"}
+    if status == "failed":
+        return {
+            "key": "failed",
+            "label": "OCR 失败",
+            "class": "failed",
+            "detail": cfg.get("ocr_error") or "最近一次 OCR 测试失败",
+        }
+    return {"key": "unverified", "label": "OCR 未验证", "class": "unverified", "detail": "保存后尚未测试 OCR"}
+
+
+def _sample_ocr_png() -> bytes:
+    import fitz
+
+    doc = fitz.open()
+    try:
+        page = doc.new_page(width=420, height=160)
+        page.insert_text((36, 78), "OCR TEST\nPump station inlet", fontsize=24, color=(0, 0, 0))
+        return page.get_pixmap(matrix=fitz.Matrix(2, 2)).tobytes("png")
+    finally:
+        doc.close()
 
 
 @app.get("/admin", response_class=HTMLResponse)
@@ -429,3 +487,24 @@ async def admin_test(body: dict):
                 saved = {**cfg, "connection_status": "failed", "connection_error": msg, "connected_at": ""}
             return {"ok": False, "error": msg, "config": _masked(saved)}
         return {"ok": False, "error": msg, "config": _masked(config_store.get())}
+
+
+@app.post("/api/admin/test-ocr", dependencies=[Depends(require_admin)])
+async def admin_test_ocr(body: dict):
+    cfg = _resolve(body)
+    try:
+        _validate_for_ocr_test(cfg)
+        text = (await llm.ocr_extract(_sample_ocr_png(), cfg)).strip()
+        if not text:
+            raise RuntimeError("OCR 服务返回为空，未识别出测试图片中的英文。")
+        config_store.save(cfg)
+        saved = config_store.mark_ocr("connected")
+        return {"ok": True, "sample": text[:500], "config": _masked(saved)}
+    except Exception as err:  # noqa: BLE001
+        msg = err.detail if isinstance(err, HTTPException) else str(err)
+        current = config_store.get()
+        if _same_ocr_inputs(current, cfg):
+            saved = config_store.mark_ocr("failed", msg)
+        else:
+            saved = {**cfg, "ocr_status": "failed", "ocr_error": msg}
+        return {"ok": False, "error": msg, "config": _masked(saved)}

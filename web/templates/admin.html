@@ -34,6 +34,26 @@
     <select id="vision_model"><option value="">（不启用读图，扫描/图片型 PDF 跳过）</option></select>
     <div class="note">配置后，扫描件 / 图片型 PDF 里的英文会用它读出来再翻译。需选 gpustack 上的视觉模型。</div>
 
+    <div class="form-section">
+      <h2>OCR 识别</h2>
+      <label>OCR 后端</label>
+      <select id="ocr_backend">
+        <option value="vision">通用视觉模型</option>
+        <option value="unlimited">Unlimited-OCR</option>
+      </select>
+
+      <label>OCR 服务地址（Unlimited-OCR OpenAI 兼容接口）</label>
+      <input type="text" id="ocr_base_url" placeholder="http://127.0.0.1:10000/v1" />
+
+      <label>OCR API Key（无鉴权可填 EMPTY）</label>
+      <input type="password" id="ocr_api_key" placeholder="已配置，留空则不修改" />
+
+      <label>OCR 模型名</label>
+      <input type="text" id="ocr_model" placeholder="Unlimited-OCR" />
+      <div class="note">启用 Unlimited-OCR 后，扫描件 / 图纸图片先由 OCR 识别英文，再交给文本模型翻译。</div>
+      <div class="note" id="ocr_status">OCR 状态：加载中…</div>
+    </div>
+
     <div class="row" style="margin-top:14px">
       <div>
         <label>温度（越低越稳定）</label>
@@ -48,6 +68,7 @@
     <div class="actions">
       <button type="button" class="btn" id="btn-save">保存配置</button>
       <button type="button" class="btn ghost" id="btn-test">测试连接</button>
+      <button type="button" class="btn ghost" id="btn-test-ocr">测试 OCR</button>
       <form method="post" action="/admin/logout" style="margin-left:auto"><button class="btn ghost">退出登录</button></form>
     </div>
     <div class="msg" id="msg"></div>
@@ -65,10 +86,17 @@
     const s = (c && c.model_status) || {};
     return `连接状态：${s.label || "未知"}${s.detail ? "（" + s.detail + "）" : ""}`;
   };
+  const ocrStatusText = c => {
+    const s = (c && c.ocr_status_view) || {};
+    return `OCR 状态：${s.label || "未知"}${s.detail ? "（" + s.detail + "）" : ""}`;
+  };
   const applyStatus = c => { $("model_status").textContent = statusText(c); };
+  const applyOcrStatus = c => { $("ocr_status").textContent = ocrStatusText(c); };
   const applyConfig = c => {
     if (c && c.base_url) $("base_url").value = c.base_url;
+    if (c && c.ocr_base_url) $("ocr_base_url").value = c.ocr_base_url;
     applyStatus(c);
+    applyOcrStatus(c);
   };
 
   function form() {
@@ -77,6 +105,10 @@
       api_key: $("api_key").value,
       model: $("model").value.trim(),
       vision_model: $("vision_model").value.trim(),
+      ocr_backend: $("ocr_backend").value,
+      ocr_base_url: $("ocr_base_url").value.trim(),
+      ocr_api_key: $("ocr_api_key").value,
+      ocr_model: $("ocr_model").value.trim(),
       temperature: parseFloat($("temperature").value) || 0.2,
       json_mode: $("json_mode").checked,
       use_mock: $("use_mock").checked,
@@ -95,9 +127,13 @@
       $("temperature").value = c.temperature;
       $("json_mode").checked = !!c.json_mode;
       $("use_mock").checked = !!c.use_mock;
+      $("ocr_backend").value = c.ocr_backend || "vision";
+      $("ocr_base_url").value = c.ocr_base_url || "";
+      $("ocr_model").value = c.ocr_model || "Unlimited-OCR";
       if (c.model) { const o = document.createElement("option"); o.value = c.model; o.textContent = c.model; o.selected = true; $("model").appendChild(o); }
       if (c.vision_model) { const o = document.createElement("option"); o.value = c.vision_model; o.textContent = c.vision_model; o.selected = true; $("vision_model").appendChild(o); }
       if (c.api_key) $("api_key").placeholder = "已配置，留空则不修改";
+      if (c.ocr_api_key) $("ocr_api_key").placeholder = "已配置，留空则不修改";
       applyConfig(c);
     } catch (e) { msg("载入配置失败：" + e.message, false); }
   })();
@@ -131,10 +167,20 @@
     } catch (e) { msg("失败：" + e.message, false); }
   };
 
+  $("btn-test-ocr").onclick = async () => {
+    msg("OCR 测试中…", true);
+    try {
+      const r = await post("/api/admin/test-ocr", form());
+      if (r.config) applyConfig(r.config);
+      r.ok ? msg("OCR 正常，识别结果：" + r.sample, true) : msg("OCR 失败：" + r.error, false);
+    } catch (e) { msg("OCR 失败：" + e.message, false); }
+  };
+
   $("btn-save").onclick = async () => {
     try {
       const c = await post("/api/admin/config", form());
       $("api_key").value = ""; $("api_key").placeholder = c.api_key ? "已配置，留空则不修改" : "EMPTY";
+      $("ocr_api_key").value = ""; $("ocr_api_key").placeholder = c.ocr_api_key ? "已配置，留空则不修改" : "EMPTY";
       applyConfig(c);
       msg("已保存，当前配置尚未验证。请点击「测试连接」确认模型可用。当前模型：" + (c.model || "(未设置)"), true);
     } catch (e) { msg("保存失败：" + e.message, false); }

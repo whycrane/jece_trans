@@ -294,6 +294,12 @@ input[type=file] { display: none; }
 .form input::placeholder { color: var(--faint); }
 .form input:focus, .form select:focus { outline: none; border-color: var(--g2); }
 .form select option { background: var(--surface); color: var(--ink); }
+.form-section {
+  margin-top: 22px; padding-top: 18px; border-top: 1px solid var(--border);
+}
+.form-section h2 {
+  margin: 0 0 4px; font-size: 15px; font-weight: 700; color: var(--ink);
+}
 .row { display: flex; gap: 14px; align-items: center; }
 .row > div { flex: 1; }
 .inline { display: flex; gap: 8px; } .inline input { flex: 1; }
