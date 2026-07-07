@@ -192,13 +192,11 @@ async def _emit_pdf(src, out_dir, stem, modes: set, progress) -> dict:
         await _vlm_read_tables(items, progress)               # 表格区域 VLM 读准网格
         if not items:
             raise ValueError(
-                "该 PDF 看起来是扫描/图片型，但未配置视觉模型（请到 /admin 设「视觉模型」），或图中无可识别英文。"
+                "该 PDF 看起来是扫描/图片型，但未配置 OCR 或视觉模型，或图中无可识别英文。"
             )
         await _translate_items(items, progress)   # 段落整段 + 表格逐格，走文本模型 + 术语库
         if not _has_translatable_item_text(items):
-            raise ValueError(
-                "该 PDF 只包含图片/图纸，但未能识别出可翻译文字；请在 /admin 配置视觉模型后重试。"
-            )
+            raise ValueError(_no_ocr_text_message(items))
         out["reader"] = await asyncio.to_thread(_build_reader, src, out_dir, items, page_dims, progress)
         total = len(items)
         if "images" in modes:
@@ -209,13 +207,11 @@ async def _emit_pdf(src, out_dir, stem, modes: set, progress) -> dict:
         await _vlm_read_tables(items, progress)
         if not items:
             raise ValueError(
-                "该 PDF 看起来是扫描/图片型，但未配置视觉模型（请到 /admin 设「视觉模型」），或图中无可识别英文。"
+                "该 PDF 看起来是扫描/图片型，但未配置 OCR 或视觉模型，或图中无可识别英文。"
             )
         await _translate_items(items, progress)
         if not _has_translatable_item_text(items):
-            raise ValueError(
-                "该 PDF 只包含图片/图纸，但未能识别出可翻译文字；请在 /admin 配置视觉模型后重试。"
-            )
+            raise ValueError(_no_ocr_text_message(items))
         await _report(progress, "生成翻译图片…", 0, 0)
         out["images"] = await asyncio.to_thread(_render_translated_images, src, out_dir, items, page_dims)
         total = total or len(items)
@@ -348,8 +344,10 @@ async def _translate_items(items: list[dict], progress) -> None:
             async with global_sem():
                 try:
                     it["text"] = (await llm.ocr_extract(it["png"], cfg)).strip()
-                except Exception:
+                    it.pop("_ocr_error", None)
+                except Exception as err:
                     it["text"] = ""
+                    it["_ocr_error"] = str(err)
         await _report(progress, "识别图片文字…", idx + 1, len(figures))
 
     units: list[str] = []
@@ -359,9 +357,12 @@ async def _translate_items(items: list[dict], progress) -> None:
             slots.append(("text", it))
             units.append(it["text"])
         elif it["type"] == "figure":
-            if it.get("text", "").strip():
-                slots.append(("figure", it))
-                units.append(it["text"])
+            lines = _split_ocr_text(it.get("text", ""))
+            if lines:
+                it["_ocr_lines"] = lines
+                for li, line in enumerate(lines):
+                    slots.append(("figure_line", it, li))
+                    units.append(line)
         elif it["type"] == "table":
             it["cells"] = [[{"en": c, "zh": ""} for c in row] for row in it["rows"]]
             for ri, row in enumerate(it["rows"]):
@@ -378,9 +379,17 @@ async def _translate_items(items: list[dict], progress) -> None:
             slot[1]["zh"] = tr
         elif slot[0] == "figure":
             slot[1]["zh"] = tr
+        elif slot[0] == "figure_line":
+            _, it, li = slot
+            zh_lines = it.setdefault("_zh_lines", [""] * len(it.get("_ocr_lines", [])))
+            if li < len(zh_lines):
+                zh_lines[li] = tr
         else:
             _, it, ri, ci = slot
             it["cells"][ri][ci]["zh"] = tr
+    for it in figures:
+        if it.get("_zh_lines"):
+            it["zh"] = "\n".join(x for x in it["_zh_lines"] if x)
 
 
 def _has_translatable_item_text(items: list[dict]) -> bool:
@@ -400,6 +409,33 @@ def _has_translatable_item_text(items: list[dict]) -> bool:
                 if any(c for c in row):
                     return True
     return False
+
+
+def _split_ocr_text(text: str) -> list[str]:
+    lines = []
+    for raw in (text or "").replace("\r", "\n").split("\n"):
+        line = " ".join(raw.strip().split())
+        if line:
+            lines.append(line)
+    if lines:
+        return lines
+    fallback = " ".join((text or "").split())
+    return [fallback] if fallback else []
+
+
+def _first_ocr_error(items: list[dict]) -> str:
+    for it in items:
+        err = it.get("_ocr_error")
+        if err:
+            return str(err)
+    return ""
+
+
+def _no_ocr_text_message(items: list[dict]) -> str:
+    err = _first_ocr_error(items)
+    if err:
+        return f"OCR 识别失败：{err}"
+    return "该 PDF 只包含图片/图纸，但未能识别出可翻译文字；请在 /admin 配置 OCR 或视觉模型后重试。"
 
 
 def _build_reader(src, out_dir, items, page_dims, progress=None) -> Path:
@@ -451,7 +487,7 @@ def _build_reader(src, out_dir, items, page_dims, progress=None) -> Path:
             out_items.append({"i": idx, "type": "text", "rects": it["rects"],
                               "en": it["text"], "zh": it.get("zh", "")})
     if items and not out_items:
-        raise ValueError("该 PDF 只包含图片/图纸，但未能识别出可翻译文字；请在 /admin 配置视觉模型后重试。")
+        raise ValueError("该 PDF 只包含图片/图纸，但未能识别出可翻译文字；请在 /admin 配置 OCR 或视觉模型后重试。")
     data = {"filename": Path(src).name, "pages": pages, "items": out_items}
     (rdir / "reader.json").write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
     return rdir
@@ -752,7 +788,7 @@ def _extract_structured_pdf(src: Path) -> tuple[list[dict], list[dict]]:
     items = sorted(text_items + tables + figures, key=_item_sort_key)
     if not items:
         raise ValueError(
-            "未能从该 PDF 提取到文字或图片：可能是扫描件/图片型 PDF（需在 /admin 配置视觉模型），或文件已加密。"
+            "未能从该 PDF 提取到文字或图片：可能是扫描件/图片型 PDF（需在 /admin 配置 OCR 或视觉模型），或文件已加密。"
         )
     return items, page_dims
 
@@ -763,7 +799,7 @@ def _extract_pdf_paras(src: Path) -> tuple[list[dict], list[dict], list[dict]]:
     items（按阅读顺序）：
     - {"type":"text", "text", "rects":[{page,x,y,w,h}]}：相邻块续接（同页续行/跨页续句）会合并成整段；
     - {"type":"table", "rows":[[cell,...]], "rect":{...}}：`find_tables` 识别的表格，保留网格、不拍平。
-    ocr_targets：页面里够大的图像区域（含整页扫描），渲成 PNG 交视觉模型读字。"""
+    ocr_targets：页面里够大的图像区域（含整页扫描），渲成 PNG 交 OCR 后端读字。"""
     try:
         pdf = fitz.open(src)
     except Exception as e:  # noqa: BLE001
@@ -818,14 +854,14 @@ def _extract_pdf_paras(src: Path) -> tuple[list[dict], list[dict], list[dict]]:
     items = sorted(paras + tables, key=_item_sort_key)
     if not items and not ocr_targets:
         raise ValueError(
-            "未能从该 PDF 提取到文字：可能是扫描件/图片型 PDF（需在 /admin 配置视觉模型），或文件已加密。"
+            "未能从该 PDF 提取到文字：可能是扫描件/图片型 PDF（需在 /admin 配置 OCR 或视觉模型），或文件已加密。"
         )
     return items, page_dims, ocr_targets
 
 
 async def _ocr_into_items(items: list[dict], ocr_targets: list[dict], progress) -> None:
-    """对图像区域用视觉模型读出英文，作为文本 item 并入，再按阅读顺序重排。
-    未配置视觉模型（vision_extract 返回空）则跳过，不报错。"""
+    """对图像区域用 OCR 后端读出英文，作为文本 item 并入，再按阅读顺序重排。
+    未配置 OCR/视觉模型时跳过，不报错。"""
     if not ocr_targets:
         return
     cfg = config_store.get()
@@ -836,10 +872,12 @@ async def _ocr_into_items(items: list[dict], ocr_targets: list[dict], progress) 
         async with global_sem():
             try:
                 text = (await llm.ocr_extract(t["png"], cfg)).strip()
-            except Exception:
+            except Exception as err:
                 text = ""
-        if text:
-            items.append({"type": "text", "text": text, "rects": [t["rect"]]})
+                if not any(it.get("_ocr_error") for it in items):
+                    items.append({"type": "text", "text": "", "rects": [t["rect"]], "_ocr_error": str(err)})
+        for line in _split_ocr_text(text):
+            items.append({"type": "text", "text": line, "rects": [t["rect"]]})
         await _report(progress, "识别图片文字…", k + 1, n)
     items.sort(key=_item_sort_key)
 

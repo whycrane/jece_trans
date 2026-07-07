@@ -36,6 +36,8 @@ class Settings:
     # 连接/重试（重启才变）
     timeout: float = float(os.getenv("LLM_TIMEOUT", "60"))
     max_retries: int = int(os.getenv("LLM_MAX_RETRIES", "3"))
+    ocr_timeout: float = float(os.getenv("OCR_TIMEOUT", "600"))
+    ocr_max_retries: int = int(os.getenv("OCR_MAX_RETRIES", "2"))
     # 批量与并发（重启才变）
     excel_batch_size: int = int(os.getenv("EXCEL_BATCH_SIZE", "20"))
     max_concurrency: int = int(os.getenv("MAX_CONCURRENCY", "5"))

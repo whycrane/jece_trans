@@ -35,16 +35,17 @@ def global_sem() -> "asyncio.Semaphore":
 
 class LLMClient:
     def __init__(self) -> None:
-        self._clients: dict[tuple[str, str], object] = {}
+        self._clients: dict[tuple[str, str, float], object] = {}
 
-    def _client(self, base_url: str, api_key: str):
-        key = (base_url, api_key)
+    def _client(self, base_url: str, api_key: str, timeout: float | None = None):
+        timeout = settings.timeout if timeout is None else timeout
+        key = (base_url, api_key, timeout)
         if key not in self._clients:
             from openai import AsyncOpenAI
 
             self._clients[key] = AsyncOpenAI(
                 base_url=base_url, api_key=api_key or "EMPTY",
-                timeout=settings.timeout, max_retries=0,
+                timeout=timeout, max_retries=0,
             )
         return self._clients[key]
 
@@ -170,17 +171,25 @@ class LLMClient:
             {"type": "text", "text": prompt},
             {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64}"}},
         ]}]
-        client = self._client(base_url, cfg.get("ocr_api_key") or "EMPTY")
-        resp = await client.chat.completions.create(
-            model=model,
-            temperature=0,
-            messages=messages,
-            extra_body={
-                "images_config": {"image_mode": "base" if multi_page else "gundam"},
-                "custom_params": {"ngram_size": 35, "window_size": 1024 if multi_page else 128},
-            },
-        )
-        return (resp.choices[0].message.content or "").strip()
+        client = self._client(base_url, cfg.get("ocr_api_key") or "EMPTY", settings.ocr_timeout)
+        last_err: Exception | None = None
+        attempts = max(1, settings.ocr_max_retries)
+        for attempt in range(attempts):
+            try:
+                resp = await client.chat.completions.create(
+                    model=model,
+                    temperature=0,
+                    messages=messages,
+                    extra_body={
+                        "images_config": {"image_mode": "base" if multi_page else "gundam"},
+                        "custom_params": {"ngram_size": 35, "window_size": 1024 if multi_page else 128},
+                    },
+                )
+                return (resp.choices[0].message.content or "").strip()
+            except Exception as err:
+                last_err = err
+                await asyncio.sleep(min(2**attempt, 10))
+        raise RuntimeError(f"OCR 识别失败（已重试 {attempts} 次）: {last_err}")
 
 
 def _mock(text: str) -> str:
