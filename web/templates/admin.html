@@ -54,6 +54,14 @@
       </div>
       <div class="note">启用 Unlimited-OCR 后，扫描件 / 图纸图片先由 OCR 识别英文，再交给文本模型翻译。</div>
       <div class="note" id="ocr_status">OCR 状态：加载中…</div>
+
+      <label>文本位置检测</label>
+      <select id="bbox_backend">
+        <option value="none">关闭（估算位置）</option>
+        <option value="paddleocr">PaddleOCR 检测 bbox</option>
+      </select>
+      <div class="note">启用后，PaddleOCR 只负责找英文位置；Unlimited-OCR 仍负责识别文字。</div>
+      <div class="note" id="bbox_status">位置检测状态：加载中…</div>
     </div>
 
     <div class="row" style="margin-top:14px">
@@ -71,6 +79,7 @@
       <button type="button" class="btn" id="btn-save">保存配置</button>
       <button type="button" class="btn ghost" id="btn-test">测试连接</button>
       <button type="button" class="btn ghost" id="btn-test-ocr">测试 OCR</button>
+      <button type="button" class="btn ghost" id="btn-test-bbox">测试位置检测</button>
       <form method="post" action="/admin/logout" style="margin-left:auto"><button class="btn ghost">退出登录</button></form>
     </div>
     <div class="msg" id="msg"></div>
@@ -92,8 +101,13 @@
     const s = (c && c.ocr_status_view) || {};
     return `OCR 状态：${s.label || "未知"}${s.detail ? "（" + s.detail + "）" : ""}`;
   };
+  const bboxStatusText = c => {
+    const s = (c && c.bbox_status_view) || {};
+    return `位置检测状态：${s.label || "未知"}${s.detail ? "（" + s.detail + "）" : ""}`;
+  };
   const applyStatus = c => { $("model_status").textContent = statusText(c); };
   const applyOcrStatus = c => { $("ocr_status").textContent = ocrStatusText(c); };
+  const applyBboxStatus = c => { $("bbox_status").textContent = bboxStatusText(c); };
   const updateOcrFields = () => {
     const isUnlimited = $("ocr_backend").value === "unlimited";
     document.querySelectorAll(".ocr-unlimited-fields").forEach(el => { el.hidden = !isUnlimited; });
@@ -103,6 +117,7 @@
     if (c && c.ocr_base_url) $("ocr_base_url").value = c.ocr_base_url;
     applyStatus(c);
     applyOcrStatus(c);
+    applyBboxStatus(c);
     updateOcrFields();
   };
 
@@ -116,6 +131,7 @@
       ocr_base_url: $("ocr_base_url").value.trim(),
       ocr_api_key: $("ocr_api_key").value,
       ocr_model: $("ocr_model").value.trim(),
+      bbox_backend: $("bbox_backend").value,
       temperature: parseFloat($("temperature").value) || 0.2,
       json_mode: $("json_mode").checked,
       use_mock: $("use_mock").checked,
@@ -137,6 +153,7 @@
       $("ocr_backend").value = c.ocr_backend || "vision";
       $("ocr_base_url").value = c.ocr_base_url || "";
       $("ocr_model").value = c.ocr_model || "Unlimited-OCR";
+      $("bbox_backend").value = c.bbox_backend || "none";
       if (c.model) { const o = document.createElement("option"); o.value = c.model; o.textContent = c.model; o.selected = true; $("model").appendChild(o); }
       if (c.vision_model) { const o = document.createElement("option"); o.value = c.vision_model; o.textContent = c.vision_model; o.selected = true; $("vision_model").appendChild(o); }
       if (c.api_key) $("api_key").placeholder = "已配置，留空则不修改";
@@ -183,6 +200,15 @@
       if (r.config) applyConfig(r.config);
       r.ok ? msg("OCR 正常，识别结果：" + r.sample, true) : msg("OCR 失败：" + r.error, false);
     } catch (e) { msg("OCR 失败：" + e.message, false); }
+  };
+
+  $("btn-test-bbox").onclick = async () => {
+    msg("位置检测测试中…", true);
+    try {
+      const r = await post("/api/admin/test-bbox", form());
+      if (r.config) applyConfig(r.config);
+      r.ok ? msg("位置检测正常，检测到 " + r.count + " 个文本框", true) : msg("位置检测失败：" + r.error, false);
+    } catch (e) { msg("位置检测失败：" + e.message, false); }
   };
 
   $("btn-save").onclick = async () => {

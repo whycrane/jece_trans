@@ -67,4 +67,7 @@ LLM_DEFAULTS: dict = {
     "ocr_model": os.getenv("OCR_MODEL", "Unlimited-OCR"),
     "ocr_status": "unverified",
     "ocr_error": "",
+    "bbox_backend": os.getenv("BBOX_BACKEND", "none"),  # none | paddleocr
+    "bbox_status": "unverified",
+    "bbox_error": "",
 }

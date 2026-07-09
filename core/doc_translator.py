@@ -21,6 +21,7 @@ from docx.text.paragraph import Paragraph
 
 import config_store
 from config import settings
+from core.bbox_client import detect_text_boxes
 from core.glossary import build_glossary_prompt, load_glossary
 from core.llm_client import global_sem, llm
 from core.pdf_classify import mark_repeated_artifacts
@@ -348,6 +349,13 @@ async def _translate_items(items: list[dict], progress) -> None:
                 except Exception as err:
                     it["text"] = ""
                     it["_ocr_error"] = str(err)
+            if cfg.get("bbox_backend") == "paddleocr" and it.get("text"):
+                try:
+                    it["_bbox_lines"] = await asyncio.to_thread(detect_text_boxes, it["png"], it["rect"], cfg)
+                    it.pop("_bbox_error", None)
+                except Exception as err:
+                    it["_bbox_lines"] = []
+                    it["_bbox_error"] = str(err)
         await _report(progress, "识别图片文字…", idx + 1, len(figures))
 
     units: list[str] = []
@@ -445,20 +453,34 @@ def _is_ocr_noise(line: str) -> bool:
 def _build_ocr_line_records(item: dict) -> list[dict]:
     lines = item.get("_ocr_lines") or []
     zh_lines = item.get("_zh_lines") or []
+    bbox_lines = item.get("_bbox_lines") or []
     rect = item.get("rect") if isinstance(item.get("rect"), dict) else {}
     total = len(lines)
     out = []
     for idx, en in enumerate(lines):
         zh = zh_lines[idx] if idx < len(zh_lines) else ""
+        bbox = bbox_lines[idx] if idx < len(bbox_lines) and isinstance(bbox_lines[idx], dict) else None
         out.append({
             "n": idx + 1,
             "en": en,
             "zh": zh,
             "source": "unlimited_ocr",
             "confidence": _estimate_ocr_confidence(en),
-            "rect": _ocr_line_rect(rect, idx, total),
+            "bbox_source": "paddleocr" if bbox else "estimated",
+            "bbox_confidence": float(bbox.get("score") or 0.0) if bbox else 0.0,
+            "rect": _clean_line_rect(bbox) if bbox else _ocr_line_rect(rect, idx, total),
         })
     return out
+
+
+def _clean_line_rect(rect: dict) -> dict:
+    return {
+        "page": int(rect.get("page", 0)),
+        "x": float(rect.get("x", 0)),
+        "y": float(rect.get("y", 0)),
+        "w": float(rect.get("w", 1)),
+        "h": float(rect.get("h", 1)),
+    }
 
 
 def _ocr_line_rect(rect: dict, idx: int, total: int) -> dict:
