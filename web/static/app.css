@@ -121,7 +121,7 @@ a { color: inherit; }
 .side-foot { margin-top: auto; padding: 14px 8px 2px; border-top: 1px solid var(--border); }
 .side-foot .model { color: var(--muted); font-size: 12px; word-break: break-all; }
 .side-foot .model b { color: var(--ink); font-weight: 600; }
-.foot-row { display: flex; align-items: center; gap: 8px; margin-top: 10px; }
+.foot-row { display: flex; align-items: center; gap: 8px; margin-top: 10px; flex-wrap: wrap; }
 .badge {
   display: inline-flex; align-items: center; gap: 6px;
   padding: 4px 9px; border-radius: 999px; font-size: 11px;
@@ -183,6 +183,11 @@ input[type=file] { display: none; }
 .fname { margin-top: 12px; font-size: 13px; color: var(--muted); word-break: break-all; min-height: 16px; }
 .drop.has-file + .fname { color: var(--ok); font-weight: 600; }
 .fname:empty { display: none; }
+
+.status-line {
+  display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+  margin: -4px 0 14px; color: var(--muted); font-size: 12.5px;
+}
 
 /* 模式选择 */
 .modes { margin: 18px 0 4px; display: flex; gap: 10px; flex-wrap: wrap; }

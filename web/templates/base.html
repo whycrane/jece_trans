@@ -47,6 +47,7 @@
         <div class="model">模型 <b>{{ model or "(未设置)" }}</b></div>
         <div class="foot-row">
           <span class="badge {{ model_status.class }}" title="{{ model_status.detail }}">{{ model_status.label }}</span>
+          <span class="badge {{ ocr_status.class }}" title="{{ ocr_status.detail }}">OCR {{ ocr_status.label }}</span>
           <div class="foot-actions">
             <button type="button" id="theme-toggle" class="icon-btn" title="切换日间 / 夜间">☾</button>
             <a href="/admin" class="icon-btn {% if active == 'admin' %}active{% endif %}" title="管理员配置">⚙</a>

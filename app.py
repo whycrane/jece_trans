@@ -87,10 +87,12 @@ async def _start_cleanup() -> None:
 def _page_ctx(active: str) -> dict:
     cfg = config_store.get()
     status = _model_status(cfg)
+    ocr_status = _ocr_status(cfg)
     return {
         "mock": cfg["use_mock"],
         "model": cfg["model"],
         "model_status": status,
+        "ocr_status": ocr_status,
         "active": active,
     }
 

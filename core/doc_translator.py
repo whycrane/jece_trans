@@ -390,6 +390,8 @@ async def _translate_items(items: list[dict], progress) -> None:
     for it in figures:
         if it.get("_zh_lines"):
             it["zh"] = "\n".join(x for x in it["_zh_lines"] if x)
+        if it.get("_ocr_lines"):
+            it["ocr_lines"] = _build_ocr_line_records(it)
 
 
 def _has_translatable_item_text(items: list[dict]) -> bool:
@@ -413,14 +415,81 @@ def _has_translatable_item_text(items: list[dict]) -> bool:
 
 def _split_ocr_text(text: str) -> list[str]:
     lines = []
+    seen = set()
     for raw in (text or "").replace("\r", "\n").split("\n"):
         line = " ".join(raw.strip().split())
-        if line:
+        key = line.lower()
+        if line and key not in seen and not _is_ocr_noise(line):
             lines.append(line)
+            seen.add(key)
     if lines:
         return lines
     fallback = " ".join((text or "").split())
-    return [fallback] if fallback else []
+    return [fallback] if fallback and not _is_ocr_noise(fallback) else []
+
+
+def _is_ocr_noise(line: str) -> bool:
+    s = (line or "").strip()
+    if not s:
+        return True
+    if len(s) <= 1:
+        return True
+    if s.isdigit() and len(s) <= 4:
+        return True
+    letters = sum(ch.isascii() and ch.isalpha() for ch in s)
+    if letters == 0 and len(s) <= 6:
+        return True
+    return False
+
+
+def _build_ocr_line_records(item: dict) -> list[dict]:
+    lines = item.get("_ocr_lines") or []
+    zh_lines = item.get("_zh_lines") or []
+    rect = item.get("rect") if isinstance(item.get("rect"), dict) else {}
+    total = len(lines)
+    out = []
+    for idx, en in enumerate(lines):
+        zh = zh_lines[idx] if idx < len(zh_lines) else ""
+        out.append({
+            "n": idx + 1,
+            "en": en,
+            "zh": zh,
+            "source": "unlimited_ocr",
+            "confidence": _estimate_ocr_confidence(en),
+            "rect": _ocr_line_rect(rect, idx, total),
+        })
+    return out
+
+
+def _ocr_line_rect(rect: dict, idx: int, total: int) -> dict:
+    if not rect:
+        return {}
+    total = max(1, total)
+    row_h = max(8.0, rect.get("h", 0) / total)
+    y = rect.get("y", 0) + row_h * idx
+    return {
+        "page": rect.get("page", 0),
+        "x": rect.get("x", 0),
+        "y": y,
+        "w": rect.get("w", 0),
+        "h": min(row_h, rect.get("h", row_h)),
+    }
+
+
+def _estimate_ocr_confidence(text: str) -> float:
+    s = (text or "").strip()
+    if not s:
+        return 0.0
+    letters = sum(ch.isascii() and ch.isalpha() for ch in s)
+    printable = sum(ch.isprintable() for ch in s)
+    score = 0.88
+    if letters == 0:
+        score -= 0.35
+    if len(s) <= 2:
+        score -= 0.2
+    if printable and printable < len(s):
+        score -= 0.2
+    return max(0.1, min(0.99, round(score, 2)))
 
 
 def _first_ocr_error(items: list[dict]) -> str:
@@ -471,6 +540,7 @@ def _build_reader(src, out_dir, items, page_dims, progress=None) -> Path:
                     "i": idx,
                     "type": "figure",
                     "rect": it["rect"],
+                    "ocr_lines": it.get("ocr_lines", []),
                     "img": img_name,
                     "en": it.get("text", ""),
                     "zh": it.get("zh", ""),
@@ -550,11 +620,17 @@ def _render_translated_images(src, out_dir, items, page_dims) -> Path:
                             _fit_textbox(out_page, box, text, 9, (0, 0, 1), box.y1)
                     elif typ == "figure":
                         r = it.get("rect")
-                        text = _safe_text(it.get("zh"))
-                        if not isinstance(r, dict) or r.get("page") != pno or not text:
+                        if not isinstance(r, dict) or r.get("page") != pno:
                             continue
                         base = _rect_from_item_rect(r)
                         if base is None:
+                            continue
+                        line_items = [ln for ln in it.get("ocr_lines", []) if isinstance(ln, dict) and _safe_text(ln.get("zh"))]
+                        if line_items:
+                            _draw_figure_callouts(out_page, base, line_items, page.rect)
+                            continue
+                        text = _safe_text(it.get("zh"))
+                        if not text:
                             continue
                         page_bottom = page.rect.y1 - 2
                         below_top = min(page_bottom, base.y1 + 2)
@@ -570,6 +646,7 @@ def _render_translated_images(src, out_dir, items, page_dims) -> Path:
                             min(page.rect.y1, box.y1),
                         )
                         if box.width > 2 and box.height > 2:
+                            _draw_callout_box(out_page, box)
                             _fit_textbox(out_page, box, text, 8, (0, 0, 1), box.y1)
                     elif typ == "table":
                         r = it.get("rect")
@@ -640,6 +717,67 @@ def _fit_textbox(page, rect, text, start_size: float, color, max_bottom: float |
         base = clipped[:-1] if clipped.endswith("…") else clipped   # 去掉省略号
         base = base[: max(0, len(base) - 2)].rstrip()               # 再砍 2 字
         clipped = (base + "…") if base else ""
+
+
+def _draw_callout_box(page, rect: fitz.Rect) -> None:
+    try:
+        page.draw_rect(rect, color=(0.15, 0.25, 0.7), fill=(1, 1, 1), width=0.35)
+    except Exception:
+        pass
+
+
+def _draw_figure_callouts(page, base: fitz.Rect, lines: list[dict], page_rect: fitz.Rect) -> None:
+    labels = _callout_label_boxes(base, len(lines), page_rect)
+    for idx, (line, label) in enumerate(zip(lines, labels), start=1):
+        anchor = _line_anchor_point(base, idx - 1, len(lines))
+        target = fitz.Point(label.x0, (label.y0 + label.y1) / 2)
+        page.draw_line(anchor, target, color=(0.15, 0.25, 0.7), width=0.45)
+        page.draw_circle(anchor, radius=4.0, color=(0.15, 0.25, 0.7), fill=(1, 1, 1), width=0.5)
+        page.insert_text(
+            fitz.Point(anchor.x - 2.2, anchor.y + 2.8),
+            str(idx),
+            fontname="helv",
+            fontsize=5.5,
+            color=(0.15, 0.25, 0.7),
+        )
+        _draw_callout_box(page, label)
+        label_text = f"{idx}. {_safe_text(line.get('zh'))}"
+        en = _safe_text(line.get("en"))
+        if en:
+            label_text += f"\n{en}"
+        text_box = fitz.Rect(label.x0 + 3, label.y0 + 2, label.x1 - 3, label.y1 - 2)
+        _fit_textbox(page, text_box, label_text, 7.2, (0, 0, 1), text_box.y1)
+
+
+def _line_anchor_point(base: fitz.Rect, idx: int, total: int) -> fitz.Point:
+    total = max(1, total)
+    y = base.y0 + base.height * ((idx + 0.5) / total)
+    return fitz.Point(base.x0 + min(16, max(6, base.width * 0.08)), y)
+
+
+def _callout_label_boxes(base: fitz.Rect, count: int, page_rect: fitz.Rect) -> list[fitz.Rect]:
+    count = max(1, count)
+    label_w = min(210.0, max(120.0, page_rect.width * 0.34))
+    gap = 5.0
+    available_h = max(80.0, page_rect.height - 16 - (count - 1) * gap)
+    row_h = max(24.0, min(38.0, available_h / count))
+    right_space = page_rect.x1 - base.x1 - 10
+    left_space = base.x0 - page_rect.x0 - 10
+    if right_space >= label_w:
+        x0 = base.x1 + 8
+    elif left_space >= label_w:
+        x0 = base.x0 - label_w - 8
+    else:
+        x0 = min(max(page_rect.x0 + 8, base.x0), page_rect.x1 - label_w - 8)
+    total_h = count * row_h + (count - 1) * gap
+    y0 = min(max(page_rect.y0 + 8, base.y0), max(page_rect.y0 + 8, page_rect.y1 - total_h - 8))
+    boxes = []
+    for i in range(count):
+        top = y0 + i * (row_h + gap)
+        bottom = min(page_rect.y1 - 4, top + row_h)
+        if bottom - top >= 10:
+            boxes.append(fitz.Rect(x0, top, x0 + label_w, bottom))
+    return boxes
 
 
 def _estimate_clip(text: str, w: float, h: float, size: float) -> str:

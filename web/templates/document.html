@@ -7,6 +7,10 @@
 </div>
 <div class="wrap">
   <section class="card" data-kind="document">
+    <div class="status-line">
+      <span class="badge {{ ocr_status.class }}" title="{{ ocr_status.detail }}">OCR {{ ocr_status.label }}</span>
+      <span>{{ ocr_status.detail }}</span>
+    </div>
     <label class="drop">
       <span class="up-ic">⬆</span>
       <span class="drop-text">点击选择，或把文档拖到这里</span>

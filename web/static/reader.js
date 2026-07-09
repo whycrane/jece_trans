@@ -27,15 +27,16 @@
       pagesEl.appendChild(wrap);
       return wrap;
     });
-    const addZone = (i, r) => {
+    const addZone = (i, r, cls, label) => {
       const pg = data.pages[r.page];
       if (!pg || !pageEls[r.page]) return;
       const z = document.createElement("div");
-      z.className = "rzone";
+      z.className = cls || "rzone";
       z.style.left = (r.x / pg.w * 100) + "%";
       z.style.top = (r.y / pg.h * 100) + "%";
       z.style.width = (r.w / pg.w * 100) + "%";
       z.style.height = (r.h / pg.h * 100) + "%";
+      if (label) z.textContent = label;
       bind(z, i, "zone");
       byIdx[i].zones.push(z);
       pageEls[r.page].appendChild(z);
@@ -48,6 +49,11 @@
         flowEl.appendChild(buildTable(it));
       } else if (it.type === "figure") {
         addZone(it.i, it.rect);
+        (it.ocr_lines || []).forEach(line => {
+          const key = `${it.i}:${line.n}`;
+          byIdx[key] = { zones: [], el: null };
+          if (line.rect) addZone(key, line.rect, "rzone rocr", line.n);
+        });
         flowEl.appendChild(buildFigure(it));
       } else {
         (it.rects || []).forEach(r => addZone(it.i, r));
@@ -94,10 +100,25 @@
     img.loading = "lazy";
     el.appendChild(img);
     const cap = document.createElement("figcaption");
-    const zh = document.createElement("div"); zh.className = "zh"; zh.textContent = it.zh || "";
-    const en = document.createElement("div"); en.className = "en"; en.textContent = it.en || "";
-    cap.appendChild(zh);
-    cap.appendChild(en);
+    if ((it.ocr_lines || []).length) {
+      const list = document.createElement("ol");
+      list.className = "rline-list";
+      it.ocr_lines.forEach(line => {
+        const li = document.createElement("li");
+        li.innerHTML = `<div class="zh"></div><div class="en"></div>`;
+        li.querySelector(".zh").textContent = line.zh || "";
+        li.querySelector(".en").textContent = line.en || "";
+        bind(li, `${it.i}:${line.n}`, "el");
+        byIdx[`${it.i}:${line.n}`].el = li;
+        list.appendChild(li);
+      });
+      cap.appendChild(list);
+    } else {
+      const zh = document.createElement("div"); zh.className = "zh"; zh.textContent = it.zh || "";
+      const en = document.createElement("div"); en.className = "en"; en.textContent = it.en || "";
+      cap.appendChild(zh);
+      cap.appendChild(en);
+    }
     el.appendChild(cap);
     bind(el, it.i, "el");
     byIdx[it.i].el = el;
@@ -143,11 +164,17 @@
         "| " + row.map(c => (c.zh || c.en || "").replace(/\|/g, "/")).join(" | ") + " |"
       ).join("\n");
     }
+    if (it.type === "figure" && (it.ocr_lines || []).length) {
+      return it.ocr_lines.map(line => `> ${line.n}. ${line.en}\n\n${line.zh}`).join("\n\n");
+    }
     return `> ${it.en}\n\n${it.zh}`;
   }
   function itemTxt(it) {
     if (it.type === "table") {
       return it.rows.map(row => row.map(c => c.zh || "").join("\t")).join("\n");
+    }
+    if (it.type === "figure" && (it.ocr_lines || []).length) {
+      return it.ocr_lines.map(line => `${line.n}. ${line.zh}`).join("\n");
     }
     return it.zh;
   }

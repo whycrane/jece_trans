@@ -42,14 +42,16 @@
         <option value="unlimited">Unlimited-OCR</option>
       </select>
 
-      <label>OCR 服务地址（Unlimited-OCR OpenAI 兼容接口）</label>
-      <input type="text" id="ocr_base_url" placeholder="http://127.0.0.1:10000/v1" />
+      <div class="ocr-unlimited-fields">
+        <label>OCR 服务地址（Unlimited-OCR OpenAI 兼容接口）</label>
+        <input type="text" id="ocr_base_url" placeholder="http://127.0.0.1:10000/v1" />
 
-      <label>OCR API Key（无鉴权可填 EMPTY）</label>
-      <input type="password" id="ocr_api_key" placeholder="已配置，留空则不修改" />
+        <label>OCR API Key（无鉴权可填 EMPTY）</label>
+        <input type="password" id="ocr_api_key" placeholder="已配置，留空则不修改" />
 
-      <label>OCR 模型名</label>
-      <input type="text" id="ocr_model" placeholder="Unlimited-OCR" />
+        <label>OCR 模型名</label>
+        <input type="text" id="ocr_model" placeholder="Unlimited-OCR" />
+      </div>
       <div class="note">启用 Unlimited-OCR 后，扫描件 / 图纸图片先由 OCR 识别英文，再交给文本模型翻译。</div>
       <div class="note" id="ocr_status">OCR 状态：加载中…</div>
     </div>
@@ -92,11 +94,16 @@
   };
   const applyStatus = c => { $("model_status").textContent = statusText(c); };
   const applyOcrStatus = c => { $("ocr_status").textContent = ocrStatusText(c); };
+  const updateOcrFields = () => {
+    const isUnlimited = $("ocr_backend").value === "unlimited";
+    document.querySelectorAll(".ocr-unlimited-fields").forEach(el => { el.hidden = !isUnlimited; });
+  };
   const applyConfig = c => {
     if (c && c.base_url) $("base_url").value = c.base_url;
     if (c && c.ocr_base_url) $("ocr_base_url").value = c.ocr_base_url;
     applyStatus(c);
     applyOcrStatus(c);
+    updateOcrFields();
   };
 
   function form() {
@@ -137,6 +144,8 @@
       applyConfig(c);
     } catch (e) { msg("载入配置失败：" + e.message, false); }
   })();
+
+  $("ocr_backend").addEventListener("change", updateOcrFields);
 
   $("btn-models").onclick = async () => {
     msg("拉取中…", true);
