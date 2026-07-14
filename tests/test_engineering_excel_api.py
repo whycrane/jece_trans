@@ -148,6 +148,7 @@ def test_engineering_excel_script_is_isolated_and_xss_safe():
     assert 'const API = "/api/engineering-excel"' in script
     assert '"/api/excel"' not in script
     assert '"jcec:engineering-excel:" + root.dataset.userKey' in script
+    assert '":pending-upload"' in script
     assert "textContent" in script
     assert "innerHTML" not in script
     assert "Object.prototype.hasOwnProperty.call(reportSummary, key)" in script
@@ -159,8 +160,11 @@ def test_engineering_excel_script_is_isolated_and_xss_safe():
     assert 'response.status === 401 || response.status === 403' in script
     assert 'window.location.assign("/login")' in script
     assert 'fetch(API + "/tasks"' in script
+    assert "PendingUploadRecovery.candidate(tasks, marker)" in script
+    assert "PENDING_MAX_ATTEMPTS" in script
     assert "上传完成前请勿关闭页面" in script
     assert "xhr.abort" not in script and "activeUpload" not in script
+    assert "PendingUploadRecovery.clearOnHttpStatus(xhr.status)" in script
     assert 'stop.hidden = !ACTIVE_STATES.has(next)' in script
     assert 'close.hidden = !(currentTask && TERMINAL_STATES.has(next))' in script
     assert "clearSavedTask();\n    if (task.status" not in script
@@ -218,6 +222,7 @@ def test_upload_is_persistent_owned_and_audited(db_session, users, isolated_path
     response = _upload(_client(db_session, alice), domain="instrumentation")
     assert response.status_code == 200, response.text
     task = db_session.get(TaskRecord, response.json()["task_id"])
+    assert response.json()["task"]["created_at"].endswith("+00:00")
     assert task.kind == "engineering_excel" and task.user_id == alice.id
     assert (isolated_paths.data / task.result["upload_path"]).is_file()
     actions = set(db_session.scalars(select(AuditEvent.action)).all())

@@ -20,7 +20,33 @@
     }
   }
 
-  if (typeof module !== "undefined" && module.exports) module.exports = TaskGenerationGate;
+  class PendingUploadRecovery {
+    static candidate(tasks, pending, now, clockSkewMs, maxAgeMs) {
+      if (!pending || typeof pending.filename !== "string" || !pending.filename) return null;
+      const started = Date.parse(pending.started_at);
+      const current = typeof now === "number" ? now : Date.now();
+      const skew = typeof clockSkewMs === "number" ? clockSkewMs : 5 * 60 * 1000;
+      const maxAge = typeof maxAgeMs === "number" ? maxAgeMs : 15 * 60 * 1000;
+      if (!Number.isFinite(started) || started > current + skew || current - started > maxAge) return null;
+      return (Array.isArray(tasks) ? tasks : [])
+        .filter(function (task) {
+          const result = task && task.result && typeof task.result === "object" ? task.result : {};
+          const created = task ? Date.parse(task.created_at) : NaN;
+          return result.original_filename === pending.filename
+            && Number.isFinite(created)
+            && created >= started - skew
+            && created <= current + skew;
+        })
+        .sort(function (left, right) { return Date.parse(right.created_at) - Date.parse(left.created_at); })[0] || null;
+    }
+    static clearOnHttpStatus(status) {
+      return status >= 400 && status < 500;
+    }
+  }
+
+  if (typeof module !== "undefined" && module.exports) {
+    module.exports = { TaskGenerationGate: TaskGenerationGate, PendingUploadRecovery: PendingUploadRecovery };
+  }
   const root = typeof document !== "undefined" ? document.getElementById("engineering-excel-app") : null;
   if (!root) return;
 
@@ -31,6 +57,8 @@
   const TERMINAL_STATES = new Set(["done", "error", "cancelled"]);
   const TASK_ID = /^[a-f0-9]{32}$/;
   const storageKey = "jcec:engineering-excel:" + root.dataset.userKey + ":current-task";
+  const pendingKey = "jcec:engineering-excel:" + root.dataset.userKey + ":pending-upload";
+  const PENDING_MAX_ATTEMPTS = 7;
 
   const fileInput = document.getElementById("engineering-file");
   const drop = document.getElementById("engineering-drop");
@@ -68,6 +96,8 @@
   let disposed = false;
   let recovering = false;
   let redirectTimer = null;
+  let pendingTimer = null;
+  let pendingAttempts = 0;
 
   function savedTask() {
     try {
@@ -85,10 +115,33 @@
     try { localStorage.removeItem(storageKey); } catch (_) {}
   }
 
+  function pendingUpload() {
+    try {
+      const value = JSON.parse(localStorage.getItem(pendingKey) || "null");
+      return value && typeof value.filename === "string" && typeof value.started_at === "string"
+        ? value : null;
+    } catch (_) { return null; }
+  }
+
+  function savePendingUpload(name) {
+    const marker = { filename: name, started_at: new Date().toISOString() };
+    try { localStorage.setItem(pendingKey, JSON.stringify(marker)); } catch (_) {}
+    return marker;
+  }
+
+  function clearPendingUpload() {
+    try { localStorage.removeItem(pendingKey); } catch (_) {}
+    pendingAttempts = 0;
+    clearTimeout(pendingTimer);
+    pendingTimer = null;
+  }
+
   function invalidatePolling() {
     taskGate.invalidate();
     clearTimeout(pollTimer);
     pollTimer = null;
+    clearTimeout(pendingTimer);
+    pendingTimer = null;
     if (pollController) pollController.abort();
     pollController = null;
   }
@@ -395,6 +448,73 @@
     }
   }
 
+  function schedulePendingRecovery(marker) {
+    if (disposed || currentTask || pendingTimer || pendingAttempts >= PENDING_MAX_ATTEMPTS) {
+      if (!disposed && !currentTask && pendingAttempts >= PENDING_MAX_ATTEMPTS) {
+        clearPendingUpload();
+        taskPanel.hidden = false;
+        setState("error");
+        setProgress(0, "未找到刚才的上传任务");
+        showError("在限定时间内未找到刚才的上传任务，请重新选择原文件上传。");
+      }
+      return;
+    }
+    const delay = Math.min(10000, 800 * Math.pow(1.8, pendingAttempts));
+    pendingAttempts += 1;
+    pendingTimer = setTimeout(function () {
+      pendingTimer = null;
+      recoverPendingUpload(marker);
+    }, delay);
+  }
+
+  async function recoverPendingUpload(marker) {
+    if (disposed || currentTask || recovering || pollController) return;
+    const currentMarker = pendingUpload();
+    if (!currentMarker || currentMarker.filename !== marker.filename
+        || currentMarker.started_at !== marker.started_at) return;
+    taskPanel.hidden = false;
+    setState("uploading");
+    setProgress(0, "正在查找刚才的上传任务…");
+    recovering = true;
+    const capturedGeneration = taskGate.generation;
+    const controller = new AbortController();
+    pollController = controller;
+    try {
+      const response = await fetch(API + "/tasks", {
+        credentials: "same-origin", signal: controller.signal,
+      });
+      if (disposed || taskGate.generation !== capturedGeneration || currentTask) return;
+      if (response.status === 401 || response.status === 403) {
+        handleAuthExpired();
+        return;
+      }
+      if (!response.ok) {
+        schedulePendingRecovery(marker);
+        return;
+      }
+      const payload = await response.json();
+      if (disposed || taskGate.generation !== capturedGeneration || currentTask) return;
+      const tasks = payload && Array.isArray(payload.tasks) ? payload.tasks : [];
+      const task = PendingUploadRecovery.candidate(tasks, marker);
+      if (!task || !TASK_ID.test(task.id)) {
+        schedulePendingRecovery(marker);
+        return;
+      }
+      const result = task.result && typeof task.result === "object" ? task.result : {};
+      const restoredName = typeof result.original_filename === "string" ? result.original_filename : marker.filename;
+      const selectedGeneration = selectTask(task.id, restoredName);
+      clearPendingUpload();
+      saveTask(task.id, restoredName);
+      const active = renderTask(task);
+      if (active) schedulePoll(task.id, selectedGeneration, false);
+    } catch (error) {
+      if (!error || error.name !== "AbortError") schedulePendingRecovery(marker);
+    } finally {
+      if (pollController === controller) pollController = null;
+      recovering = false;
+    }
+  }
+
   function uploadFile() {
     const file = fileInput.files[0];
     if (!file || !file.name.toLowerCase().endsWith(".xlsx") || currentTask || state === "uploading") return;
@@ -415,6 +535,7 @@
     const body = new FormData();
     body.append("file", file);
     if (override.value) body.append("domain_override", override.value);
+    const pending = savePendingUpload(file.name);
     const xhr = new XMLHttpRequest();
     xhr.open("POST", API);
     xhr.upload.addEventListener("progress", function (event) {
@@ -425,6 +546,7 @@
     xhr.addEventListener("load", function () {
       if (disposed || taskGate.generation !== uploadGeneration) return;
       const payload = parseJson(xhr.responseText);
+      if (PendingUploadRecovery.clearOnHttpStatus(xhr.status)) clearPendingUpload();
       if (xhr.status === 401 || xhr.status === 403) {
         handleAuthExpired();
         return;
@@ -432,14 +554,17 @@
       if (xhr.status < 200 || xhr.status >= 300) {
         setState("error");
         showError(safeDetail(payload, "上传失败，请检查文件后重试。"));
+        if (xhr.status >= 500) recoverPendingUpload(pending);
         return;
       }
       if (!TASK_ID.test(payload.task_id)) {
         setState("error");
-        showError("服务返回的任务编号无效，请联系管理员。");
+        showError("上传响应不完整，正在查找服务端可能已创建的任务。");
+        recoverPendingUpload(pending);
         return;
       }
       const selectedGeneration = selectTask(payload.task_id, currentFilename);
+      clearPendingUpload();
       saveTask(payload.task_id, currentFilename);
       const active = renderTask(payload.task);
       if (active) schedulePoll(payload.task_id, selectedGeneration, false);
@@ -448,6 +573,7 @@
       if (disposed || taskGate.generation !== uploadGeneration) return;
       setState("error");
       showError("上传连接中断。服务端可能已经收到文件，重新进入此页面后会自动查找进行中的任务。");
+      recoverPendingUpload(pending);
     });
     xhr.send(body);
   }
@@ -512,6 +638,7 @@
       }
       invalidatePolling();
       clearSavedTask();
+      clearPendingUpload();
       currentTask = null;
       download.hidden = true;
       report.hidden = true;
@@ -529,6 +656,7 @@
     if (!currentTask || !TERMINAL_STATES.has(state)) return;
     invalidatePolling();
     clearSavedTask();
+    clearPendingUpload();
     currentTask = null;
     currentFilename = "";
     taskPanel.hidden = true;
@@ -556,6 +684,8 @@
     schedulePoll(saved.id, restoredGeneration, true);
   } else {
     setState("idle");
-    recoverLatestActive(false);
+    const pending = pendingUpload();
+    if (pending) recoverPendingUpload(pending);
+    else recoverLatestActive(false);
   }
 })();

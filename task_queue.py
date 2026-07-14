@@ -1,6 +1,8 @@
 """Persistent task records with optional Redis/RQ dispatch."""
 from __future__ import annotations
 
+from datetime import timezone
+
 from sqlalchemy.orm import Session
 
 from config import settings
@@ -65,10 +67,14 @@ def public_task(task: TaskRecord) -> dict:
         # authenticated download/report routes and never receive filesystem paths.
         for key in ("upload_path", "output_path", "report_path", "render_check_path"):
             result.pop(key, None)
+    created_at = task.created_at
+    if created_at is not None and created_at.tzinfo is None:
+        created_at = created_at.replace(tzinfo=timezone.utc)
     return {
         "id": task.id, "kind": task.kind, "status": task.status, "stage": task.stage,
         "done": task.done, "total": total, "percent": percent, "error": task.error,
         "result": result, "document_id": task.document_id, "version_id": task.version_id,
+        "created_at": created_at.isoformat() if created_at else None,
     }
 
 
