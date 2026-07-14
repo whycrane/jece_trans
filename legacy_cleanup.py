@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any, Iterable
 
 import jobs
-from sqlalchemy import Text, cast, or_, select
+from sqlalchemy import or_, select
 
 from config import OUTPUT_DIR, UPLOAD_DIR, settings
 from database import SessionLocal
@@ -37,27 +37,6 @@ def _canonical(value: Any, data_dir: Path) -> Path | None:
     if not path.is_absolute():
         path = data_dir / path
     return path.resolve(strict=False)
-
-
-def _result_paths(value: Any, data_dir: Path, key: str = "") -> Iterable[Path]:
-    if isinstance(value, dict):
-        for child_key, child in value.items():
-            yield from _result_paths(child, data_dir, str(child_key))
-    elif isinstance(value, (list, tuple)):
-        for child in value:
-            yield from _result_paths(child, data_dir, key)
-    elif isinstance(value, (str, Path)):
-        raw = Path(value)
-        looks_like_storage = raw.is_absolute() or (
-            bool(raw.parts) and raw.parts[0] in {"uploads", "outputs", "content", "parsed"}
-        )
-        if (
-            looks_like_storage or key == "result" or key.endswith("_path")
-            or "output" in key or "upload" in key
-        ):
-            path = _canonical(value, data_dir)
-            if path is not None:
-                yield path
 
 
 def _chunks(values: list[Any], size: int = 40):
@@ -119,14 +98,11 @@ def _persistent_protection(
                     if path is not None:
                         paths.add(path)
 
-            json_text = cast(TaskRecord.result, Text)
-            result_conditions = [
-                json_text.like(f"%{_escape_like(needle)}%", escape="\\") for needle in batch
-            ]
-            for result in db.scalars(select(TaskRecord.result).where(
-                or_(*result_conditions)
-            )).all():
-                paths.update(_result_paths(result or {}, data_dir))
+        # Persistent task artifacts are required to live under their own task
+        # ID. Candidate TaskRecord IDs above therefore protect all canonical
+        # task outputs. Cross-ID JSON path references are intentionally not
+        # supported; scanning JSON with leading-wildcard LIKE would full-scan
+        # unbounded task history and violate the storage invariant.
     return ids, paths
 
 

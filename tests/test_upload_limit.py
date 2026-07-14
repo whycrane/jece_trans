@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import asyncio
 
+from fastapi import FastAPI, File, UploadFile
+
 from upload_limit import UploadBodyLimitMiddleware
 
 
@@ -92,3 +94,42 @@ def test_normal_body_and_disconnect_are_forwarded_without_500():
     disconnected = asyncio.run(run({"type": "http.disconnect"}))
     assert normal[0]["status"] == 204
     assert disconnected[0]["status"] == 499
+
+
+def test_real_fastapi_multipart_chunked_upload_returns_single_413_without_draining():
+    inner = FastAPI()
+
+    @inner.post("/upload")
+    async def upload(file: UploadFile = File(...)):
+        return {"size": len(await file.read())}
+
+    boundary = "BOUNDARY"
+    prefix = (
+        f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; "
+        f"filename=\"large.xlsx\"\r\nContent-Type: application/octet-stream\r\n\r\n"
+    ).encode()
+    chunks = [
+        {"type": "http.request", "body": prefix + b"A" * 128, "more_body": True},
+        {"type": "http.request", "body": b"B" * 5_000_000, "more_body": True},
+        {"type": "http.request", "body": f"\r\n--{boundary}--\r\n".encode(), "more_body": False},
+    ]
+    consumed = 0
+    sent = []
+
+    async def receive():
+        nonlocal consumed
+        message = chunks[consumed]
+        consumed += 1
+        return message
+
+    async def send(message):
+        sent.append(message)
+
+    scope = _scope([(b"content-type", f"multipart/form-data; boundary={boundary}".encode())])
+    middleware = UploadBodyLimitMiddleware(
+        inner, max_file_bytes=64, overhead_bytes=32, paths={"/upload"}
+    )
+    asyncio.run(middleware(scope, receive, send))
+    starts = [message for message in sent if message["type"] == "http.response.start"]
+    assert consumed == 1
+    assert len(starts) == 1 and starts[0]["status"] == 413

@@ -39,20 +39,40 @@ class UploadBodyLimitMiddleware:
                 pass
 
         seen = 0
+        exceeded = False
+        response_started = False
 
         async def limited_receive():
-            nonlocal seen
+            nonlocal seen, exceeded
+            if exceeded:
+                raise UploadBodyTooLarge
             message = await receive()
             if message.get("type") == "http.request":
                 seen += len(message.get("body", b""))
                 if seen > self.limit:
+                    exceeded = True
                     raise UploadBodyTooLarge
             return message
 
+        async def guarded_send(message):
+            nonlocal response_started
+            if exceeded:
+                return
+            if message.get("type") == "http.response.start":
+                response_started = True
+            await send(message)
+
         try:
-            await self.app(scope, limited_receive, send)
+            await self.app(scope, limited_receive, guarded_send)
         except UploadBodyTooLarge:
-            await self._reject(send)
+            exceeded = True
+        if exceeded:
+            if not response_started:
+                await self._reject(send)
+            else:
+                # An unusual ASGI app started its response before consuming the
+                # request body. Never emit a second response-start frame.
+                await send({"type": "http.response.body", "body": b"", "more_body": False})
 
     @staticmethod
     async def _reject(send) -> None:

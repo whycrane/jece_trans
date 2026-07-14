@@ -154,8 +154,9 @@ def test_persistent_ids_and_path_references_protect_legacy_shaped_groups(
     assert cleanup_legacy_jobs(
         now=now, retention_hours=24, upload_dir=upload, output_dir=output,
         session_factory=_factory(db_session),
-    ) == 0
-    assert all(path.exists() for path in (*task_paths, *referenced_paths, *document_paths, *asset_paths))
+    ) == 1
+    assert all(path.exists() for path in (*task_paths, *document_paths, *asset_paths))
+    assert all(not path.exists() for path in referenced_paths)
 
 
 def test_explicit_active_id_protects_restart_orphan(db_session, tmp_path):
@@ -213,6 +214,7 @@ def test_candidate_limit_and_filtered_queries_do_not_load_full_history(
     assert removed == 2
     assert len([job_id for job_id in candidate_ids if not (upload / f"{job_id}.xlsx").exists()]) == 2
     assert statements and all("where" in statement for statement in statements)
+    assert all("cast(" not in statement and "like '%" not in statement for statement in statements)
 
 
 def test_stale_strict_temporary_upload_is_cleaned_without_rglob(db_session, tmp_path, monkeypatch):

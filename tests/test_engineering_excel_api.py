@@ -585,11 +585,95 @@ def test_stale_pending_tombstone_recovers_when_database_was_not_committed(
     upload = isolated_paths.data / task.result["upload_path"]
     tombstone, _ = api._stage_task_files(task, "d" * 32)
     assert not upload.exists() and not output.exists()
-    old = (utcnow() - timedelta(hours=48)).timestamp()
+    old = (utcnow() - timedelta(seconds=90)).timestamp()
     os.utime(tombstone.root, (old, old))
     assert api.cleanup_engineering_trash(
-        now=utcnow(), retention_hours=24, session_factory=isolated_paths.factory,
+        now=utcnow(), retention_hours=24, pending_stale_seconds=60,
+        session_factory=isolated_paths.factory,
     ) == 0
     assert upload.exists() and output.exists() and not tombstone.root.exists()
     db_session.expire_all()
     assert db_session.get(TaskRecord, task_id).status == "done"
+
+
+def test_uncertain_commit_verified_as_committed_does_not_restore(
+    db_session, users, isolated_paths, monkeypatch,
+):
+    alice, *_ = users
+    task_id = _upload(_client(db_session, alice)).json()["task_id"]
+    task, output, _ = _finish(db_session, task_id, isolated_paths)
+    upload = isolated_paths.data / task.result["upload_path"]
+    real_commit = db_session.commit
+
+    def committed_then_error():
+        real_commit()
+        raise RuntimeError("connection lost after COMMIT")
+
+    monkeypatch.setattr(db_session, "commit", committed_then_error)
+    api._commit_task_removal(
+        db_session, task, status="deleted", stage="已删除",
+        action="engineering_excel_delete", actor_id=alice.id, reason="test",
+    )
+    assert not upload.exists() and not output.exists()
+    assert list(isolated_paths.trash.iterdir()) == []
+    with isolated_paths.factory() as verification:
+        assert verification.get(TaskRecord, task_id).status == "deleted"
+
+
+def test_uncertain_commit_verification_failure_leaves_pending_tombstone(
+    db_session, users, isolated_paths, monkeypatch,
+):
+    alice, *_ = users
+    task_id = _upload(_client(db_session, alice)).json()["task_id"]
+    task, output, _ = _finish(db_session, task_id, isolated_paths)
+    upload = isolated_paths.data / task.result["upload_path"]
+    monkeypatch.setattr(db_session, "commit", lambda: (_ for _ in ()).throw(
+        RuntimeError("commit outcome unknown")
+    ))
+
+    def unavailable_verification():
+        raise RuntimeError("database unavailable")
+
+    with pytest.raises(RuntimeError):
+        api._commit_task_removal(
+            db_session, task, status="deleted", stage="已删除",
+            action="engineering_excel_delete", actor_id=alice.id, reason="test",
+            verification_factory=unavailable_verification,
+        )
+    assert not upload.exists() and not output.exists()
+    tombstones = list(isolated_paths.trash.iterdir())
+    assert len(tombstones) == 1
+    manifest = json.loads((tombstones[0] / "manifest.json").read_text())
+    assert manifest["state"] == "pending"
+    with isolated_paths.factory() as verification:
+        assert verification.get(TaskRecord, task_id).status == "done"
+
+
+def test_recent_pending_reconciliation_purges_hidden_and_skips_active_operation(
+    db_session, users, isolated_paths,
+):
+    alice, *_ = users
+    task_id = _upload(_client(db_session, alice)).json()["task_id"]
+    task, _, _ = _finish(db_session, task_id, isolated_paths)
+    tombstone, _ = api._stage_task_files(task, "e" * 32)
+    task.status = "deleted"
+    task.result = api._cleared_result(task)
+    db_session.commit()
+    recent = (utcnow() - timedelta(seconds=90)).timestamp()
+    os.utime(tombstone.root, (recent, recent))
+    with api._ACTIVE_TOMBSTONES_LOCK:
+        api._ACTIVE_TOMBSTONES.add(tombstone.root.name)
+    try:
+        assert api.cleanup_engineering_trash(
+            now=utcnow(), pending_stale_seconds=60,
+            session_factory=isolated_paths.factory,
+        ) == 0
+        assert tombstone.root.exists()
+    finally:
+        with api._ACTIVE_TOMBSTONES_LOCK:
+            api._ACTIVE_TOMBSTONES.discard(tombstone.root.name)
+    assert api.cleanup_engineering_trash(
+        now=utcnow(), pending_stale_seconds=60,
+        session_factory=isolated_paths.factory,
+    ) == 1
+    assert not tombstone.root.exists()

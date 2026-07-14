@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import shutil
+import threading
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -14,7 +15,7 @@ from typing import Any
 from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse
 from sqlalchemy import select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, sessionmaker
 
 from auth import current_admin, current_user
 from config import DATA_DIR, OUTPUT_DIR, TRASH_DIR, UPLOAD_DIR, settings
@@ -30,6 +31,8 @@ router = APIRouter()
 _TERMINAL = {"done", "error", "cancelled"}
 _HIDDEN = {"deleted", "expired"}
 _CHUNK = 1024 * 1024
+_ACTIVE_TOMBSTONES: set[str] = set()
+_ACTIVE_TOMBSTONES_LOCK = threading.Lock()
 
 
 def _safe_filename(value: str | None) -> str:
@@ -402,9 +405,20 @@ def _commit_task_removal(
     action: str,
     actor_id: str | None,
     reason: str,
+    verification_factory=None,
 ) -> None:
     task_id = task.id
-    tombstone, mismatches = _stage_task_files(task, new_id())
+    original_status = task.status
+    original_result = dict(task.result or {})
+    operation_id = new_id()
+    with _ACTIVE_TOMBSTONES_LOCK:
+        _ACTIVE_TOMBSTONES.add(operation_id)
+    try:
+        tombstone, mismatches = _stage_task_files(task, operation_id)
+    except BaseException:
+        with _ACTIVE_TOMBSTONES_LOCK:
+            _ACTIVE_TOMBSTONES.discard(operation_id)
+        raise
     try:
         _audit_path_mismatches(db, task, mismatches, actor_id)
         task.result = _cleared_result(task)
@@ -415,21 +429,61 @@ def _commit_task_removal(
             metadata_json={"task_id": task.id, "reason": reason},
         ))
         db.commit()
-    except BaseException:
+    except BaseException as commit_error:
         try:
             db.rollback()
-        finally:
+        except Exception:
+            pass
+        factory = verification_factory or sessionmaker(
+            bind=db.get_bind(), expire_on_commit=False, class_=Session
+        )
+        state = "unknown"
+        try:
+            with factory() as verification_db:
+                persisted = verification_db.get(TaskRecord, task_id)
+                persisted_result = dict(persisted.result or {}) if persisted else {}
+                paths_cleared = not any(
+                    persisted_result.get(key)
+                    for key in ("upload_path", "output_path", "report_path", "render_check_path")
+                )
+                if persisted and persisted.status in _HIDDEN and paths_cleared:
+                    state = "committed"
+                elif (
+                    persisted and persisted.status == original_status
+                    and all(persisted_result.get(key) == original_result.get(key) for key in (
+                        "upload_path", "output_path", "report_path", "render_check_path"
+                    ))
+                ):
+                    state = "not_committed"
+        except Exception:
+            state = "unknown"
+
+        if state == "committed":
+            try:
+                tombstone.write_state("committed")
+            except OSError:
+                pass
+            tombstone.purge()
+            return
+        if state == "not_committed":
             restored = tombstone.restore()
-        if not restored:
-            logging.getLogger("uvicorn.error").error(
-                "工程 Excel 文件补偿恢复失败 task_id=%s", task_id
-            )
-        raise
-    try:
-        tombstone.write_state("committed")
-    except OSError:
-        pass
-    tombstone.purge()
+            if not restored:
+                logging.getLogger("uvicorn.error").error(
+                    "工程 Excel 文件补偿恢复失败 task_id=%s", task_id
+                )
+        # Unknown state deliberately leaves a pending tombstone for startup
+        # reconciliation; guessing could either lose a committed deletion or
+        # strand an otherwise readable task.
+        raise commit_error
+    else:
+        try:
+            tombstone.write_state("committed")
+        except OSError:
+            pass
+        tombstone.purge()
+    finally:
+        with _ACTIVE_TOMBSTONES_LOCK:
+            _ACTIVE_TOMBSTONES.discard(operation_id)
 
 
 def _cleared_result(task: TaskRecord) -> dict:
@@ -521,8 +575,8 @@ async def admin_cleanup_engineering_excel(
 
 
 def cleanup_engineering_trash(
-    *, now: datetime | None = None, retention_hours: int | None = None, max_items: int = 200,
-    session_factory=None,
+    *, now: datetime | None = None, retention_hours: int | None = None,
+    pending_stale_seconds: int = 60, session_factory=None,
 ) -> int:
     now = now or datetime.now(timezone.utc)
     hours = settings.clean_retention_hours if retention_hours is None else retention_hours
@@ -531,19 +585,18 @@ def cleanup_engineering_trash(
     if not TRASH_DIR.is_dir():
         return 0
     session_factory = session_factory or SessionLocal
-    considered = 0
+    with _ACTIVE_TOMBSTONES_LOCK:
+        active_operations = set(_ACTIVE_TOMBSTONES)
     for path in TRASH_DIR.iterdir():
         if (
             len(path.name) != 32 or any(ch not in "0123456789abcdef" for ch in path.name)
             or path.is_symlink() or not path.is_dir()
         ):
             continue
-        considered += 1
-        if considered > max_items:
-            break
+        if path.name in active_operations:
+            continue
         try:
-            if path.lstat().st_mtime > cutoff:
-                continue
+            age_seconds = now.timestamp() - path.lstat().st_mtime
             manifest = json.loads((path / "manifest.json").read_text(encoding="utf-8"))
             task_id = manifest.get("task_id")
             if (
@@ -553,7 +606,13 @@ def cleanup_engineering_trash(
                 continue
             with session_factory() as db:
                 task = db.get(TaskRecord, task_id)
+            if task and task.status in _HIDDEN:
+                shutil.rmtree(path)
+                removed += 1
+                continue
             if task and task.status not in _HIDDEN:
+                if age_seconds < pending_stale_seconds:
+                    continue
                 moves = []
                 if manifest.get("upload"):
                     moves.append((UPLOAD_DIR / f"{task_id}.xlsx", path / "upload.xlsx"))
@@ -564,14 +623,19 @@ def cleanup_engineering_trash(
                     "output": bool(manifest.get("output")),
                 }).restore()
                 continue
-            if not task:
+            if not task and path.lstat().st_mtime > cutoff:
                 continue
             shutil.rmtree(path)
             removed += 1
         except OSError:
             continue
         except (UnicodeError, json.JSONDecodeError, TypeError):
-            continue
+            try:
+                if path.lstat().st_mtime <= cutoff:
+                    shutil.rmtree(path)
+                    removed += 1
+            except OSError:
+                pass
     return removed
 
 
