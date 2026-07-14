@@ -236,6 +236,14 @@ def test_protects_valid_standard_grade_and_revision_designations(standard):
     assert protected.text == "Use {{P0001}} FLANGE"
 
 
+@pytest.mark.parametrize("standard", ["ASTM A106 Gr.B", "ASTM A106 Gr. B"])
+def test_astm_grade_spacing_variants_do_not_consume_following_description(standard):
+    protected = protect_engineering_text(f"{standard} FLANGE DIMENSIONS")
+
+    assert protected.tokens == (("{{P0001}}", standard),)
+    assert protected.text == "{{P0001}} FLANGE DIMENSIONS"
+
+
 @pytest.mark.parametrize("tag", ["P-416A/B/C", "FI/FE-332A/B/C"])
 def test_protects_multi_train_tags_with_repeated_suffixes(tag):
     protected = protect_engineering_text(f"Check {tag} now")
