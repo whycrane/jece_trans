@@ -129,7 +129,27 @@ def test_dockerfile_installs_office_runtime_for_non_root_user():
 
 
 def test_deployment_env_is_ignored():
-    ignored = (ROOT / ".gitignore").read_text(encoding="utf-8")
-    docker_ignored = (ROOT / ".dockerignore").read_text(encoding="utf-8")
-    assert ".env.dockpilot" in ignored
-    assert ".env.dockpilot" in docker_ignored
+    ignored = set((ROOT / ".gitignore").read_text(encoding="utf-8").splitlines())
+    docker_ignored = set((ROOT / ".dockerignore").read_text(encoding="utf-8").splitlines())
+    sensitive_paths = {
+        ".env",
+        ".env.dockpilot",
+        "data/",
+        "uploads/",
+        "outputs/",
+        "backups/",
+    }
+    for path in sensitive_paths:
+        assert path in ignored, (".gitignore", path)
+        assert path in docker_ignored, (".dockerignore", path)
+
+
+def test_readme_compose_workflow_uses_deployment_environment():
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    prepare = ".venv/bin/python scripts/prepare_dockpilot_env.py --start-tls"
+    compose = "docker compose up -d --build"
+    assert "cp .env.example .env" not in readme
+    assert prepare in readme
+    assert readme.index(prepare) < readme.index(compose)
+    assert "本地部署凭据" in readme
+    assert "不要提交 `.env.dockpilot`" in readme

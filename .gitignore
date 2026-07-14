@@ -7,4 +7,5 @@ data/
 dist/
 uploads/
 outputs/
+backups/
 .DS_Store

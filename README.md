@@ -24,11 +24,13 @@ DocumentIR → 翻译模型 → 确定性质量检查 → 可选文本/VL复核
 生产环境需要 Linux、Docker Compose、可访问的 LDAP、MinerU/GPUStack/OCR 院内端点：
 
 ```bash
-cp .env.example .env
-# 修改 ADMIN_PASSWORD、SESSION_SECRET、POSTGRES_PASSWORD 和 LDAP 配置；
-# 截图或历史配置中暴露过的 LDAP 服务密码必须先轮换。
+python3 -m venv .venv
+.venv/bin/pip install -r requirements.txt
+.venv/bin/python scripts/prepare_dockpilot_env.py --start-tls
 docker compose up -d --build
 ```
+
+准备脚本会安全询问已轮换的 LDAP 服务账号密码，只把本地部署凭据写入权限为 `0600` 的 `.env.dockpilot`，并生成管理员、会话和数据库随机密钥。立即保存脚本显示的管理员密码；不要提交 `.env.dockpilot`。
 
 ### DockPilot 纯内网离线部署
 
