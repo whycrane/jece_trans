@@ -381,9 +381,11 @@ async def revoke_admin(username: str, db: Session = Depends(get_db), admin: User
     normalized = normalize_username(username)
     if normalized in settings.ldap_admin_users:
         raise HTTPException(409, "初始管理员不能撤销")
-    target = db.scalar(select(User).where(User.username == normalized))
+    target = find_directory_user(db, normalized)
     if not target:
-        raise HTTPException(404, "用户不存在")
+        raise HTTPException(404, "LDAP中未找到该用户")
+    if normalize_username(target.username) in settings.ldap_admin_users:
+        raise HTTPException(409, "初始管理员不能撤销")
     target.is_admin = False
     db.add(AuditEvent(actor_id=admin.id, action="admin_revoke", target_user_id=target.id))
     return {"ok": True, "user": {"username": target.username, "display_name": target.display_name,

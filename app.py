@@ -503,7 +503,14 @@ def _sample_ocr_png() -> bytes:
 
 
 @app.get("/admin", response_class=HTMLResponse)
-async def admin_page(request: Request, admin=Depends(current_admin)):
+async def admin_page(request: Request, db=Depends(get_db)):
+    try:
+        user = current_user(request, db)
+    except HTTPException as err:
+        if err.status_code == 401:
+            return RedirectResponse("/login", status_code=303)
+        raise
+    admin = current_admin(user)
     return templates.TemplateResponse(
         request, "admin.html",
         {"user_id": admin.id, **_page_ctx("admin")},

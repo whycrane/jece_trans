@@ -103,6 +103,12 @@ def test_admin_can_revoke_a_database_granted_admin(db_session, monkeypatch):
     target = User(username="employee.one", display_name="Employee One", is_admin=True)
     db_session.add_all([admin, target])
     db_session.flush()
+    resolved = []
+    monkeypatch.setattr(
+        document_api,
+        "find_directory_user",
+        lambda db, username: resolved.append(username) or target,
+    )
     client = _client_as(db_session, admin)
     try:
         response = client.delete("/api/admin/users/Employee.One/admin")
@@ -110,6 +116,7 @@ def test_admin_can_revoke_a_database_granted_admin(db_session, monkeypatch):
         app.dependency_overrides.clear()
 
     assert response.status_code == 200
+    assert resolved == ["employee.one"]
     assert target.is_admin is False
     event = db_session.scalar(select(AuditEvent).where(AuditEvent.action == "admin_revoke"))
     assert event.actor_id == admin.id
@@ -139,26 +146,61 @@ def test_app_admin_api_uses_live_database_admin_permission(db_session):
     client = _client_as(db_session, ordinary)
     try:
         response = client.get("/api/admin/config")
-        page_response = client.get("/admin")
     finally:
         app.dependency_overrides.clear()
 
     assert response.status_code == 403
-    assert page_response.status_code == 403
 
 
-def test_authenticated_admin_can_open_admin_page(db_session):
+def test_authenticated_admin_can_open_admin_page(db_session, monkeypatch):
     admin = User(username="wangheyao", display_name="王鹤尧", is_admin=True)
     db_session.add(admin)
     db_session.flush()
-    client = _client_as(db_session, admin)
+    app.dependency_overrides[get_db] = lambda: db_session
+    monkeypatch.setattr(document_api, "authenticate", lambda db, username, password: admin)
+    client = TestClient(app)
     try:
+        login = client.post(
+            "/api/auth/login",
+            data={"username": admin.username, "password": "valid-password"},
+            follow_redirects=False,
+        )
         response = client.get("/admin")
     finally:
         app.dependency_overrides.clear()
 
+    assert login.status_code == 303
     assert response.status_code == 200
     assert "管理员配置" in response.text
+
+
+def test_authenticated_non_admin_cannot_open_admin_page(db_session, monkeypatch):
+    ordinary = User(username="employee.one", display_name="Employee One", is_admin=False)
+    db_session.add(ordinary)
+    db_session.flush()
+    app.dependency_overrides[get_db] = lambda: db_session
+    monkeypatch.setattr(document_api, "authenticate", lambda db, username, password: ordinary)
+    client = TestClient(app)
+    try:
+        client.post(
+            "/api/auth/login",
+            data={"username": ordinary.username, "password": "valid-password"},
+            follow_redirects=False,
+        )
+        response = client.get("/admin")
+    finally:
+        app.dependency_overrides.clear()
+
+    assert response.status_code == 403
+
+
+def test_unauthenticated_admin_page_redirects_to_login():
+    client = TestClient(app, follow_redirects=False)
+
+    response = client.get("/admin")
+
+    assert response.status_code == 303
+    assert response.headers["location"] == "/login"
 
 
 def test_separate_admin_password_routes_are_removed():
