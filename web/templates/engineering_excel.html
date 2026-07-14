@@ -9,7 +9,7 @@
 <div class="wrap engineering-wrap" id="engineering-excel-app" data-user-key="{{ user.id }}">
   <aside class="retention-notice" role="note">
     <strong>仅阶段性保存</strong>
-    <span>原文件、译文和质量报告默认在 24 小时后自动清理，请完成后及时下载。</span>
+    <span>原文件、译文和质量报告默认在 {{ retention_label }}后自动清理，请完成后及时下载。</span>
   </aside>
 
   <section class="card engineering-card" aria-labelledby="engineering-upload-title">
@@ -54,9 +54,9 @@
       <span class="task-status" id="engineering-status">等待中</span>
     </div>
 
-    <div class="engineering-progress" aria-live="polite" aria-atomic="true">
+    <div class="engineering-progress">
       <div class="progress-track" aria-hidden="true"><span id="engineering-progress-bar"></span></div>
-      <div class="progress-copy">
+      <div class="progress-copy" aria-live="polite" aria-atomic="true">
         <span id="engineering-stage">准备上传…</span>
         <span id="engineering-percent">0%</span>
       </div>
@@ -92,7 +92,7 @@
       <button type="button" class="btn ghost" id="engineering-close" hidden>关闭此任务</button>
       <button type="button" class="btn danger" id="engineering-delete" hidden>删除平台文件</button>
     </div>
-    <p class="retry-note" id="engineering-retry" hidden>如需重试，请重新选择原文件并发起新任务。</p>
+    <p class="retry-note" id="engineering-retry" hidden>如需重试，请先关闭此任务，再重新选择原文件并发起新任务。</p>
   </section>
 </div>
 {% endblock %}

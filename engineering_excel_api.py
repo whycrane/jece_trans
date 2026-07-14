@@ -43,6 +43,13 @@ def _domain_override_choices() -> tuple[dict[str, str], ...]:
     } for value, profile in DOMAIN_OVERRIDE_PROFILES.items())
 
 
+def _retention_label(hours: int) -> str:
+    if hours > 0 and hours % 24 == 0:
+        days = hours // 24
+        return f"{days} 天"
+    return f"{hours} 小时"
+
+
 @router.get("/engineering-excel", response_class=HTMLResponse)
 async def engineering_excel_page(request: Request, user: User = Depends(current_user)):
     return request.app.state.templates.TemplateResponse(
@@ -52,6 +59,7 @@ async def engineering_excel_page(request: Request, user: User = Depends(current_
             "active": "engineering_excel",
             "user": user,
             "domain_override_choices": _domain_override_choices(),
+            "retention_label": _retention_label(settings.clean_retention_hours),
         },
     )
 
@@ -220,10 +228,10 @@ async def list_engineering_excel_tasks(
     db: Session = Depends(get_db), user: User = Depends(current_user),
 ):
     query = select(TaskRecord).where(
-        TaskRecord.kind == "engineering_excel", TaskRecord.status.notin_(_HIDDEN)
+        TaskRecord.kind == "engineering_excel",
+        TaskRecord.status.notin_(_HIDDEN),
+        TaskRecord.user_id == user.id,
     )
-    if not user.is_admin:
-        query = query.where(TaskRecord.user_id == user.id)
     tasks = db.scalars(query.order_by(TaskRecord.created_at.desc()).limit(200)).all()
     return {"tasks": [public_task(task) for task in tasks]}
 

@@ -14,7 +14,7 @@
   <link rel="stylesheet" href="/static/app.css" />
   {% block head %}{% endblock %}
 </head>
-<body>
+<body{% if user is defined %} data-user-key="{{ user.id }}"{% endif %}>
   <div class="app">
     <aside class="sidebar">
       <div class="brand">

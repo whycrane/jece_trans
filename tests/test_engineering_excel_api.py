@@ -4,6 +4,8 @@ import asyncio
 import io
 import json
 import os
+import shutil
+import subprocess
 import threading
 from datetime import timedelta
 from pathlib import Path
@@ -117,6 +119,7 @@ def test_engineering_excel_page_copy_options_and_navigation(db_session, users):
     assert "仅阶段性保存" in html
     assert "自动识别专业场景" in html
     assert "/static/engineering_excel.js" in html
+    assert f'<body data-user-key="{alice.id}">' in html
     assert 'accept=".xlsx"' in html
     assert 'id="engineering-drop" role="button" tabindex="0"' in html
     assert "保持自动识别（推荐）" in html
@@ -130,6 +133,16 @@ def test_engineering_excel_page_copy_options_and_navigation(db_session, users):
     assert 'href="/admin"' in _client(db_session, admin).get("/engineering-excel").text
 
 
+def test_engineering_excel_page_uses_configured_retention(db_session, users, monkeypatch):
+    alice, *_ = users
+    monkeypatch.setattr(
+        api, "settings", SimpleNamespace(clean_retention_hours=48)
+    )
+    html = _client(db_session, alice).get("/engineering-excel").text
+    assert "默认在 2 天后自动清理" in html
+    assert api._retention_label(36) == "36 小时"
+
+
 def test_engineering_excel_script_is_isolated_and_xss_safe():
     script = Path("web/static/engineering_excel.js").read_text(encoding="utf-8")
     assert 'const API = "/api/engineering-excel"' in script
@@ -140,6 +153,43 @@ def test_engineering_excel_script_is_isolated_and_xss_safe():
     assert "Object.prototype.hasOwnProperty.call(reportSummary, key)" in script
     assert '? String(reportSummary[key]) : "—"' in script
     assert "visibilitychange" in script and "beforeunload" in script
+    assert "new AbortController()" in script
+    assert "currentTask === id && taskGate.matches(id, capturedGeneration)" in script
+    assert "if (!isCurrent(id, capturedGeneration)) return" in script
+    assert 'response.status === 401 || response.status === 403' in script
+    assert 'window.location.assign("/login")' in script
+    assert 'fetch(API + "/tasks"' in script
+    assert "上传完成前请勿关闭页面" in script
+    assert "xhr.abort" not in script and "activeUpload" not in script
+    assert 'stop.hidden = !ACTIVE_STATES.has(next)' in script
+    assert 'close.hidden = !(currentTask && TERMINAL_STATES.has(next))' in script
+    assert "clearSavedTask();\n    if (task.status" not in script
+
+    sidebar = Path("web/static/sidebar.js").read_text(encoding="utf-8")
+    assert 'document.body.dataset.userKey' in sidebar
+    assert '"jcec:engineering-excel:" + userKey' in sidebar
+    assert '"/api/engineering-excel/tasks/"' in sidebar
+    assert '"/api/jobs/" + encodeURIComponent(id)' in sidebar
+    assert "innerHTML" not in sidebar and "textContent" in sidebar
+
+
+def test_slow_old_task_response_cannot_clear_new_task():
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node is unavailable")
+    subprocess.run(
+        [node, "tests/js/test_engineering_excel_generation.js"],
+        cwd=Path(__file__).parents[1], check=True,
+    )
+
+
+def test_progress_live_region_does_not_wrap_stage_list(db_session, users):
+    alice, *_ = users
+    html = _client(db_session, alice).get("/engineering-excel").text
+    live_start = html.index('class="progress-copy" aria-live="polite"')
+    live_end = html.index("</div>", live_start)
+    stages = html.index('class="engineering-stages"')
+    assert live_start < live_end < stages
 
 
 def test_report_summary_keeps_real_zero_and_omits_missing_or_invalid_counts():
@@ -175,6 +225,17 @@ def test_upload_is_persistent_owned_and_audited(db_session, users, isolated_path
 
     assert _client(db_session, bob).get(f"/api/engineering-excel/tasks/{task.id}").status_code == 404
     assert _client(db_session, admin).get(f"/api/engineering-excel/tasks/{task.id}").status_code == 200
+
+
+def test_task_list_is_current_user_only_even_for_admin(db_session, users):
+    alice, _, admin = users
+    alice_id = _upload(_client(db_session, alice)).json()["task_id"]
+    admin_id = _upload(_client(db_session, admin)).json()["task_id"]
+    alice_tasks = _client(db_session, alice).get("/api/engineering-excel/tasks").json()["tasks"]
+    admin_tasks = _client(db_session, admin).get("/api/engineering-excel/tasks").json()["tasks"]
+    assert [task["id"] for task in alice_tasks] == [alice_id]
+    assert [task["id"] for task in admin_tasks] == [admin_id]
+    assert all(task["status"] == "queued" for task in alice_tasks + admin_tasks)
 
 
 def test_invalid_override_and_bad_workbook_leave_no_side_effects(db_session, users, isolated_paths):

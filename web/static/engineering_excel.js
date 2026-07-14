@@ -2,12 +2,33 @@
 (function () {
   "use strict";
 
-  const root = document.getElementById("engineering-excel-app");
+  class TaskGenerationGate {
+    constructor() {
+      this.generation = 0;
+      this.taskId = null;
+    }
+    select(taskId) {
+      this.generation += 1;
+      this.taskId = taskId;
+      return { taskId: taskId, generation: this.generation };
+    }
+    invalidate() {
+      this.generation += 1;
+    }
+    matches(taskId, generation) {
+      return this.taskId === taskId && this.generation === generation;
+    }
+  }
+
+  if (typeof module !== "undefined" && module.exports) module.exports = TaskGenerationGate;
+  const root = typeof document !== "undefined" ? document.getElementById("engineering-excel-app") : null;
   if (!root) return;
 
   const API = "/api/engineering-excel";
   const STAGES = ["解析工作簿", "识别专业场景", "规划术语", "翻译", "一致性复核", "生成文件", "版式检查"];
   const STATES = new Set(["idle", "uploading", "queued", "running", "done", "error", "cancelled", "expired", "deleted"]);
+  const ACTIVE_STATES = new Set(["queued", "running"]);
+  const TERMINAL_STATES = new Set(["done", "error", "cancelled"]);
   const TASK_ID = /^[a-f0-9]{32}$/;
   const storageKey = "jcec:engineering-excel:" + root.dataset.userKey + ":current-task";
 
@@ -40,26 +61,50 @@
   let state = "idle";
   let currentTask = null;
   let currentFilename = "";
+  const taskGate = new TaskGenerationGate();
   let pollTimer = null;
+  let pollController = null;
   let pollFailures = 0;
-  let activeUpload = null;
   let disposed = false;
+  let recovering = false;
+  let redirectTimer = null;
 
   function savedTask() {
     try {
       const value = JSON.parse(localStorage.getItem(storageKey) || "null");
       return value && TASK_ID.test(value.id) ? value : null;
-    } catch (_) {
-      return null;
-    }
+    } catch (_) { return null; }
   }
 
   function saveTask(id, name) {
-    try { localStorage.setItem(storageKey, JSON.stringify({ id: id, filename: name || "" })); } catch (_) {}
+    try { localStorage.setItem(storageKey, JSON.stringify({ id: id, filename: name || "" })); }
+    catch (_) {}
   }
 
   function clearSavedTask() {
     try { localStorage.removeItem(storageKey); } catch (_) {}
+  }
+
+  function invalidatePolling() {
+    taskGate.invalidate();
+    clearTimeout(pollTimer);
+    pollTimer = null;
+    if (pollController) pollController.abort();
+    pollController = null;
+  }
+
+  function selectTask(id, name) {
+    invalidatePolling();
+    currentTask = id;
+    currentFilename = name || "";
+    taskGate.select(id);
+    pollFailures = 0;
+    taskFilename.textContent = currentFilename;
+    return taskGate.generation;
+  }
+
+  function isCurrent(id, capturedGeneration) {
+    return !disposed && currentTask === id && taskGate.matches(id, capturedGeneration);
   }
 
   function setState(next) {
@@ -71,11 +116,14 @@
       done: "已完成", error: "失败", cancelled: "已停止", expired: "已过期", deleted: "已删除",
     }[next];
     statusBadge.className = "task-status " + next;
-    stop.hidden = !(next === "queued" || next === "running" || next === "uploading");
-    close.hidden = next !== "done";
-    remove.hidden = !currentTask || !["done", "error", "cancelled"].includes(next);
-    retry.hidden = !["error", "cancelled", "expired", "deleted"].includes(next);
-    start.disabled = !fileInput.files.length || ["uploading", "queued", "running"].includes(next);
+    stop.hidden = !ACTIVE_STATES.has(next);
+    close.hidden = !(currentTask && TERMINAL_STATES.has(next));
+    remove.hidden = !(currentTask && TERMINAL_STATES.has(next));
+    retry.hidden = !(next === "error" || next === "cancelled" || next === "expired" || next === "deleted");
+    retry.textContent = currentTask
+      ? "如需重试，请先关闭此任务，再重新选择原文件并发起新任务。"
+      : "如需重试，请重新选择原文件并发起新任务。";
+    start.disabled = !fileInput.files.length || currentTask !== null || next === "uploading";
   }
 
   function setProgress(value, label) {
@@ -110,7 +158,8 @@
     const data = result && typeof result === "object" ? result : {};
     const counts = data.report_summary && typeof data.report_summary === "object" ? data.report_summary : {};
     const domain = data.domain && typeof data.domain === "object" ? data.domain : {};
-    const disciplines = Array.isArray(domain.disciplines) ? domain.disciplines.filter(function (v) { return typeof v === "string"; }) : [];
+    const disciplines = Array.isArray(domain.disciplines)
+      ? domain.disciplines.filter(function (value) { return typeof value === "string"; }) : [];
     let domainText = "—";
     if (data.domain_override) {
       domainText = "手动指定：" + selectedOverrideLabel(data.domain_override);
@@ -133,8 +182,10 @@
     document.getElementById("summary-expiry").textContent = expiry;
     summary.hidden = false;
 
-    const low = Object.prototype.hasOwnProperty.call(counts, "low_confidence_cell_count") ? Number(counts.low_confidence_cell_count) : null;
-    const failed = Object.prototype.hasOwnProperty.call(counts, "failed_cells") ? Number(counts.failed_cells) : null;
+    const low = Object.prototype.hasOwnProperty.call(counts, "low_confidence_cell_count")
+      ? Number(counts.low_confidence_cell_count) : null;
+    const failed = Object.prototype.hasOwnProperty.call(counts, "failed_cells")
+      ? Number(counts.failed_cells) : null;
     const messages = [];
     if (low > 0) messages.push("有 " + low + " 个低置信项需要人工核对");
     if (failed > 0) messages.push("有 " + failed + " 个单元格翻译失败");
@@ -168,8 +219,9 @@
     drop.classList.toggle("has-file", valid);
     uploadIcon.textContent = valid ? "✓" : "⬆";
     dropText.textContent = valid ? file.name : defaultDropText;
-    filename.textContent = file && !valid ? "仅支持 .xlsx 文件，请重新选择。" : (valid ? "文件已就绪，可开始翻译。" : "");
-    start.disabled = !valid || ["uploading", "queued", "running"].includes(state);
+    filename.textContent = file && !valid
+      ? "仅支持 .xlsx 文件，请重新选择。" : (valid ? "文件已就绪，可开始翻译。" : "");
+    start.disabled = !valid || currentTask !== null || state === "uploading";
   }
 
   ["dragenter", "dragover"].forEach(function (name) {
@@ -192,51 +244,30 @@
   });
   fileInput.addEventListener("change", reflectFile);
 
-  function schedulePoll() {
-    if (disposed || !currentTask) return;
-    clearTimeout(pollTimer);
-    const normal = document.hidden ? 6000 : 1200;
-    const delay = Math.min(15000, normal * Math.pow(1.7, pollFailures));
-    pollTimer = setTimeout(pollTask, delay);
+  function handleAuthExpired() {
+    invalidatePolling();
+    setState("error");
+    setProgress(0, "登录已过期");
+    showError("登录已过期，即将返回登录页面。重新登录后可继续查看任务。");
+    clearTimeout(redirectTimer);
+    redirectTimer = setTimeout(function () { window.location.assign("/login"); }, 900);
   }
 
-  async function pollTask() {
-    if (disposed || !currentTask) return;
-    let response;
-    try {
-      response = await fetch(API + "/tasks/" + encodeURIComponent(currentTask), { credentials: "same-origin" });
-    } catch (_) {
-      pollFailures += 1;
-      stageText.textContent = "网络暂时不可用，正在重试…";
-      schedulePoll();
-      return;
-    }
-    if (response.status === 404) {
-      clearSavedTask();
-      currentTask = null;
-      setState("expired");
-      markStages("", "");
-      setProgress(0, "任务已删除或到期清理");
-      showError("该任务已删除或超过保存期限，请重新上传原文件。");
-      return;
-    }
-    if (!response.ok) {
-      pollFailures += 1;
-      const payload = await response.json().catch(function () { return {}; });
-      showError(safeDetail(payload, "读取任务状态失败，正在重试"));
-      schedulePoll();
-      return;
-    }
-    pollFailures = 0;
-    renderTask(await response.json());
+  function schedulePoll(id, capturedGeneration, immediate) {
+    if (!isCurrent(id, capturedGeneration) || pollTimer || pollController) return;
+    const normal = document.hidden ? 6000 : 1200;
+    const delay = immediate ? 0 : Math.min(15000, normal * Math.pow(1.7, pollFailures));
+    pollTimer = setTimeout(function () {
+      pollTimer = null;
+      pollTask(id, capturedGeneration);
+    }, delay);
   }
 
   function renderTask(task) {
     if (!task || !STATES.has(task.status)) {
       setState("error");
-      clearSavedTask();
-      showError("任务返回了无法识别的状态，请重新上传。");
-      return;
+      showError("任务返回了无法识别的状态。请保留任务并联系管理员核查。");
+      return false;
     }
     resetMessages();
     setState(task.status);
@@ -249,77 +280,174 @@
     if (task.status === "done") overall = 100;
     markStages(stage, task.status);
     setProgress(overall, stage);
-    if (task.status === "queued" || task.status === "running") {
-      schedulePoll();
-      return;
-    }
-    clearTimeout(pollTimer);
     if (task.status === "done") {
       renderSummary(task.result);
       download.href = API + "/tasks/" + encodeURIComponent(currentTask) + "/download";
       report.href = API + "/tasks/" + encodeURIComponent(currentTask) + "/report";
       download.hidden = false;
       report.hidden = false;
-      return;
+    } else {
+      download.hidden = true;
+      report.hidden = true;
+      summary.hidden = true;
+      if (task.status === "error") {
+        showError(typeof task.error === "string" && task.error
+          ? task.error : "翻译失败。关闭此任务后可重新上传。");
+      }
     }
-    clearSavedTask();
-    if (task.status === "error") showError(typeof task.error === "string" && task.error ? task.error : "翻译失败，请重新上传后重试。");
+    return ACTIVE_STATES.has(task.status);
+  }
+
+  async function pollTask(id, capturedGeneration) {
+    if (!isCurrent(id, capturedGeneration) || pollController) return;
+    const controller = new AbortController();
+    pollController = controller;
+    let shouldContinue = false;
+    try {
+      const response = await fetch(API + "/tasks/" + encodeURIComponent(id), {
+        credentials: "same-origin", signal: controller.signal,
+      });
+      if (!isCurrent(id, capturedGeneration)) return;
+      if (response.status === 401 || response.status === 403) {
+        handleAuthExpired();
+        return;
+      }
+      if (response.status === 404) {
+        invalidatePolling();
+        clearSavedTask();
+        currentTask = null;
+        setState("expired");
+        markStages("", "");
+        setProgress(0, "任务已删除或到期清理");
+        showError("该任务已删除或超过保存期限。正在检查是否有其他进行中的任务。");
+        recoverLatestActive(true);
+        return;
+      }
+      if (!response.ok) {
+        const payload = await response.json().catch(function () { return {}; });
+        if (!isCurrent(id, capturedGeneration)) return;
+        pollFailures += 1;
+        showError(safeDetail(payload, "读取任务状态失败，正在重试"));
+        shouldContinue = true;
+        return;
+      }
+      const task = await response.json();
+      if (!isCurrent(id, capturedGeneration)) return;
+      pollFailures = 0;
+      shouldContinue = renderTask(task);
+    } catch (error) {
+      if (error && error.name === "AbortError") return;
+      if (!isCurrent(id, capturedGeneration)) return;
+      pollFailures += 1;
+      stageText.textContent = "网络暂时不可用，正在重试…";
+      shouldContinue = true;
+    } finally {
+      if (pollController === controller) pollController = null;
+      if (shouldContinue && isCurrent(id, capturedGeneration)) {
+        schedulePoll(id, capturedGeneration, false);
+      }
+    }
+  }
+
+  async function recoverLatestActive(preserveMessage) {
+    if (disposed || currentTask || recovering || pollController) return;
+    recovering = true;
+    const capturedGeneration = taskGate.generation;
+    const controller = new AbortController();
+    pollController = controller;
+    try {
+      const response = await fetch(API + "/tasks", {
+        credentials: "same-origin", signal: controller.signal,
+      });
+      if (disposed || taskGate.generation !== capturedGeneration || currentTask) return;
+      if (response.status === 401 || response.status === 403) {
+        handleAuthExpired();
+        return;
+      }
+      if (!response.ok) {
+        if (!preserveMessage) showError("暂时无法恢复进行中的任务，可稍后刷新页面。");
+        return;
+      }
+      const payload = await response.json();
+      if (disposed || taskGate.generation !== capturedGeneration || currentTask) return;
+      const tasks = payload && Array.isArray(payload.tasks) ? payload.tasks : [];
+      const task = tasks.find(function (item) { return item && ACTIVE_STATES.has(item.status); });
+      if (!task || !TASK_ID.test(task.id)) {
+        if (!preserveMessage) setState("idle");
+        return;
+      }
+      const result = task.result && typeof task.result === "object" ? task.result : {};
+      const restoredName = typeof result.original_filename === "string" ? result.original_filename : "";
+      const selectedGeneration = selectTask(task.id, restoredName);
+      saveTask(task.id, restoredName);
+      taskPanel.hidden = false;
+      const active = renderTask(task);
+      if (active) schedulePoll(task.id, selectedGeneration, false);
+    } catch (error) {
+      if (!error || error.name !== "AbortError") {
+        if (!preserveMessage && !disposed && taskGate.generation === capturedGeneration) {
+          showError("网络暂时不可用，无法恢复进行中的任务。");
+        }
+      }
+    } finally {
+      if (pollController === controller) pollController = null;
+      recovering = false;
+    }
   }
 
   function uploadFile() {
     const file = fileInput.files[0];
-    if (!file || !file.name.toLowerCase().endsWith(".xlsx") || ["uploading", "queued", "running"].includes(state)) return;
+    if (!file || !file.name.toLowerCase().endsWith(".xlsx") || currentTask || state === "uploading") return;
+    invalidatePolling();
+    const uploadGeneration = taskGate.generation;
     resetMessages();
     summary.hidden = true;
     download.hidden = true;
     report.hidden = true;
-    currentTask = null;
     currentFilename = file.name;
     taskFilename.textContent = file.name;
     taskTitle.textContent = "上传工程 Excel";
     taskPanel.hidden = false;
     setState("uploading");
     markStages("", "");
-    setProgress(0, "正在上传…");
+    setProgress(0, "正在上传，上传完成前请勿关闭页面…");
 
     const body = new FormData();
     body.append("file", file);
     if (override.value) body.append("domain_override", override.value);
     const xhr = new XMLHttpRequest();
-    activeUpload = xhr;
     xhr.open("POST", API);
     xhr.upload.addEventListener("progress", function (event) {
-      if (event.lengthComputable) setProgress((event.loaded / event.total) * 5, "正在上传…");
+      if (!disposed && taskGate.generation === uploadGeneration && event.lengthComputable) {
+        setProgress((event.loaded / event.total) * 5, "正在上传，上传完成前请勿关闭页面…");
+      }
     });
     xhr.addEventListener("load", function () {
-      activeUpload = null;
+      if (disposed || taskGate.generation !== uploadGeneration) return;
       const payload = parseJson(xhr.responseText);
+      if (xhr.status === 401 || xhr.status === 403) {
+        handleAuthExpired();
+        return;
+      }
       if (xhr.status < 200 || xhr.status >= 300) {
         setState("error");
         showError(safeDetail(payload, "上传失败，请检查文件后重试。"));
         return;
       }
-      const id = payload.task_id;
-      if (!TASK_ID.test(id)) {
+      if (!TASK_ID.test(payload.task_id)) {
         setState("error");
         showError("服务返回的任务编号无效，请联系管理员。");
         return;
       }
-      currentTask = id;
-      saveTask(id, currentFilename);
-      setState("queued");
-      setProgress(0, "排队中…");
-      renderTask(payload.task);
+      const selectedGeneration = selectTask(payload.task_id, currentFilename);
+      saveTask(payload.task_id, currentFilename);
+      const active = renderTask(payload.task);
+      if (active) schedulePoll(payload.task_id, selectedGeneration, false);
     });
     xhr.addEventListener("error", function () {
-      activeUpload = null;
+      if (disposed || taskGate.generation !== uploadGeneration) return;
       setState("error");
-      showError("网络错误，上传失败，请稍后重试。");
-    });
-    xhr.addEventListener("abort", function () {
-      activeUpload = null;
-      setState("cancelled");
-      setProgress(0, "上传已停止");
+      showError("上传连接中断。服务端可能已经收到文件，重新进入此页面后会自动查找进行中的任务。");
     });
     xhr.send(body);
   }
@@ -327,40 +455,62 @@
   start.addEventListener("click", uploadFile);
 
   stop.addEventListener("click", async function () {
+    if (!currentTask || !ACTIVE_STATES.has(state)) return;
+    invalidatePolling();
+    const id = currentTask;
+    const capturedGeneration = taskGate.generation;
     stop.disabled = true;
-    if (state === "uploading" && activeUpload) {
-      activeUpload.abort();
-      stop.disabled = false;
-      return;
-    }
-    if (!currentTask) return;
     stageText.textContent = "正在停止…";
     try {
-      const response = await fetch(API + "/tasks/" + encodeURIComponent(currentTask) + "/cancel", {
+      const response = await fetch(API + "/tasks/" + encodeURIComponent(id) + "/cancel", {
         method: "POST", credentials: "same-origin",
       });
+      if (!isCurrent(id, capturedGeneration)) return;
+      if (response.status === 401 || response.status === 403) {
+        handleAuthExpired();
+        return;
+      }
       const payload = await response.json().catch(function () { return {}; });
-      if (!response.ok) showError(safeDetail(payload, "停止任务失败，请稍后重试。"));
-      else renderTask(payload);
+      if (!isCurrent(id, capturedGeneration)) return;
+      if (!response.ok) {
+        showError(safeDetail(payload, "停止任务失败，正在继续查询任务状态。"));
+        schedulePoll(id, capturedGeneration, false);
+      } else {
+        const active = renderTask(payload);
+        if (active) schedulePoll(id, capturedGeneration, false);
+      }
     } catch (_) {
-      showError("网络错误，停止请求未能送达。");
+      if (!isCurrent(id, capturedGeneration)) return;
+      showError("网络错误，停止请求状态未知，正在继续查询任务状态。");
+      schedulePoll(id, capturedGeneration, false);
     } finally {
-      stop.disabled = false;
+      if (isCurrent(id, capturedGeneration)) stop.disabled = false;
     }
   });
 
   remove.addEventListener("click", async function () {
-    if (!currentTask || !window.confirm("确定删除平台上的原文件、译文和质量报告吗？此操作不可恢复。")) return;
+    if (!currentTask || !TERMINAL_STATES.has(state)
+        || !window.confirm("确定删除平台上的原文件、译文和质量报告吗？此操作不可恢复。")) return;
+    invalidatePolling();
+    const id = currentTask;
+    const capturedGeneration = taskGate.generation;
     remove.disabled = true;
     try {
-      const response = await fetch(API + "/tasks/" + encodeURIComponent(currentTask), {
+      const response = await fetch(API + "/tasks/" + encodeURIComponent(id), {
         method: "DELETE", credentials: "same-origin",
       });
+      if (!isCurrent(id, capturedGeneration)) return;
+      if (response.status === 401 || response.status === 403) {
+        handleAuthExpired();
+        return;
+      }
       const payload = await response.json().catch(function () { return {}; });
+      if (!isCurrent(id, capturedGeneration)) return;
       if (!response.ok) {
         showError(safeDetail(payload, "删除失败，平台文件仍然保留。"));
         return;
       }
+      invalidatePolling();
       clearSavedTask();
       currentTask = null;
       download.hidden = true;
@@ -369,37 +519,43 @@
       setState("deleted");
       setProgress(0, "平台文件已删除");
     } catch (_) {
-      showError("网络错误，删除失败，平台文件仍然保留。");
+      if (isCurrent(id, capturedGeneration)) showError("网络错误，删除失败，平台文件仍然保留。");
     } finally {
-      remove.disabled = false;
+      if (isCurrent(id, capturedGeneration)) remove.disabled = false;
     }
   });
 
   close.addEventListener("click", function () {
+    if (!currentTask || !TERMINAL_STATES.has(state)) return;
+    invalidatePolling();
     clearSavedTask();
     currentTask = null;
+    currentFilename = "";
     taskPanel.hidden = true;
     setState("idle");
+    reflectFile();
   });
 
   document.addEventListener("visibilitychange", function () {
-    if (currentTask && (state === "queued" || state === "running")) schedulePoll();
+    if (currentTask && ACTIVE_STATES.has(state) && !pollTimer && !pollController) {
+      schedulePoll(currentTask, taskGate.generation, true);
+    }
   });
   window.addEventListener("beforeunload", function () {
     disposed = true;
-    clearTimeout(pollTimer);
+    invalidatePolling();
+    clearTimeout(redirectTimer);
   });
 
   const saved = savedTask();
   if (saved) {
-    currentTask = saved.id;
-    currentFilename = saved.filename || "";
-    taskFilename.textContent = currentFilename;
+    const restoredGeneration = selectTask(saved.id, saved.filename || "");
     taskPanel.hidden = false;
     setState("queued");
     setProgress(0, "正在恢复任务状态…");
-    pollTask();
+    schedulePoll(saved.id, restoredGeneration, true);
   } else {
     setState("idle");
+    recoverLatestActive(false);
   }
 })();

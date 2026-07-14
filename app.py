@@ -528,7 +528,7 @@ async def admin_page(request: Request, db=Depends(get_db)):
     admin = current_admin(user)
     return templates.TemplateResponse(
         request, "admin.html",
-        {"user_id": admin.id, **_page_ctx("admin")},
+        {"user_id": admin.id, "user": admin, **_page_ctx("admin")},
     )
 
 
