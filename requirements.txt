@@ -15,7 +15,8 @@ psycopg[binary]>=3.2
 redis>=5.0
 rq>=2.0
 ldap3>=2.9
-httpx>=0.27
+httpx==0.28.1
+httpcore==1.0.9
 weasyprint>=62.0
 alembic>=1.13
 PyYAML>=6.0

@@ -26,7 +26,7 @@ from core.engineering_protection import protect_engineering_text
 from core.ooxml_docx import scan_docx
 from core.ooxml_excel import scan_workbook, workbook_snapshot
 from scripts.translate_engineering_samples import (
-    DEFAULT_OUTPUT_DIR, SAMPLE_SPECS, publish_directory,
+    DEFAULT_OUTPUT_DIR, SAMPLE_SPECS, publish_directory, recover_directory_publication,
 )
 
 
@@ -385,10 +385,12 @@ def _atomic_json(path: Path, payload: dict[str, Any]) -> None:
 
 
 def run(output_dir: Path, soffice: str = "soffice") -> dict[str, Any]:
+    render_root = output_dir / "render-check"
+    if output_dir.exists():
+        recover_directory_publication(render_root)
     binary = shutil.which(soffice)
     if not binary:
         raise RuntimeError("LibreOffice/soffice 不可用")
-    render_root = output_dir / "render-check"
     render_stage = Path(tempfile.mkdtemp(prefix=".render-check-", dir=output_dir))
     try:
         records = []

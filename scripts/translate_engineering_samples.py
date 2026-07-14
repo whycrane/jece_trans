@@ -12,10 +12,13 @@ import socket
 import sys
 import tempfile
 from dataclasses import dataclass
+from importlib.metadata import version as package_version
 from pathlib import Path
 from types import MappingProxyType
 from typing import Callable, Iterable, Mapping
 from urllib.parse import urlsplit
+
+import httpx
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -23,9 +26,11 @@ if str(ROOT) not in sys.path:
 
 import config_store
 import core.engineering_excel_translator as excel_module
-from core.engineering_excel_translator import DefaultEngineeringServices, translate_engineering_excel
+from core.engineering_excel_translator import (
+    DefaultEngineeringServices, EngineeringExcelResult, translate_engineering_excel,
+)
 from core.glossary import load_glossary
-from core.layout_docx_translator import translate_layout_docx
+from core.layout_docx_translator import LayoutDocxResult, translate_layout_docx
 from core.llm_client import LLMClient
 from core.model_profiles import resolve_profile
 from core.ooxml_docx import scan_docx
@@ -38,6 +43,8 @@ SOURCE_ROOT = Path(
     "Cache/chat/file/202607"
 )
 DEFAULT_OUTPUT_DIR = ROOT / "outputs" / "engineering-office-translation-20260714"
+SUPPORTED_HTTPX_VERSION = "0.28.1"
+SUPPORTED_HTTPCORE_VERSION = "1.0.9"
 
 
 @dataclass(frozen=True)
@@ -76,6 +83,10 @@ SAMPLE_SPECS = (
 
 class PreflightBlocked(RuntimeError):
     """A safety or required-runtime condition prevents real translation."""
+
+
+class TranslationQualityBlocked(PreflightBlocked):
+    """A completed translator reported fallback units or failed critical QA."""
 
 
 @dataclass(frozen=True)
@@ -160,6 +171,7 @@ def _active_model_profiles(cfg: dict) -> tuple[dict, ...]:
 
 def preflight(output_dir: Path = DEFAULT_OUTPUT_DIR) -> PreflightResult:
     """Perform read-only validation; do not create output directories."""
+    validate_http_stack_versions()
     cfg = copy.deepcopy(config_store.get())
     if cfg.get("use_mock"):
         raise PreflightBlocked("管理员配置仍为 mock，拒绝生成样例译文")
@@ -224,32 +236,97 @@ class PinnedNetworkBackend:
         await self._delegate.sleep(seconds)
 
 
+def validate_http_stack_versions(
+    *, httpx_version: str | None = None, httpcore_version: str | None = None,
+) -> None:
+    actual_httpx = httpx_version or package_version("httpx")
+    actual_httpcore = httpcore_version or package_version("httpcore")
+    if (actual_httpx, actual_httpcore) != (SUPPORTED_HTTPX_VERSION, SUPPORTED_HTTPCORE_VERSION):
+        raise PreflightBlocked("HTTP 安全传输组件版本不兼容，拒绝连接")
+
+
+class _HttpcoreResponseStream(httpx.AsyncByteStream):
+    def __init__(self, stream) -> None:
+        self._stream = stream
+
+    async def __aiter__(self):
+        async for chunk in self._stream:
+            yield chunk
+
+    async def aclose(self) -> None:
+        await self._stream.aclose()
+
+
+class PinnedAsyncTransport(httpx.AsyncBaseTransport):
+    """Public httpx transport backed by a public httpcore connection pool."""
+
+    def __init__(self, pins: Mapping[tuple[str, int], tuple[str, ...]], *, delegate=None) -> None:
+        import httpcore
+
+        validate_http_stack_versions()
+        self._pool = httpcore.AsyncConnectionPool(
+            ssl_context=httpx.create_ssl_context(verify=True, trust_env=False),
+            retries=0,
+            network_backend=PinnedNetworkBackend(pins, delegate=delegate),
+        )
+        if not callable(getattr(self._pool, "handle_async_request", None)) or not callable(getattr(self._pool, "aclose", None)):
+            raise PreflightBlocked("HTTP 安全传输接口不兼容，拒绝连接")
+
+    async def handle_async_request(self, request):
+        import httpcore
+        import httpx
+
+        core_request = httpcore.Request(
+            method=request.method,
+            url=httpcore.URL(
+                scheme=request.url.raw_scheme, host=request.url.raw_host,
+                port=request.url.port, target=request.url.raw_path,
+            ),
+            headers=request.headers.raw,
+            content=request.stream,
+            extensions=request.extensions,
+        )
+        try:
+            response = await self._pool.handle_async_request(core_request)
+        except httpcore.ConnectTimeout as exc:
+            raise httpx.ConnectTimeout("固定内网端点连接超时", request=request) from exc
+        except httpcore.ReadTimeout as exc:
+            raise httpx.ReadTimeout("固定内网端点读取超时", request=request) from exc
+        except httpcore.ConnectError as exc:
+            raise httpx.ConnectError("固定内网端点连接失败", request=request) from exc
+        except httpcore.ProtocolError as exc:
+            raise httpx.ProtocolError("固定内网端点协议失败", request=request) from exc
+        return httpx.Response(
+            status_code=response.status,
+            headers=response.headers,
+            stream=_HttpcoreResponseStream(response.stream),
+            extensions=response.extensions,
+            request=request,
+        )
+
+    async def aclose(self) -> None:
+        await self._pool.aclose()
+
+
 class HardenedLLMClient(LLMClient):
     """OpenAI-compatible client that never follows redirects or environment proxies."""
 
     def __init__(self, pins: Mapping[tuple[str, int], tuple[str, ...]]) -> None:
         super().__init__()
-        self._network_backend = PinnedNetworkBackend(pins)
+        self._pins = pins
 
     def _client(self, base_url: str, api_key: str, timeout: float | None = None):
         from openai import AsyncOpenAI
         import httpx
-        import httpcore
 
         timeout = float(timeout or 60)
         key = (base_url, api_key, timeout)
         if key not in self._clients:
-            transport = httpx.AsyncHTTPTransport(retries=0)
-            transport._pool = httpcore.AsyncConnectionPool(  # type: ignore[attr-defined]
-                ssl_context=httpx.create_ssl_context(verify=True, trust_env=False),
-                retries=0,
-                network_backend=self._network_backend,
-            )
             transport_client = httpx.AsyncClient(
                 follow_redirects=False,
                 trust_env=False,
                 timeout=timeout,
-                transport=transport,
+                transport=PinnedAsyncTransport(self._pins),
             )
             self._clients[key] = AsyncOpenAI(
                 base_url=base_url,
@@ -331,11 +408,14 @@ def publish_directory(staging: Path, final: Path) -> None:
     if backup.exists() or journal.exists():
         raise RuntimeError("目录发布恢复未完成")
     had_previous = final.exists()
+    old_moved = False
     published = False
     _write_publish_journal(journal, "prepared")
     try:
         if had_previous:
-            os.replace(final, backup); _fsync_dir(parent)
+            os.replace(final, backup)
+            old_moved = True
+            _fsync_dir(parent)
             _write_publish_journal(journal, "old_moved")
         os.replace(staging, final); _fsync_dir(parent)
         published = True
@@ -345,10 +425,11 @@ def publish_directory(staging: Path, final: Path) -> None:
         journal.unlink(missing_ok=True); _fsync_dir(parent)
     except BaseException:
         if not published:
-            if final.exists():
-                _remove_tree(final)
-            if backup.exists():
-                os.replace(backup, final)
+            if old_moved:
+                if final.exists():
+                    _remove_tree(final)
+                if backup.exists():
+                    os.replace(backup, final)
             journal.unlink(missing_ok=True)
         # After staging -> final, the new complete set is the safest visible
         # version.  Leave the journal/backup for deterministic next-run cleanup.
@@ -358,37 +439,63 @@ def publish_directory(staging: Path, final: Path) -> None:
 
 async def _translate_sample(
     spec: SampleSpec, output: Path, report: Path, *, services, soffice: str,
-) -> None:
+) -> EngineeringExcelResult | LayoutDocxResult:
     if spec.kind == "xlsx":
-        await translate_engineering_excel(
+        return await translate_engineering_excel(
             spec.source, output, report_path=report, services=services,
             progress=_progress(spec.label), soffice=soffice,
         )
     else:
-        await translate_layout_docx(
+        return await translate_layout_docx(
             spec.source, output, report_path=report, services=services,
             progress=_progress(spec.label), soffice=soffice,
         )
 
 
+def _validate_translation_result(spec: SampleSpec, result: object) -> None:
+    expected_type = EngineeringExcelResult if spec.kind == "xlsx" else LayoutDocxResult
+    if not isinstance(result, expected_type):
+        raise TranslationQualityBlocked("翻译质量门未取得有效结果")
+    report = result.report
+    render_ok = isinstance(report.get("render_check"), Mapping) and report["render_check"].get("status") == "ok"
+    structural_ok = not report.get("structural_changes")
+    if spec.kind == "xlsx":
+        passed = (
+            int(report.get("failed_cells", -1)) == 0
+            and int(report.get("formula_changes", -1)) == 0
+            and structural_ok and render_ok
+        )
+    else:
+        passed = (
+            int(report.get("failed_segments", -1)) == 0
+            and structural_ok and render_ok
+            and int(report.get("textboxes_before", -1)) == 42
+            and int(report.get("textboxes_after", -1)) == 42
+        )
+    if not passed:
+        raise TranslationQualityBlocked("翻译质量门未通过，拒绝发布")
+
+
 async def run(output_dir: Path = DEFAULT_OUTPUT_DIR) -> list[Path]:
+    if output_dir.parent.exists():
+        recover_directory_publication(output_dir)
     result = preflight(output_dir)
     output_dir.parent.mkdir(parents=True, exist_ok=True)
-    recover_directory_publication(output_dir)
     staging = Path(tempfile.mkdtemp(prefix=f".{output_dir.name}.batch-", dir=output_dir.parent))
-    secure_llm = HardenedLLMClient(result.pins)
-    previous_llm = excel_module.llm
-    excel_module.llm = secure_llm
     try:
+        secure_llm = HardenedLLMClient(result.pins)
+        previous_llm = excel_module.llm
+        excel_module.llm = secure_llm
         try:
             services = FrozenEngineeringServices(result.config, result.glossary)
             for spec in SAMPLE_SPECS:
                 output = staging / spec.output_name
                 report = staging / spec.report_name
                 print(f"[{spec.label}] 开始真实翻译", flush=True)
-                await _translate_sample(
+                translation_result = await _translate_sample(
                     spec, output, report, services=services, soffice=result.soffice,
                 )
+                _validate_translation_result(spec, translation_result)
                 print(f"[{spec.label}] 完成", flush=True)
         finally:
             excel_module.llm = previous_llm

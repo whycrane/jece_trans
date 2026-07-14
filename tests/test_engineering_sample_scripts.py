@@ -6,6 +6,7 @@ import json
 import shutil
 import socket
 import subprocess
+from types import SimpleNamespace
 import zipfile
 from pathlib import Path
 
@@ -64,6 +65,48 @@ def test_pinned_backend_cannot_dns_rebind_to_public(monkeypatch):
     ])
     asyncio.run(backend.connect_tcp("models.internal", 443))
     assert delegate.hosts == [("10.2.3.4", 443)]
+
+
+def test_pinned_transport_preserves_host_and_tls_sni_without_network():
+    events = {"tcp": [], "sni": [], "writes": []}
+    class Stream:
+        def __init__(self): self.reads = 0
+        async def read(self, _max_bytes, timeout=None):
+            self.reads += 1
+            return b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}" if self.reads == 1 else b""
+        async def write(self, buffer, timeout=None): events["writes"].append(buffer)
+        async def aclose(self): pass
+        async def start_tls(self, ssl_context, server_hostname=None, timeout=None):
+            events["sni"].append(server_hostname); return self
+        def get_extra_info(self, info): return False if info == "is_readable" else None
+    class Delegate:
+        async def connect_tcp(self, host, port, **kwargs):
+            events["tcp"].append((host, port)); return Stream()
+        async def connect_unix_socket(self, *args, **kwargs): raise AssertionError
+        async def sleep(self, _seconds): pass
+    transport = translate.PinnedAsyncTransport(
+        {("models.internal", 443): ("10.3.4.5",)}, delegate=Delegate(),
+    )
+    async def request():
+        async with httpx.AsyncClient(transport=transport) as client:
+            response = await client.get("https://models.internal/v1/models")
+            assert response.status_code == 200
+    asyncio.run(request())
+    assert events["tcp"] == [("10.3.4.5", 443)]
+    assert events["sni"] == ["models.internal"]
+    assert b"host: models.internal" in b"".join(events["writes"]).lower()
+
+
+def test_transport_version_mismatch_fails_closed():
+    with pytest.raises(translate.PreflightBlocked, match="版本"):
+        translate.validate_http_stack_versions(httpx_version="9.9.9", httpcore_version="1.0.9")
+
+
+def test_transport_interface_mismatch_fails_closed(monkeypatch):
+    import httpcore
+    monkeypatch.setattr(httpcore, "AsyncConnectionPool", lambda **_kwargs: object())
+    with pytest.raises(translate.PreflightBlocked, match="接口"):
+        translate.PinnedAsyncTransport({("models.internal", 443): ("10.3.4.5",)})
 
 
 def test_preflight_rejects_mock_before_network_or_output(tmp_path: Path, monkeypatch):
@@ -134,6 +177,11 @@ def test_translation_batch_failure_preserves_previous_complete_directory(
     async def fake(spec, output, report, **_kwargs):
         if spec.label == fail_label: raise RuntimeError("model unavailable")
         output.write_bytes(b"translated"); report.write_text("{}")
+        if spec.kind == "xlsx":
+            payload = {"failed_cells": 0, "structural_changes": [], "formula_changes": 0, "render_check": {"status": "ok"}}
+            return translate.EngineeringExcelResult(output, report, payload)
+        payload = {"failed_segments": 0, "structural_changes": [], "textboxes_before": 42, "textboxes_after": 42, "render_check": {"status": "ok"}}
+        return translate.LayoutDocxResult(output, report, payload)
     monkeypatch.setattr(translate, "_translate_sample", fake)
     with pytest.raises(RuntimeError):
         asyncio.run(translate.run(final))
@@ -170,6 +218,67 @@ def test_directory_publish_failure_before_new_visible_restores_old(tmp_path: Pat
     with pytest.raises(OSError): translate.publish_directory(staging, final)
     assert {path.name for path in final.iterdir()} == {"old"}
     assert staging.is_dir()
+
+
+def test_directory_publish_first_rename_failure_never_deletes_old_final(tmp_path: Path, monkeypatch):
+    final, staging = tmp_path / "final", tmp_path / "staging"
+    final.mkdir(); (final / "old").write_text("old")
+    staging.mkdir(); (staging / "new").write_text("new")
+    real_replace = translate.os.replace
+    def fail_first_rename(source, destination):
+        if Path(source) == final and Path(destination) == tmp_path / ".final.previous":
+            raise OSError("first rename failed")
+        return real_replace(source, destination)
+    monkeypatch.setattr(translate.os, "replace", fail_first_rename)
+    with pytest.raises(OSError): translate.publish_directory(staging, final)
+    assert {path.name for path in final.iterdir()} == {"old"}
+    assert {path.name for path in staging.iterdir()} == {"new"}
+
+
+def test_translation_run_recovers_old_moved_before_preflight_failure(tmp_path: Path, monkeypatch):
+    final = tmp_path / "golden"; backup = tmp_path / ".golden.previous"
+    backup.mkdir(); (backup / "old").write_text("old")
+    (tmp_path / ".golden.publish.json").write_text('{"phase":"old_moved"}')
+    monkeypatch.setattr(translate, "preflight", lambda _path: (_ for _ in ()).throw(translate.PreflightBlocked("mock")))
+    with pytest.raises(translate.PreflightBlocked): asyncio.run(translate.run(final))
+    assert (final / "old").is_file() and not backup.exists()
+
+
+def test_qa_recovers_render_old_moved_before_soffice_failure(tmp_path: Path, monkeypatch):
+    output = tmp_path / "out"; output.mkdir()
+    backup = output / ".render-check.previous"; backup.mkdir(); (backup / "old").write_text("old")
+    (output / ".render-check.publish.json").write_text('{"phase":"old_moved"}')
+    monkeypatch.setattr(qa.shutil, "which", lambda _value: None)
+    with pytest.raises(RuntimeError): qa.run(output)
+    assert (output / "render-check" / "old").is_file() and not backup.exists()
+
+
+@pytest.mark.parametrize("kind,bad_report", [
+    ("xlsx", {"failed_cells": 1, "structural_changes": [], "formula_changes": 0, "render_check": {"status": "ok"}}),
+    ("xlsx", {"failed_cells": 0, "structural_changes": ["merge"], "formula_changes": 0, "render_check": {"status": "ok"}}),
+    ("docx", {"failed_segments": 1, "structural_changes": [], "textboxes_before": 42, "textboxes_after": 42, "render_check": {"status": "ok"}}),
+    ("docx", {"failed_segments": 0, "structural_changes": ["part"], "textboxes_before": 42, "textboxes_after": 42, "render_check": {"status": "ok"}}),
+])
+def test_translation_quality_gate_rejects_fallback_or_structure_before_publish(
+    tmp_path: Path, monkeypatch, kind: str, bad_report: dict,
+):
+    final = tmp_path / "golden"; final.mkdir(); (final / "old").write_text("old")
+    spec = translate.SampleSpec("sample", tmp_path / f"source.{kind}", f"out.{kind}", "quality.json", kind)
+    spec.source.write_bytes(b"source")
+    monkeypatch.setattr(translate, "SAMPLE_SPECS", (spec,))
+    monkeypatch.setattr(translate, "preflight", lambda _out: translate.PreflightResult(
+        {}, {}, "soffice", 1, {("internal", 80): ("10.0.0.8",)},
+    ))
+    class Client:
+        async def close(self): pass
+    monkeypatch.setattr(translate, "HardenedLLMClient", lambda *_args, **_kwargs: Client())
+    async def fake(_spec, output, report, **_kwargs):
+        output.write_bytes(b"translated"); report.write_text("{}")
+        cls = translate.EngineeringExcelResult if kind == "xlsx" else translate.LayoutDocxResult
+        return cls(output, report, bad_report)
+    monkeypatch.setattr(translate, "_translate_sample", fake)
+    with pytest.raises(translate.TranslationQualityBlocked): asyncio.run(translate.run(final))
+    assert {path.name for path in final.iterdir()} == {"old"}
 
 
 def _xlsx(path: Path) -> None:
@@ -389,3 +498,27 @@ def test_successful_render_atomically_replaces_old_set_with_source_output_manife
             for child in value: collect(child)
     collect(report)
     assert set(statuses) <= {"PASS", "FAIL", "WARN"}
+
+
+def test_render_publish_first_rename_failure_preserves_old_render_set(tmp_path: Path, monkeypatch):
+    output_dir = tmp_path / "out"; output_dir.mkdir()
+    old = output_dir / "render-check"; old.mkdir(); (old / "old.marker").write_text("old")
+    spec = translate.SampleSpec("one", tmp_path / "source.xlsx", "out.xlsx", "quality.json", "xlsx")
+    _xlsx(spec.source); shutil.copy2(spec.source, output_dir / spec.output_name)
+    (output_dir / spec.report_name).write_text('{"failed_cells": 0, "structural_changes": []}')
+    monkeypatch.setattr(qa, "SAMPLE_SPECS", (spec,))
+    monkeypatch.setattr(qa.shutil, "which", lambda _value: "/bin/true")
+    def render(_source, destination, _binary):
+        page = destination / "sheet-001" / "page-001.png"
+        page.parent.mkdir(parents=True); page.write_bytes(b"png")
+        return {"status": "PASS", "sheet_count": 1, "sheets": [{"index": 1, "pages": 1}], "pages": 1}
+    monkeypatch.setattr(qa, "render_xlsx_sheets", render)
+    real_replace = translate.os.replace
+    def fail_render_rename(source, destination):
+        if Path(source) == old and Path(destination) == output_dir / ".render-check.previous":
+            raise OSError("render rename failed")
+        return real_replace(source, destination)
+    monkeypatch.setattr(translate.os, "replace", fail_render_rename)
+    with pytest.raises(OSError): qa.run(output_dir)
+    assert {path.name for path in old.iterdir()} == {"old.marker"}
+    assert not list(output_dir.glob(".render-check-*"))
