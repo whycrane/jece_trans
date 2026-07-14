@@ -99,6 +99,7 @@ LLM_DEFAULTS: dict = {
         "paddle_ocr_vl": {"enabled": _bool("PADDLE_OCR_VL_ENABLED", False), "base_url": os.getenv("PADDLE_OCR_VL_URL", ""), "api_key": os.getenv("PADDLE_OCR_VL_API_KEY", ""), "model": os.getenv("PADDLE_OCR_VL_MODEL", "PaddleOCR-VL-1.6")},
         "unlimited_ocr": {"enabled": _bool("UNLIMITED_OCR_ENABLED", False), "base_url": os.getenv("OCR_BASE_URL", ""), "api_key": os.getenv("OCR_API_KEY", ""), "model": os.getenv("OCR_MODEL", "Unlimited-OCR")},
         "translation_model": {"enabled": True, "base_url": os.getenv("LLM_BASE_URL", ""), "api_key": os.getenv("LLM_API_KEY", ""), "model": os.getenv("LLM_MODEL", "")},
+        "engineering_context_model": {"enabled": _bool("ENGINEERING_CONTEXT_ENABLED", False), "base_url": os.getenv("ENGINEERING_CONTEXT_URL", ""), "api_key": os.getenv("ENGINEERING_CONTEXT_API_KEY", ""), "model": os.getenv("ENGINEERING_CONTEXT_MODEL", "")},
         "vision_review_model": {"enabled": _bool("VISION_REVIEW_ENABLED", False), "base_url": os.getenv("VISION_REVIEW_URL", ""), "api_key": os.getenv("VISION_REVIEW_API_KEY", ""), "model": os.getenv("VISION_REVIEW_MODEL", "")},
         "text_review_model": {"enabled": _bool("TEXT_REVIEW_ENABLED", False), "base_url": os.getenv("TEXT_REVIEW_URL", ""), "api_key": os.getenv("TEXT_REVIEW_API_KEY", ""), "model": os.getenv("TEXT_REVIEW_MODEL", "")},
     },

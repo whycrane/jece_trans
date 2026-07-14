@@ -14,6 +14,8 @@ _semaphores: dict[tuple[int, str, int], asyncio.Semaphore] = {}
 def get_profile(role: str, cfg: dict | None = None) -> dict:
     cfg = cfg or config_store.get()
     profile = copy.deepcopy((cfg.get("model_profiles") or {}).get(role) or {})
+    if role == "engineering_context_model" and not _complete(profile):
+        profile = get_profile("translation_model", cfg)
     if role == "translation_model" and not profile.get("base_url"):
         profile.update(enabled=not cfg.get("use_mock"), base_url=cfg.get("base_url", ""),
                        api_key=cfg.get("api_key", ""), model=cfg.get("model", ""))
@@ -27,6 +29,10 @@ def get_profile(role: str, cfg: dict | None = None) -> dict:
     profile.setdefault("timeout", settings.ocr_timeout if "ocr" in role else settings.timeout)
     profile.setdefault("concurrency", settings.max_concurrency)
     return profile
+
+
+def _complete(profile: dict) -> bool:
+    return bool(profile.get("enabled") and profile.get("base_url") and profile.get("model"))
 
 
 def public_profiles(cfg: dict | None = None) -> dict:

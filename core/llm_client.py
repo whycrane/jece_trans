@@ -16,6 +16,7 @@ from copy import deepcopy
 
 import config_store
 from config import settings
+from core.model_profiles import get_profile, role_limit
 
 SYSTEM_PROMPT = (
     "你是石油化工领域 PID 工艺图纸的专业翻译，把英文术语/短句准确译为简体中文。"
@@ -94,6 +95,36 @@ class LLMClient:
         if raw_cb:
             raw_cb(content)
         return content.strip()
+
+    async def structured_json(
+        self,
+        system: str,
+        user: str,
+        cfg: dict | None = None,
+        role: str = "engineering_context_model",
+    ) -> dict:
+        """Call a configured text-model role and require a JSON object response."""
+        cfg = cfg or config_store.get()
+        if cfg.get("use_mock"):
+            raise RuntimeError("mock 模式不提供结构化模型响应；请注入确定性的测试 LLM")
+        profile = get_profile(role, cfg)
+        if not profile.get("enabled") or not profile.get("base_url") or not profile.get("model"):
+            raise RuntimeError(f"模型角色 {role} 未配置")
+
+        call_cfg = deepcopy(cfg)
+        call_cfg.update(
+            base_url=profile["base_url"],
+            api_key=profile.get("api_key") or "EMPTY",
+            model=profile["model"],
+            timeout=float(profile.get("timeout") or settings.timeout),
+            temperature=float(profile.get("temperature", cfg.get("temperature", 0.2))),
+            json_mode=bool(profile.get("json_mode", cfg.get("json_mode", False))),
+        )
+        messages = [{"role": "system", "content": system}, {"role": "user", "content": user}]
+        response_format = {"type": "json_object"} if call_cfg["json_mode"] else None
+        async with role_limit(role, cfg):
+            content = await self._call(messages, call_cfg["model"], call_cfg, response_format)
+        return _require_json_object(content)
 
     async def _chat(self, user: str, cfg: dict) -> str:
         messages = [
@@ -242,6 +273,27 @@ def _extract_json(content: str) -> dict:
             except json.JSONDecodeError:
                 pass
     return {}
+
+
+def _require_json_object(content: str) -> dict:
+    """Robustly unwrap a model response while distinguishing malformed JSON from ``{}``."""
+    content = (content or "").strip()
+    candidates = [content]
+    fenced = re.search(r"```(?:json)?\s*(.*?)\s*```", content, re.IGNORECASE | re.DOTALL)
+    if fenced:
+        candidates.append(fenced.group(1).strip())
+    start, end = content.find("{"), content.rfind("}")
+    if 0 <= start < end:
+        candidates.append(content[start:end + 1])
+    for candidate in candidates:
+        try:
+            parsed = json.loads(candidate)
+        except (json.JSONDecodeError, TypeError):
+            continue
+        if isinstance(parsed, dict):
+            return parsed
+        raise ValueError("模型响应必须是 JSON 对象")
+    raise ValueError("模型响应不是有效的 JSON 对象")
 
 
 # 单例（惰性建 client，import 时无副作用）
