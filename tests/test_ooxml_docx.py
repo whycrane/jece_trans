@@ -12,7 +12,7 @@ from docx import Document
 from lxml import etree as ET
 
 from core.engineering_context import DomainProfile, TaskTerm, TaskTermPlan
-from core.engineering_excel_translator import safe_term_observation
+from core.engineering_excel_translator import match_locked_engineering_terms, safe_term_observation
 from core.layout_docx_translator import translate_layout_docx
 from core.ooxml_docx import XML_SPACE, patch_docx, scan_docx
 
@@ -337,3 +337,10 @@ def test_locked_term_survives_five_hundred_irrelevant_model_terms(layout_docx: P
     with zipfile.ZipFile(result.output_path) as archive:
         text = " ".join(node.text or "" for node in ET.fromstring(archive.read("word/document.xml")).iter(f"{{{W}}}t"))
     assert "关键服务" in text and "Critical Service" not in text
+
+
+def test_locked_prefilter_uses_token_boundaries_not_substrings():
+    locked = {f"ord{index:03d}": f"术语{index}" for index in range(251)}
+    locked["Critical Service"] = "关键服务"
+    texts = [f"word{index:03d}" for index in range(251)] + ["Critical Service"]
+    assert match_locked_engineering_terms(locked, texts) == {"Critical Service": "关键服务"}

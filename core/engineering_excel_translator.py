@@ -557,20 +557,27 @@ def _matched_locked_terms(
     items: tuple[ExcelTextItem, ...],
     protected_texts: Mapping[str, ProtectedText],
 ) -> dict[str, str]:
+    return match_locked_engineering_terms(
+        locked, (protected_texts[item.id].text for item in items)
+    )
+
+
+def match_locked_engineering_terms(
+    locked: Mapping[str, str], texts: Iterable[str], *, limit: int = _MAX_LOCKED_TERMS,
+) -> dict[str, str]:
+    """Return only token-boundary locked-term hits in deterministic order."""
     entries = sorted(
         ((str(source).strip(), str(target).strip()) for source, target in locked.items()),
         key=lambda item: (_normalise_phrase(item[0]), item[1]),
     )
-    terms = tuple(
-        TaskTerm(source, target, "locked", 1.0, protected=True)
-        for source, target in entries if source and target
-    )
+    terms = tuple(TaskTerm(source, target, "locked", 1.0, protected=True)
+                  for source, target in entries if source and target)
     matcher = _TermMatcher(terms)
-    hits = matcher.index(items, protected_texts)
-    matched = tuple(dict.fromkeys(term for values in hits.values() for term in values))
-    if len(matched) > _MAX_LOCKED_TERMS:
-        raise ValueError(f"当前工作簿命中锁定术语超过 {_MAX_LOCKED_TERMS} 条，无法安全翻译")
-    return {term.source: term.target for term in matched}
+    matched = {term for text in texts for term in matcher.find(str(text))}
+    if len(matched) > limit:
+        raise ValueError(f"当前文件实际命中锁定术语超过 {limit} 条，无法安全翻译")
+    ordered = sorted(matched, key=lambda term: (_normalise_phrase(term.source), term.target))
+    return {term.source: term.target for term in ordered}
 
 
 def _contexts(items: Iterable[ExcelTextItem]) -> dict[str, dict[str, Any]]:
@@ -1393,5 +1400,6 @@ __all__ = [
     "render_smoke_check",
     "safe_term_observation",
     "select_matching_engineering_terms",
+    "match_locked_engineering_terms",
     "translate_engineering_excel",
 ]

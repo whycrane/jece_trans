@@ -17,7 +17,7 @@ from core.engineering_context import DomainProfile, TaskTerm, TaskTermPlan
 from core.engineering_excel_translator import (
     DefaultEngineeringServices, _TermMatcher, _normalise_phrase,
     async_render_smoke_check, safe_term_observation,
-    select_matching_engineering_terms,
+    select_matching_engineering_terms, match_locked_engineering_terms,
 )
 from core.engineering_protection import protect_engineering_text, restore_engineering_text, validate_placeholders
 from core.ooxml_docx import DocxTextItem, patch_docx, scan_docx
@@ -189,12 +189,10 @@ async def translate_layout_docx(
     progress(STAGES[1], 1, 1)
     _cancel(cancelled); progress(STAGES[2], 0, 1)
     texts = tuple(dict.fromkeys(item.text for item in items))
-    folded_texts = tuple(text.casefold() for text in texts)
-    locked = {str(source): str(target) for source, target in services.locked_terms().items()
-              if str(source).strip() and str(target).strip()
-              and any(str(source).casefold() in text for text in folded_texts)}
-    if len(locked) > 250:
-        raise ValueError("当前 DOCX 命中锁定术语超过 250 条，无法安全翻译")
+    locked = match_locked_engineering_terms(
+        services.locked_terms(),
+        (protect_engineering_text(item.text).text for item in items),
+    )
     memory = services.memory_terms(profile, texts)
     if inspect.isawaitable(memory): memory = await memory
     plan = await services.plan_terms(texts, profile, locked, tuple(memory))
