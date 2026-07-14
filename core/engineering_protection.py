@@ -35,9 +35,15 @@ _STANDARD = re.compile(
     r"|(?:GB|HG|SH)(?:/T)?\s+\d+(?:\.\d+)*(?:-\d{4})?"
     r")(?=$|[^\w])"
 )
-_PID_NUMBER = re.compile(
-    r"(?<!\w)P&ID(?:\s+(?:NO\.?\s*)?[A-Z0-9][A-Z0-9._/-]*)?",
+_DOCUMENT_LABEL = re.compile(
+    r"(?<!\w)(?:"
+    r"(?i:P&ID)\s+(?:(?i:NO\.?|NUMBER|#)\s+)?"
+    r"|(?i:DRAWING|DOCUMENT|DOC|DWG\.?)\s+(?i:NO\.?|NUMBER|#)\s+"
+    r")"
+    r"(?=[A-Za-z0-9._/-]*\d)"
+    r"[A-Za-z0-9](?:[A-Za-z0-9._/-]*[A-Za-z0-9])?(?!\w)"
 )
+_PID_NUMBER = re.compile(r"(?<!\w)(?i:P&ID)(?!\w)")
 _DOCUMENT_NUMBER = re.compile(
     r"(?<![A-Za-z0-9])(?=[A-Z0-9.-]*\d)(?:[A-Z][A-Z0-9]*-){2,}"
     r"[A-Z0-9](?:[A-Z0-9.-]*[A-Z0-9])?(?![A-Za-z0-9])"
@@ -47,9 +53,11 @@ _TAG = re.compile(
 )
 
 _UNIT = (
-    r"(?:kgf/cm(?:2|²)G?|(?:N?m(?:3|³)|kg|g|t)/(?:h|min|s)|"
-    r"MPaG|MPa|kPaG|kPa|PaG|Pa|bar(?:g|a)?|barg|bara|"
-    r"degC|°C|°F|K|mm|cm|km|m|kg|g|t|L/min|rpm|Hz|kW|MW)"
+    r"(?:kgf/cm(?:2|²)G?|kg/m(?:3|³)|g/cm(?:3|³)|"
+    r"N?m(?:3|³)/h|(?:kg|g|t)/(?:h|min|s)|L/min|"
+    r"mPa\.s|cP|MPaG|MPa|kPaG|kPa|PaG|Pa|"
+    r"psig|psi|barg|bara|bar|degC|°C|°F|"
+    r"rpm|Hz|kW|MW|%|K|mm|cm|km|m|kg|g|t)"
 )
 _NUMBER = r"[-+]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?"
 _VALUE_WITH_UNIT = re.compile(
@@ -77,6 +85,7 @@ _ABBREVIATION = re.compile(
 _PATTERNS: tuple[tuple[int, re.Pattern[str]], ...] = (
     (120, _PLACEHOLDER_RE),
     (115, _URL),
+    (112, _DOCUMENT_LABEL),
     (110, _STANDARD),
     (108, _PID_NUMBER),
     (105, _DOCUMENT_NUMBER),
@@ -97,9 +106,17 @@ def _candidate_spans(text: str) -> list[_Candidate]:
         for match in pattern.finditer(text):
             end = match.end()
             if pattern is _URL:
-                # Sentence punctuation is not part of a URL in engineering prose.
-                while end > match.start() and text[end - 1] in ".,;:!?)]":
-                    end -= 1
+                # Trim prose punctuation, retaining balanced URL delimiters.
+                while end > match.start():
+                    value = text[match.start() : end]
+                    if value[-1] in ".,;:!?":
+                        end -= 1
+                    elif value[-1] == ")" and value.count(")") > value.count("("):
+                        end -= 1
+                    elif value[-1] == "]" and value.count("]") > value.count("["):
+                        end -= 1
+                    else:
+                        break
             if end > match.start():
                 candidates.append(_Candidate(match.start(), end, priority))
     return candidates

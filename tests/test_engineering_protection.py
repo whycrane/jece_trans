@@ -139,6 +139,62 @@ def test_urls_units_dates_ranges_and_status_codes_are_token_shaped():
     assert restore_engineering_text(protected.text, protected.tokens) == source
 
 
+@pytest.mark.parametrize(
+    "label",
+    [
+        "P&ID No. JCEC-PI-2024-017",
+        "p&id no. JCEC-PI-2024-017",
+        "P&ID NO. JCEC-PI-2024-017",
+        "Drawing No. JCEC-PI-2024-017",
+        "document no. JCEC-PI-2024-017",
+    ],
+)
+def test_protects_whole_case_insensitive_document_number_labels(label):
+    protected = protect_engineering_text(f"Refer to {label} for details")
+
+    assert protected.tokens == (("{{P0001}}", label),)
+    assert protected.text == "Refer to {{P0001}} for details"
+
+
+def test_document_label_does_not_swallow_descriptive_text():
+    source = "Review the P&ID drawing before startup"
+
+    protected = protect_engineering_text(source)
+
+    assert protected.tokens == (("{{P0001}}", "P&ID"),)
+    assert protected.text == "Review the {{P0001}} drawing before startup"
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        ("Density 850 kg/m3", "850 kg/m3"),
+        ("Pressure 100 psi", "100 psi"),
+        ("Pressure 100 psig", "100 psig"),
+        ("Flow 12 Nm3/h", "12 Nm3/h"),
+        ("Viscosity 5 mPa.s", "5 mPa.s"),
+        ("Viscosity 5 cP", "5 cP"),
+        ("Concentration 98 %", "98 %"),
+    ],
+)
+def test_protects_common_compound_process_value_units_as_one_token(source, expected):
+    protected = protect_engineering_text(source)
+
+    assert protected.tokens == (("{{P0001}}", expected),)
+
+
+def test_url_keeps_balanced_closing_parenthesis_but_not_sentence_punctuation():
+    source = "URL https://host/path_(rev1), then https://host/plain)."
+
+    protected = protect_engineering_text(source)
+
+    assert [value for _, value in protected.tokens] == [
+        "https://host/path_(rev1)",
+        "https://host/plain",
+    ]
+    assert protected.text == "URL {{P0001}}, then {{P0002}})."
+
+
 def test_longer_high_priority_matches_win_over_embedded_numbers_and_units():
     source = "ASME B16.5 / P-416A/B / 2.5 MPaG / 2024-05-01"
 
