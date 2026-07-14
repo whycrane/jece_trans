@@ -326,7 +326,13 @@ def test_render_smoke_success_validates_pdf_pages(tmp_path: Path, monkeypatch: p
 
 
 class _EmptyAsyncStream:
+    def __init__(self):
+        self.read_calls = 0
+        self.drained = False
+
     async def read(self, _size):
+        self.read_calls += 1
+        self.drained = True
         return b""
 
 
@@ -404,6 +410,41 @@ async def test_stop_process_kills_after_terminate_grace_timeout():
     assert process.kill_calls == 1
     assert process.wait_calls == 1
     assert wait_task.done()
+
+
+@async_test
+async def test_async_render_repeated_cancellation_still_kills_waits_and_drains(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+):
+    workbook = tmp_path / "book.xlsx"
+    workbook.write_bytes(b"x")
+    process = _FakeProcess(terminate_exits=False)
+    monkeypatch.setattr(translator.shutil, "which", lambda _name: "/internal/soffice")
+    monkeypatch.setattr(translator, "_PROCESS_TERMINATE_GRACE_SECONDS", 0.01)
+
+    async def create(*_args, **_kwargs):
+        return process
+
+    monkeypatch.setattr(translator.asyncio, "create_subprocess_exec", create)
+    operation = asyncio.create_task(translator.async_render_smoke_check(
+        workbook, timeout=10,
+    ))
+    await asyncio.sleep(0)
+    operation.cancel()
+    while process.terminate_calls == 0:
+        await asyncio.sleep(0)
+    operation.cancel()
+    await asyncio.sleep(0)
+    operation.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await operation
+    assert process.terminate_calls == 1
+    assert process.kill_calls == 1
+    assert process.wait_calls == 1
+    assert process.returncode == -9
+    assert process.stdout.drained is True
+    assert process.stderr.drained is True
 
 
 @async_test
@@ -604,7 +645,64 @@ async def test_term_observation_runs_only_after_output_commit_and_failure_is_bes
         assert output.is_file() and report.is_file()
         assert result.report["term_memory"]["status"] == ("warning" if should_fail else "ok")
         persisted = json.loads(report.read_text(encoding="utf-8"))
-        assert persisted["term_memory"]["status"] == "pending"
+        assert persisted["term_memory"]["status"] == ("warning" if should_fail else "ok")
+
+
+@async_test
+async def test_final_report_rewrite_failure_returns_the_persisted_pending_report(
+    engineering_book: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+):
+    output = tmp_path / "committed.xlsx"
+    report = tmp_path / "committed.json"
+    set_async_render(monkeypatch, {"status": "ok", "pages": 1})
+    original_atomic_json = translator._atomic_json
+
+    def fail_final(path, payload):
+        if Path(path) == report:
+            raise OSError("report storage unavailable")
+        return original_atomic_json(path, payload)
+
+    monkeypatch.setattr(translator, "_atomic_json", fail_final)
+    result = await translator.translate_engineering_excel(
+        engineering_book, output, report_path=report, services=FakeEngineeringServices(),
+    )
+    persisted = json.loads(report.read_text(encoding="utf-8"))
+    assert output.is_file()
+    assert persisted["term_memory"]["status"] == "pending"
+    assert result.report == persisted
+
+
+@async_test
+async def test_term_observation_timeout_detaches_cancel_ignoring_observer(
+    engineering_book: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+):
+    output = tmp_path / "observe-timeout.xlsx"
+    report = tmp_path / "observe-timeout.json"
+    started = asyncio.Event()
+    cancelled = asyncio.Event()
+    release = asyncio.Event()
+
+    class Services(FakeEngineeringServices):
+        async def observe_terms(self, discipline, observations):
+            started.set()
+            try:
+                await asyncio.Future()
+            except asyncio.CancelledError:
+                cancelled.set()
+                await release.wait()
+
+    set_async_render(monkeypatch, {"status": "ok", "pages": 1})
+    monkeypatch.setattr(translator, "TERM_OBSERVE_TIMEOUT_SECONDS", 0.01)
+    result = await asyncio.wait_for(translator.translate_engineering_excel(
+        engineering_book, output, report_path=report, services=Services(),
+    ), timeout=0.5)
+    await started.wait()
+    await cancelled.wait()
+    assert output.is_file()
+    assert result.report["term_memory"]["status"] == "warning"
+    assert json.loads(report.read_text(encoding="utf-8"))["term_memory"]["status"] == "warning"
+    release.set()
+    await asyncio.sleep(0)
 
 
 @async_test
@@ -658,6 +756,7 @@ async def test_task_cancellation_after_commit_does_not_revoke_delivered_result(
     engineering_book: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ):
     output = tmp_path / "committed-before-cancel.xlsx"
+    report = tmp_path / "committed-before-cancel.json"
     started = asyncio.Event()
     release = asyncio.Event()
 
@@ -670,14 +769,15 @@ async def test_task_cancellation_after_commit_does_not_revoke_delivered_result(
 
     set_async_render(monkeypatch, {"status": "ok", "pages": 1})
     operation = asyncio.create_task(translator.translate_engineering_excel(
-        engineering_book, output, services=Services(),
+        engineering_book, output, report_path=report, services=Services(),
     ))
     await started.wait()
     operation.cancel()
     release.set()
-    result = await operation
+    result = await asyncio.wait_for(operation, timeout=0.5)
     assert output.is_file()
-    assert result.report["term_memory"]["status"] == "ok"
+    assert result.report["term_memory"]["status"] == "warning"
+    assert json.loads(report.read_text(encoding="utf-8"))["term_memory"]["status"] == "warning"
 
 
 @async_test
@@ -1047,10 +1147,11 @@ def test_memory_candidate_sampling_includes_representative_tail_text():
     five_word_cells = [f"common words fill cell {letters}" for letters in (
         chr(97 + index // 26) + chr(97 + index % 26) for index in range(99)
     )]
-    five_word_cells.append("tail cell has Maximum flow")
+    five_word_cells.append("Pressure tail has Maximum flow")
     phrase_candidates = translator._memory_lookup_candidates(five_word_cells)
     assert len(phrase_candidates) <= 500
     assert "Maximum flow" in phrase_candidates
+    assert "Pressure" in phrase_candidates
 
 
 def test_low_confidence_details_are_truncated_but_count_is_complete():

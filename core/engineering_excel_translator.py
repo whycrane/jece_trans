@@ -74,6 +74,10 @@ _TERM_CATEGORIES = {"equipment", "process", "instrument", "control", "material",
 _MAX_LOCKED_TERMS = 250
 _MAX_TASK_TERMS = 500
 _MAX_MEMORY_TEXTS = 100
+_MAX_MEMORY_CANDIDATES = 500
+_GUARANTEED_MEMORY_WIDTHS = (1, 2, 3, 4)
+TERM_OBSERVE_TIMEOUT_SECONDS = 3.0
+_PROCESS_TERMINATE_GRACE_SECONDS = 2.0
 
 
 @dataclass(frozen=True)
@@ -248,6 +252,45 @@ def _bounded_model_context(
     return result
 
 
+def _fair_index_order(length: int) -> tuple[int, ...]:
+    """Return endpoints first, then recursively fill the largest visible gaps."""
+    if length <= 0:
+        return ()
+    if length == 1:
+        return (0,)
+    order = [0, length - 1]
+    intervals = [(0, length - 1)]
+    while intervals:
+        next_intervals: list[tuple[int, int]] = []
+        for left, right in intervals:
+            if right - left <= 1:
+                continue
+            middle = (left + right) // 2
+            order.append(middle)
+            next_intervals.extend(((left, middle), (middle, right)))
+        intervals = next_intervals
+    return tuple(dict.fromkeys(order))
+
+
+def _memory_width_candidates(tokenised: list[list[str]], width: int) -> tuple[str, ...]:
+    offset_orders = [
+        _fair_index_order(max(0, len(words) - width + 1)) for words in tokenised
+    ]
+    cell_order = _fair_index_order(len(tokenised))
+    phrases: list[str] = []
+    max_depth = max((len(offsets) for offsets in offset_orders), default=0)
+    for depth in range(max_depth):
+        for cell_index in cell_order:
+            offsets = offset_orders[cell_index]
+            if depth >= len(offsets):
+                continue
+            offset = offsets[depth]
+            phrase = " ".join(tokenised[cell_index][offset:offset + width])
+            if len(phrase) <= _MAX_TERM_SOURCE:
+                phrases.append(phrase)
+    return tuple(phrases)
+
+
 def _memory_lookup_candidates(texts: Iterable[str]) -> tuple[str, ...]:
     all_texts = list(texts)
     if len(all_texts) > _MAX_MEMORY_TEXTS:
@@ -261,26 +304,46 @@ def _memory_lookup_candidates(texts: Iterable[str]) -> tuple[str, ...]:
 
     candidates: list[str] = []
     seen: set[str] = set()
-    priority_widths = (2, 3, 4, 1, 5, 6, 7, 8)
-    for width in priority_widths:
-        offset = 0
-        while len(candidates) < 500:
-            found = False
-            for words in tokenised:
-                if width <= len(words) and offset + width <= len(words):
-                    found = True
-                    phrase = " ".join(words[offset:offset + width])
-                    if len(phrase) > _MAX_TERM_SOURCE:
-                        continue
-                    key = _normalise_phrase(phrase)
-                    if key not in seen:
-                        seen.add(key)
-                        candidates.append(phrase)
-                        if len(candidates) >= 500:
-                            return tuple(candidates)
-            if not found:
+    by_width = {
+        width: _memory_width_candidates(tokenised, width)
+        for width in range(1, _MAX_TERM_WORDS + 1)
+    }
+
+    def add(phrase: str) -> bool:
+        key = _normalise_phrase(phrase)
+        if not key or key in seen:
+            return False
+        seen.add(key)
+        candidates.append(phrase)
+        return True
+
+    quota = _MAX_MEMORY_CANDIDATES // len(_GUARANTEED_MEMORY_WIDTHS)
+    positions = {width: 0 for width in by_width}
+    for width in _GUARANTEED_MEMORY_WIDTHS:
+        accepted = 0
+        phrases = by_width[width]
+        while positions[width] < len(phrases) and accepted < quota:
+            phrase = phrases[positions[width]]
+            positions[width] += 1
+            accepted += int(add(phrase))
+
+    # Sparse workbooks may not use every guaranteed width. Fill any remainder
+    # round-robin so no single n-gram width or early worksheet cell monopolises it.
+    widths = tuple(by_width)
+    while len(candidates) < _MAX_MEMORY_CANDIDATES:
+        advanced = False
+        for width in widths:
+            phrases = by_width[width]
+            while positions[width] < len(phrases):
+                phrase = phrases[positions[width]]
+                positions[width] += 1
+                advanced = True
+                if add(phrase):
+                    break
+            if len(candidates) >= _MAX_MEMORY_CANDIDATES:
                 break
-            offset += 1
+        if not advanced:
+            break
     return tuple(candidates)
 
 
@@ -777,21 +840,57 @@ async def _observe_after_commit(
     discipline: str,
     observations: list[dict[str, Any]],
 ) -> str:
-    """Best-effort post-commit observation; cancellation no longer revokes delivery."""
+    """Bounded best-effort observation after the delivery commit point."""
     task = asyncio.create_task(services.observe_terms(discipline, observations))
+
+    def consume(done: asyncio.Task) -> None:
+        try:
+            done.exception()
+        except BaseException:
+            pass
+
     try:
-        await asyncio.shield(task)
+        await asyncio.wait_for(
+            asyncio.shield(task), timeout=TERM_OBSERVE_TIMEOUT_SECONDS
+        )
+    except asyncio.TimeoutError:
+        task.cancel()
+        task.add_done_callback(consume)
+        return "warning"
     except asyncio.CancelledError:
+        task.cancel()
+        task.add_done_callback(consume)
         current = asyncio.current_task()
         if current is not None and hasattr(current, "uncancel"):
             current.uncancel()
-        try:
-            await asyncio.shield(task)
-        except BaseException:
-            return "warning"
+        return "warning"
     except Exception:
         return "warning"
     return "ok"
+
+
+def _finalize_report_after_commit(report_path: Path, report: dict[str, Any]) -> dict[str, Any]:
+    """Persist the final observation state without invalidating delivered output.
+
+    Publication has already committed at this point, so a report rewrite failure is
+    best-effort. In that case return the report which is actually readable on disk
+    (normally the already-published ``pending`` report) instead of claiming a state
+    which was never persisted.
+    """
+    try:
+        _atomic_json(report_path, report)
+        return report
+    except Exception:
+        try:
+            persisted = json.loads(report_path.read_text(encoding="utf-8"))
+            if isinstance(persisted, dict):
+                return persisted
+        except (OSError, UnicodeError, json.JSONDecodeError):
+            pass
+        fallback = dict(report)
+        fallback["term_memory"] = dict(report.get("term_memory", {}))
+        fallback["term_memory"]["status"] = "warning"
+        return fallback
 
 
 def render_smoke_check(path: Path, soffice: str = "soffice", timeout: int = 180) -> dict:
@@ -849,7 +948,10 @@ async def _read_bounded_stream(stream: Any, limit: int = 64 * 1024) -> bytes:
     return bytes(kept)
 
 
-async def _stop_process(process: Any, wait_task: asyncio.Task, grace: float = 2.0) -> None:
+async def _stop_process(
+    process: Any, wait_task: asyncio.Task, grace: float | None = None
+) -> None:
+    grace = _PROCESS_TERMINATE_GRACE_SECONDS if grace is None else grace
     if process.returncode is not None:
         await asyncio.shield(wait_task)
         return
@@ -868,6 +970,50 @@ async def _stop_process(process: Any, wait_task: asyncio.Task, grace: float = 2.
         except ProcessLookupError:
             pass
     await asyncio.shield(wait_task)
+
+
+async def _cleanup_render_process(
+    process: Any,
+    wait_task: asyncio.Task,
+    stdout_task: asyncio.Task,
+    stderr_task: asyncio.Task,
+) -> None:
+    try:
+        await _stop_process(process, wait_task)
+    finally:
+        await asyncio.gather(stdout_task, stderr_task, return_exceptions=True)
+
+
+async def _cleanup_render_uninterruptibly(
+    process: Any,
+    wait_task: asyncio.Task,
+    stdout_task: asyncio.Task,
+    stderr_task: asyncio.Task,
+) -> bool:
+    """Finish child cleanup despite repeated cancellation of the caller.
+
+    Returns whether an additional cancellation arrived while cleanup was running.
+    The cleanup itself lives in an independent task so shielding it cannot be
+    defeated by repeated ``Task.cancel()`` calls on the translation task.
+    """
+    cleanup = asyncio.create_task(
+        _cleanup_render_process(process, wait_task, stdout_task, stderr_task)
+    )
+    interrupted = False
+    while True:
+        try:
+            await asyncio.shield(cleanup)
+        except asyncio.CancelledError:
+            if cleanup.done():
+                cleanup.result()
+            interrupted = True
+            current = asyncio.current_task()
+            if current is not None and hasattr(current, "uncancel"):
+                current.uncancel()
+            continue
+        break
+    cleanup.result()
+    return interrupted
 
 
 async def async_render_smoke_check(
@@ -910,30 +1056,32 @@ async def async_render_smoke_check(
         stdout_task = asyncio.create_task(_read_bounded_stream(process.stdout))
         stderr_task = asyncio.create_task(_read_bounded_stream(process.stderr))
         deadline = asyncio.get_running_loop().time() + max(0.01, timeout)
-        timed_out = False
+        cleanup_complete = False
         try:
             while not wait_task.done():
                 if cancelled():
                     raise asyncio.CancelledError("LibreOffice版式检查已取消")
                 remaining = deadline - asyncio.get_running_loop().time()
                 if remaining <= 0:
-                    timed_out = True
-                    break
+                    interrupted = await _cleanup_render_uninterruptibly(
+                        process, wait_task, stdout_task, stderr_task
+                    )
+                    cleanup_complete = True
+                    if interrupted:
+                        raise asyncio.CancelledError("LibreOffice版式检查已取消")
+                    return {"status": "warning", "reason": "LibreOffice渲染超时"}
                 try:
                     await asyncio.wait_for(asyncio.shield(wait_task), min(0.1, remaining))
                 except asyncio.TimeoutError:
                     continue
-            if timed_out:
-                await _stop_process(process, wait_task)
-                return {"status": "warning", "reason": "LibreOffice渲染超时"}
-        except asyncio.CancelledError:
-            await _stop_process(process, wait_task)
+            await asyncio.gather(stdout_task, stderr_task, return_exceptions=True)
+        except BaseException:
+            if not cleanup_complete:
+                await _cleanup_render_uninterruptibly(
+                    process, wait_task, stdout_task, stderr_task
+                )
             raise
-        finally:
-            if wait_task.done():
-                await asyncio.gather(stdout_task, stderr_task, return_exceptions=True)
 
-        await asyncio.gather(stdout_task, stderr_task, return_exceptions=True)
         pdf = output / f"{path.stem}.pdf"
         if process.returncode != 0 or not pdf.is_file() or pdf.stat().st_size == 0:
             return {"status": "warning", "reason": "LibreOffice无法导出文件"}
@@ -1111,6 +1259,7 @@ async def translate_engineering_excel(
             report["term_memory"]["status"] = await _observe_after_commit(
                 services, profile.disciplines[0], observations
             )
+            report = _finalize_report_after_commit(report_file, report)
         return EngineeringExcelResult(output_path, report_file, report)
     finally:
         _best_effort_unlink(staging_path)
