@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import inspect
 import io
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import datetime, timezone
 
@@ -10,6 +11,7 @@ from alembic import command
 from alembic.config import Config
 from sqlalchemy import create_engine, inspect as sa_inspect, select
 from sqlalchemy.dialects import postgresql
+from sqlalchemy.orm import sessionmaker
 from fastapi.testclient import TestClient
 from openpyxl import Workbook, load_workbook
 
@@ -18,15 +20,17 @@ from auth import current_user
 from database import get_db
 from core.term_memory import (
     _acquire_source_locks,
+    _acquire_term_group_locks,
     _postgresql_advisory_lock_statement,
     _term_lock_key,
     _term_upsert_statement,
+    create_locked_term,
     list_terms,
     lookup_terms,
     normalize_term_source,
     observe_terms,
 )
-from models import AuditEvent, TermMemory, TranslationVersion, User
+from models import AuditEvent, Base, TermMemory, TranslationVersion, User
 
 
 def _observe(db_session, source: str, target: str, *, discipline: str = "process", **extra):
@@ -228,6 +232,23 @@ def test_postgresql_locks_are_acquired_once_in_global_key_order():
     assert len(acquired) == 3
 
 
+def test_admin_group_locks_are_deduplicated_in_global_order():
+    class RecordingSession:
+        def __init__(self):
+            self.recorded = []
+
+        def execute(self, statement):
+            self.recorded.append(next(iter(statement.compile().params.values())))
+
+    session = RecordingSession()
+    acquired = _acquire_term_group_locks(session, "postgresql", [
+        ("process", "pump"), ("piping", "valve"), ("process", "pump"),
+    ])
+
+    assert acquired == tuple(sorted(set(acquired)))
+    assert session.recorded == list(acquired)
+
+
 def test_observe_postgresql_path_locks_before_building_upsert(db_session, monkeypatch):
     import core.term_memory as repository
 
@@ -389,6 +410,75 @@ def test_term_admin_api_permissions_crud_ranking_and_audit(db_session):
     assert all("source" not in event.metadata_json and "target" not in event.metadata_json for event in events)
 
 
+def test_duplicate_admin_create_is_stable_409_without_extra_audit(db_session):
+    admin, _ = _admin_and_employee(db_session)
+    client = _client_as(db_session, admin)
+    body = {"source": "pump", "target": "泵", "discipline": "process", "category": "equipment"}
+    try:
+        assert client.post("/api/admin/term-memory", json=body).status_code == 201
+        duplicate = client.post("/api/admin/term-memory", json=body)
+    finally:
+        app.dependency_overrides.clear()
+
+    assert duplicate.status_code == 409
+    assert len(db_session.scalars(select(TermMemory)).all()) == 1
+    assert len(db_session.scalars(select(AuditEvent).where(AuditEvent.action == "term_create")).all()) == 1
+
+
+def test_admin_edit_move_and_delete_recalculate_affected_conflicts(db_session):
+    admin, _ = _admin_and_employee(db_session)
+    first = _observe(db_session, "drum", "汽包")
+    alternative = _observe(db_session, "DRUM", "罐")
+    destination = _observe(db_session, "vessel", "容器")
+    db_session.flush()
+    client = _client_as(db_session, admin)
+    try:
+        moved = client.put(f"/api/admin/term-memory/{alternative.id}", json={
+            "source": "Vessel", "target": "储罐", "discipline": "process",
+        })
+        assert moved.status_code == 200
+        db_session.refresh(first)
+        db_session.refresh(destination)
+        db_session.refresh(alternative)
+        assert first.conflict_count == 0
+        assert destination.conflict_count == alternative.conflict_count == 1
+
+        assert client.delete(f"/api/admin/term-memory/{alternative.id}").status_code == 200
+        db_session.refresh(destination)
+        assert destination.conflict_count == 0
+        listing = client.get("/api/admin/term-memory?search=vessel").json()["terms"]
+        assert len(listing) == 1 and listing[0]["has_conflict"] is False
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_concurrent_admin_alternatives_keep_conflict_counts(tmp_path):
+    database = tmp_path / "term-concurrency.sqlite3"
+    engine = create_engine(
+        f"sqlite:///{database}", connect_args={"check_same_thread": False, "timeout": 10},
+    )
+    Base.metadata.create_all(engine)
+    factory = sessionmaker(engine, expire_on_commit=False)
+
+    def create(target):
+        with factory() as db:
+            term = create_locked_term(
+                db, source="drum", target=target, discipline="process",
+                category="equipment", created_by_id=None,
+            )
+            db.commit()
+            return term.id
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        ids = list(pool.map(create, ("汽包", "罐")))
+
+    with factory() as db:
+        rows = db.scalars(select(TermMemory).where(TermMemory.id.in_(ids))).all()
+        assert len(rows) == 2
+        assert {row.conflict_count for row in rows} == {1}
+    engine.dispose()
+
+
 def _term_xlsx(rows):
     book = Workbook()
     sheet = book.active
@@ -446,16 +536,33 @@ def test_term_admin_xlsx_import_export_is_bounded_safe_and_audited(db_session):
     assert actions.count("term_create") == 4
 
 
-def test_term_export_neutralizes_spreadsheet_formulas(db_session):
+def test_term_export_preserves_dangerous_prefixes_as_literal_strings_and_round_trips(db_session):
     admin, _ = _admin_and_employee(db_session)
-    row = _observe(db_session, "+CMD", "@SUM(1,1)")
-    row.locked = True
+    pairs = [
+        ("+CMD", "+命令"), ("-TAG", "-标签"), ("@SUM", "@求和"),
+        ('=WEBSERVICE("x")', "=危险公式"),
+    ]
+    for source, target in pairs:
+        row = _observe(db_session, source, target)
+        row.locked = True
     db_session.flush()
     client = _client_as(db_session, admin)
     try:
         response = client.get("/api/admin/term-memory/export.xlsx")
+        workbook = load_workbook(io.BytesIO(response.content), read_only=False, data_only=False)
+        exported = [
+            (row[0].value, row[1].value, row[0].data_type, row[1].data_type)
+            for row in list(workbook.active.iter_rows())[1:]
+        ]
+        assert {(source, target) for source, target, _, _ in exported} == set(pairs)
+        assert all(source_type == target_type == "s" for _, _, source_type, target_type in exported)
+
+        reimported = client.post(
+            "/api/admin/term-memory/import?discipline=piping",
+            files={"file": ("dangerous.xlsx", response.content, "application/octet-stream")},
+        )
+        assert reimported.status_code == 200
     finally:
         app.dependency_overrides.clear()
-    values = list(load_workbook(io.BytesIO(response.content), read_only=True, data_only=False).active.values)
-    exported = next(item for item in values[1:] if "CMD" in item[0])
-    assert exported[0].startswith("'") and exported[1].startswith("'")
+    round_tripped = db_session.scalars(select(TermMemory).where(TermMemory.discipline == "piping")).all()
+    assert {(row.source, row.target) for row in round_tripped} == set(pairs)

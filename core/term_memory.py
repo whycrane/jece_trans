@@ -8,6 +8,7 @@ from typing import Any
 from sqlalchemy import BigInteger, Select, case, func, literal, or_, select, update
 from sqlalchemy.dialects.postgresql import insert as postgresql_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from models import TermMemory, new_id, utcnow
@@ -19,6 +20,14 @@ MAX_DISCIPLINE_LENGTH = 64
 MAX_CATEGORY_LENGTH = 64
 MAX_LOOKUP_TERMS = 500
 MAX_RESULT_LIMIT = 500
+
+
+class DuplicateTermError(ValueError):
+    """The same discipline/source/target mapping already exists."""
+
+
+class ConcurrentTermChangeError(RuntimeError):
+    """A term moved after its lock groups were selected."""
 
 
 def normalize_term_source(source: str) -> str:
@@ -187,19 +196,192 @@ def _acquire_source_locks(
     source_keys: Iterable[str],
 ) -> tuple[int, ...]:
     """Acquire every transaction lock in one global order before term writes."""
+    return _acquire_term_group_locks(
+        db, dialect_name, ((discipline, source_key) for source_key in source_keys),
+    )
+
+
+def _acquire_term_group_locks(
+    db: Session,
+    dialect_name: str,
+    groups: Iterable[tuple[str, str]],
+) -> tuple[int, ...]:
+    """Lock discipline/source groups in one deterministic global order."""
     if dialect_name == "sqlite":
-        # SQLite serializes writers at the database level; no process lock is used.
+        # SQLite serializes writers at the database level; uniqueness and the
+        # post-write recount below provide the atomic result.
         return ()
     if dialect_name != "postgresql":
         raise RuntimeError(
             f"术语记忆仅支持 PostgreSQL 和 SQLite，当前数据库为 {dialect_name!r}"
         )
     lock_keys = tuple(sorted({
-        _term_lock_key(discipline, source_key) for source_key in source_keys
+        _term_lock_key(discipline, source_key) for discipline, source_key in groups
     }))
     for lock_key in lock_keys:
         db.execute(_postgresql_advisory_lock_statement(lock_key))
     return lock_keys
+
+
+def _admin_term_values(
+    *, source: Any, target: Any, discipline: Any, category: Any,
+) -> dict[str, str]:
+    source = _bounded_text(source, "source", MAX_SOURCE_LENGTH)
+    source_key = _validated_source_key(source)
+    return {
+        "source": source,
+        "source_key": source_key,
+        "target": _bounded_text(target, "target", MAX_TARGET_LENGTH),
+        "discipline": _bounded_text(discipline, "discipline", MAX_DISCIPLINE_LENGTH),
+        "category": _bounded_text(category, "category", MAX_CATEGORY_LENGTH),
+    }
+
+
+def _recalculate_conflict_groups(
+    db: Session, groups: Iterable[tuple[str, str]],
+) -> None:
+    """Make conflict state reflect the currently persisted alternatives."""
+    for discipline, source_key in sorted(set(groups)):
+        rows = db.scalars(select(TermMemory).where(
+            TermMemory.discipline == discipline,
+            TermMemory.source_key == source_key,
+        )).all()
+        conflict_count = max(0, len(rows) - 1)
+        for row in rows:
+            if row.conflict_count != conflict_count:
+                row.conflict_count = conflict_count
+                row.updated_at = utcnow()
+    db.flush()
+
+
+def create_locked_terms(
+    db: Session,
+    entries: Iterable[Mapping[str, Any]],
+    *,
+    created_by_id: str | None,
+    ignore_duplicates: bool = False,
+) -> list[tuple[TermMemory, bool]]:
+    """Atomically create administrator-locked terms under source-group locks."""
+    validated = [_admin_term_values(
+        source=entry.get("source"), target=entry.get("target"),
+        discipline=entry.get("discipline", "process"),
+        category=entry.get("category", "other"),
+    ) for entry in entries]
+    if len(validated) > MAX_LOOKUP_TERMS:
+        raise ValueError(f"一次最多记录 {MAX_LOOKUP_TERMS} 个术语")
+    dialect_name = db.get_bind().dialect.name
+    groups = {(item["discipline"], item["source_key"]) for item in validated}
+    with db.no_autoflush:
+        _acquire_term_group_locks(db, dialect_name, groups)
+    db.flush()
+    results: list[tuple[TermMemory, bool]] = []
+    for item in validated:
+        if ignore_duplicates:
+            existing = db.scalar(select(TermMemory).where(
+                TermMemory.discipline == item["discipline"],
+                TermMemory.source_key == item["source_key"],
+                TermMemory.target == item["target"],
+            ))
+            if existing is not None:
+                results.append((existing, False))
+                continue
+        timestamp = utcnow()
+        term = TermMemory(
+            id=new_id(), **item, confidence=1.0, usage_count=0,
+            conflict_count=0, locked=True, created_by_id=created_by_id,
+            created_at=timestamp, updated_at=timestamp,
+        )
+        try:
+            with db.begin_nested():
+                db.add(term)
+                db.flush()
+        except IntegrityError as err:
+            if not ignore_duplicates:
+                raise DuplicateTermError("该术语映射已存在") from err
+            existing = db.scalar(select(TermMemory).where(
+                TermMemory.discipline == item["discipline"],
+                TermMemory.source_key == item["source_key"],
+                TermMemory.target == item["target"],
+            ))
+            if existing is None:
+                raise ConcurrentTermChangeError("并发术语写入后无法读取") from err
+            results.append((existing, False))
+        else:
+            results.append((term, True))
+    _recalculate_conflict_groups(db, groups)
+    return results
+
+
+def create_locked_term(
+    db: Session, *, source: str, target: str, discipline: str,
+    category: str, created_by_id: str | None,
+) -> TermMemory:
+    return create_locked_terms(db, [{
+        "source": source, "target": target, "discipline": discipline, "category": category,
+    }], created_by_id=created_by_id)[0][0]
+
+
+def update_managed_term(
+    db: Session,
+    term_id: str,
+    *,
+    source: str | None = None,
+    target: str | None = None,
+    discipline: str | None = None,
+    category: str | None = None,
+) -> TermMemory | None:
+    initial = db.get(TermMemory, term_id)
+    if initial is None:
+        return None
+    old_group = (initial.discipline, initial.source_key)
+    values = _admin_term_values(
+        source=initial.source if source is None else source,
+        target=initial.target if target is None else target,
+        discipline=initial.discipline if discipline is None else discipline,
+        category=initial.category if category is None else category,
+    )
+    new_group = (values["discipline"], values["source_key"])
+    dialect_name = db.get_bind().dialect.name
+    with db.no_autoflush:
+        _acquire_term_group_locks(db, dialect_name, (old_group, new_group))
+    current = db.scalar(select(TermMemory).where(
+        TermMemory.id == term_id,
+    ).with_for_update().execution_options(populate_existing=True))
+    if current is None:
+        return None
+    if (current.discipline, current.source_key) != old_group:
+        raise ConcurrentTermChangeError("术语已被并发移动，请重试")
+    try:
+        with db.begin_nested():
+            for field, value in values.items():
+                setattr(current, field, value)
+            current.updated_at = utcnow()
+            db.flush()
+    except IntegrityError as err:
+        raise DuplicateTermError("该术语映射已存在") from err
+    _recalculate_conflict_groups(db, (old_group, new_group))
+    return current
+
+
+def delete_managed_term(db: Session, term_id: str) -> TermMemory | None:
+    initial = db.get(TermMemory, term_id)
+    if initial is None:
+        return None
+    old_group = (initial.discipline, initial.source_key)
+    dialect_name = db.get_bind().dialect.name
+    with db.no_autoflush:
+        _acquire_term_group_locks(db, dialect_name, (old_group,))
+    current = db.scalar(select(TermMemory).where(
+        TermMemory.id == term_id,
+    ).with_for_update().execution_options(populate_existing=True))
+    if current is None:
+        return None
+    if (current.discipline, current.source_key) != old_group:
+        raise ConcurrentTermChangeError("术语已被并发移动，请重试")
+    db.delete(current)
+    db.flush()
+    _recalculate_conflict_groups(db, (old_group,))
+    return current
 
 
 def observe_terms(

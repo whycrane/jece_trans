@@ -24,8 +24,10 @@ from auth import authenticate, current_admin, current_user, find_directory_user,
 from core.document_ir import DocumentIR
 from core.ooxml_excel import scan_workbook
 from core.term_memory import (
-    MAX_CATEGORY_LENGTH, MAX_DISCIPLINE_LENGTH, MAX_RESULT_LIMIT, MAX_SOURCE_LENGTH,
-    MAX_TARGET_LENGTH, normalize_term_source,
+    ConcurrentTermChangeError, DuplicateTermError,
+    MAX_DISCIPLINE_LENGTH, MAX_RESULT_LIMIT, MAX_SOURCE_LENGTH,
+    MAX_TARGET_LENGTH, create_locked_term, create_locked_terms, delete_managed_term,
+    normalize_term_source, update_managed_term,
 )
 from core.versioned_translation import (
     DOCX_PIPELINE_VERSION, DOCX_PROMPT_VERSION, PROMPT_VERSION,
@@ -638,42 +640,27 @@ async def admin_list_term_memory(
             "limit": limit, "offset": offset}
 
 
-def _new_locked_term(db: Session, body: dict, admin: User) -> TermMemory:
-    source = _term_text(body.get("source"), "source", MAX_SOURCE_LENGTH)
-    target = _term_text(body.get("target"), "target", MAX_TARGET_LENGTH)
-    discipline = _term_text(body.get("discipline", "process"), "discipline", MAX_DISCIPLINE_LENGTH)
-    category = _term_text(body.get("category", "other"), "category", MAX_CATEGORY_LENGTH)
-    source_key = normalize_term_source(source)
-    if len(source_key) > MAX_SOURCE_LENGTH:
-        raise HTTPException(400, f"source_key 最长为 {MAX_SOURCE_LENGTH} 个字符")
-    existing = db.scalar(select(TermMemory).where(
-        TermMemory.source_key == source_key, TermMemory.target == target,
-        TermMemory.discipline == discipline,
-    ))
-    if existing:
-        raise HTTPException(409, "该术语映射已存在")
-    alternatives = db.scalars(select(TermMemory).where(
-        TermMemory.source_key == source_key, TermMemory.discipline == discipline,
-    )).all()
-    term = TermMemory(
-        source=source, source_key=source_key, target=target, discipline=discipline,
-        category=category, confidence=1.0, usage_count=0, conflict_count=len(alternatives),
-        locked=True, created_by_id=admin.id,
-    )
-    for alternative in alternatives:
-        alternative.conflict_count += 1
-    db.add(term)
-    db.flush()
-    db.add(AuditEvent(actor_id=admin.id, action="term_create",
-                      metadata_json={"term_id": term.id, "locked": True}))
-    return term
+def _term_write_error(err: Exception) -> HTTPException:
+    if isinstance(err, (DuplicateTermError, ConcurrentTermChangeError)):
+        return HTTPException(409, str(err))
+    return HTTPException(400, str(err))
 
 
 @router.post("/api/admin/term-memory", status_code=201)
 async def admin_create_term_memory(
     body: dict, db: Session = Depends(get_db), admin: User = Depends(current_admin),
 ):
-    return {"term": _public_term(_new_locked_term(db, body, admin))}
+    try:
+        term = create_locked_term(
+            db, source=body.get("source"), target=body.get("target"),
+            discipline=body.get("discipline", "process"),
+            category=body.get("category", "other"), created_by_id=admin.id,
+        )
+    except (ValueError, RuntimeError) as err:
+        raise _term_write_error(err) from err
+    db.add(AuditEvent(actor_id=admin.id, action="term_create",
+                      metadata_json={"term_id": term.id, "locked": True}))
+    return {"term": _public_term(term)}
 
 
 def _require_term(db: Session, term_id: str) -> TermMemory:
@@ -687,24 +674,15 @@ def _require_term(db: Session, term_id: str) -> TermMemory:
 async def admin_update_term_memory(
     term_id: str, body: dict, db: Session = Depends(get_db), admin: User = Depends(current_admin),
 ):
-    term = _require_term(db, term_id)
     allowed = {"source", "target", "discipline", "category"}
     if not body or set(body) - allowed:
         raise HTTPException(400, "更新字段无效")
-    if "source" in body:
-        term.source = _term_text(body["source"], "source", MAX_SOURCE_LENGTH)
-        term.source_key = normalize_term_source(term.source)
-        if len(term.source_key) > MAX_SOURCE_LENGTH:
-            raise HTTPException(400, f"source_key 最长为 {MAX_SOURCE_LENGTH} 个字符")
-    for field, limit in (("target", MAX_TARGET_LENGTH), ("discipline", MAX_DISCIPLINE_LENGTH),
-                         ("category", MAX_CATEGORY_LENGTH)):
-        if field in body:
-            setattr(term, field, _term_text(body[field], field, limit))
-    term.updated_at = utcnow()
     try:
-        db.flush()
-    except IntegrityError as err:
-        raise HTTPException(409, "该术语映射已存在") from err
+        term = update_managed_term(db, term_id, **body)
+    except (ValueError, RuntimeError) as err:
+        raise _term_write_error(err) from err
+    if term is None:
+        raise HTTPException(404, "术语不存在")
     db.add(AuditEvent(actor_id=admin.id, action="term_update",
                       metadata_json={"term_id": term.id, "fields": sorted(body)}))
     return {"term": _public_term(term)}
@@ -728,10 +706,14 @@ async def admin_lock_term_memory(
 async def admin_delete_term_memory(
     term_id: str, db: Session = Depends(get_db), admin: User = Depends(current_admin),
 ):
-    term = _require_term(db, term_id)
+    try:
+        term = delete_managed_term(db, term_id)
+    except (ValueError, RuntimeError) as err:
+        raise _term_write_error(err) from err
+    if term is None:
+        raise HTTPException(404, "术语不存在")
     db.add(AuditEvent(actor_id=admin.id, action="term_delete",
                       metadata_json={"term_id": term.id, "locked": term.locked}))
-    db.delete(term)
     return {"ok": True}
 
 
@@ -799,35 +781,44 @@ async def admin_import_term_memory(
             values = values[1:]
         if len(values) > _TERM_IMPORT_LIMIT:
             raise HTTPException(400, f"一次最多导入 {_TERM_IMPORT_LIMIT} 条术语")
+        entries = []
         for row in values:
             if len(row) < 2 or any(value not in (None, "") for value in row[2:]):
                 raise HTTPException(400, "术语表必须只有英文、中文两列")
             source = _term_text(row[0], "source", MAX_SOURCE_LENGTH)
             target = _term_text(row[1], "target", MAX_TARGET_LENGTH)
-            source_key = normalize_term_source(source)
-            alternatives = db.scalars(select(TermMemory).where(
-                TermMemory.source_key == source_key, TermMemory.discipline == discipline,
-            )).all()
-            existing = next((item for item in alternatives if item.target == target), None)
-            if existing:
-                if not existing.locked:
-                    existing.locked = True
-                    db.add(AuditEvent(actor_id=admin.id, action="term_lock",
-                                      metadata_json={"term_id": existing.id, "locked": True, "origin": "xlsx_import"}))
-                continue
-            term = _new_locked_term(db, {"source": source, "target": target,
-                                         "discipline": discipline, "category": "other"}, admin)
-            created += 1
-            if alternatives:
-                conflicts += 1
+            entries.append({"source": source, "target": target,
+                            "discipline": discipline, "category": "other"})
+        try:
+            results = create_locked_terms(
+                db, entries, created_by_id=admin.id, ignore_duplicates=True,
+            )
+        except (ValueError, RuntimeError) as err:
+            raise _term_write_error(err) from err
+        for term, was_created in results:
+            if was_created:
+                created += 1
+                conflicts += int(term.conflict_count > 0)
+                db.add(AuditEvent(actor_id=admin.id, action="term_create",
+                                  metadata_json={"term_id": term.id, "locked": True}))
+            elif not term.locked:
+                term.locked = True
+                db.add(AuditEvent(actor_id=admin.id, action="term_lock",
+                                  metadata_json={"term_id": term.id, "locked": True,
+                                                 "origin": "xlsx_import"}))
         db.flush()
     finally:
         path.unlink(missing_ok=True)
     return {"created": created, "conflicts": conflicts}
 
 
-def _safe_sheet_text(value: str) -> str:
-    return "'" + value if value.startswith(("=", "+", "-", "@")) else value
+def _append_literal_sheet_row(sheet, values: list[str]) -> None:
+    """Write exact text values while forcing OOXML string cell semantics."""
+    sheet.append(values)
+    row_number = sheet.max_row
+    for column, value in enumerate(values, start=1):
+        cell = sheet.cell(row=row_number, column=column)
+        cell.data_type = "s"
 
 
 @router.get("/api/admin/term-memory/export.xlsx", dependencies=[Depends(current_admin)])
@@ -837,10 +828,10 @@ async def admin_export_term_memory(db: Session = Depends(get_db)):
     book = Workbook()
     sheet = book.active
     sheet.title = "自动术语记忆"
-    sheet.append(["英文", "中文"])
+    _append_literal_sheet_row(sheet, ["英文", "中文"])
     terms = db.scalars(select(TermMemory).order_by(TermMemory.source_key, TermMemory.target)).all()
     for term in terms:
-        sheet.append([_safe_sheet_text(term.source), _safe_sheet_text(term.target)])
+        _append_literal_sheet_row(sheet, [term.source, term.target])
     stream = io.BytesIO()
     book.save(stream)
     stream.seek(0)
