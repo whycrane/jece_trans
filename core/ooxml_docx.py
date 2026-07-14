@@ -31,7 +31,7 @@ PKG_R = "http://schemas.openxmlformats.org/package/2006/relationships"
 XML_SPACE = "{http://www.w3.org/XML/1998/namespace}space"
 NS = {"w": W, "r": R}
 _STORY = re.compile(r"^word/(?:document|header[^/]*|footer[^/]*|footnotes|endnotes)\.xml$")
-_PURE_CODE = re.compile(r"^[\s\W_]*(?:[A-Z][A-Z0-9]*(?:[/.-][A-Z0-9]+)*|\d+(?:[./-]\d+)*)(?:[\s,;:+()/-]+(?:[A-Z][A-Z0-9]*(?:[/.-][A-Z0-9]+)*|\d+(?:[./-]\d+)*))*[\s\W_]*$")
+_PLACEHOLDER = re.compile(r"\{\{P\d{4,}\}\}")
 _MAX_MEMBERS = 10_000
 _MAX_MEMBER = 256 * 1024 * 1024
 _MAX_TOTAL = 1024 * 1024 * 1024
@@ -71,6 +71,7 @@ class DocxSnapshot:
 class DocxScan:
     items: tuple[DocxTextItem, ...]
     snapshot: DocxSnapshot
+    skipped_visible_paragraphs: int
 
 
 def _lname(tag: object) -> str:
@@ -160,7 +161,7 @@ def _open_checked(path: Path) -> tuple[zipfile.ZipFile, tuple[zipfile.ZipInfo, .
             archive.close(); raise ValueError("DOCX 压缩比超过安全上限")
     if "[Content_Types].xml" not in names or "word/document.xml" not in names:
         archive.close(); raise ValueError("不是有效的 DOCX 文件")
-    if any(name.lower().endswith("vbaproject.bin") for name in names):
+    if any("vbaproject" in name.casefold() for name in names):
         archive.close(); raise ValueError("禁止处理含宏的 DOCX")
     return archive, infos
 
@@ -262,10 +263,13 @@ def _is_translatable(text: str) -> bool:
     stripped = text.strip()
     if not stripped or not re.search(r"[A-Za-z]", stripped):
         return False
-    if _PURE_CODE.fullmatch(stripped):
-        return False
     protected = protect_engineering_text(stripped)
-    return bool(re.search(r"[A-Za-z]", protected.text))
+    remainder = _PLACEHOLDER.sub("", protected.text)
+    # A code is skippable only when the shared protection layer recognised all
+    # of it. Uppercase prose (DESIGN PRESSURE, SERVICE) remains translatable.
+    if not re.search(r"[A-Za-z]", remainder):
+        return False
+    return True
 
 
 def _story_items(part: str, root: ET._Element) -> tuple[DocxTextItem, ...]:
@@ -343,6 +347,7 @@ def scan_docx(path: str | os.PathLike[str]) -> DocxScan:
     digests: dict[str, str] = {}
     xml_total = 0
     items: list[DocxTextItem] = []
+    skipped_visible = 0
     valid_main_content_type = False
     try:
         for info in infos:
@@ -362,9 +367,15 @@ def scan_docx(path: str | os.PathLike[str]) -> DocxScan:
                     roots[info.filename] = root
                 elif info.filename.endswith(".rels"):
                     relationship_roots[info.filename] = root
+                    if any(
+                        _lname(node.tag) == "Relationship"
+                        and any(marker in node.get("Type", "").casefold() for marker in ("vbaproject", "macro"))
+                        for node in root
+                    ):
+                        raise ValueError("禁止处理含宏关系的 DOCX")
                 if info.filename == "[Content_Types].xml":
                     content_values = [value for node in (root, *root) for value in node.attrib.values()]
-                    if any("macroEnabled" in value for value in content_values):
+                    if any(any(marker in value.casefold() for marker in ("macroenabled", "vba")) for value in content_values):
                         raise ValueError("禁止处理含宏的 DOCX")
                     valid_main_content_type = any(
                         node.get("PartName") == "/word/document.xml"
@@ -374,9 +385,14 @@ def scan_docx(path: str | os.PathLike[str]) -> DocxScan:
             if _STORY.fullmatch(info.filename):
                 root = roots[info.filename]
                 items.extend(_story_items(info.filename, root))
+                for paragraph in root.iter(f"{{{W}}}p"):
+                    nodes = _text_nodes(paragraph)
+                    text = "".join(node.text or "" for node in nodes)
+                    if text.strip() and not _is_translatable(text):
+                        skipped_visible += 1
         if not valid_main_content_type:
             raise ValueError("DOCX 主文档内容类型无效")
-        return DocxScan(tuple(items), _snapshot(tuple(info.filename for info in infos), digests, roots, relationship_roots))
+        return DocxScan(tuple(items), _snapshot(tuple(info.filename for info in infos), digests, roots, relationship_roots), skipped_visible)
     finally:
         archive.close()
 

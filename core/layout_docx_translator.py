@@ -14,7 +14,10 @@ from typing import Any, Callable, Iterable, Mapping
 
 from config import settings
 from core.engineering_context import DomainProfile, TaskTerm, TaskTermPlan
-from core.engineering_excel_translator import DefaultEngineeringServices, async_render_smoke_check
+from core.engineering_excel_translator import (
+    DefaultEngineeringServices, _TermMatcher, _normalise_phrase,
+    async_render_smoke_check, safe_term_observation,
+)
 from core.engineering_protection import protect_engineering_text, restore_engineering_text, validate_placeholders
 from core.ooxml_docx import DocxTextItem, patch_docx, scan_docx
 
@@ -66,24 +69,24 @@ def _samples(source: Path, items: tuple[DocxTextItem, ...]) -> list[dict[str, An
     } for item in representative]
 
 
-def _matched_terms(text: str, plan: TaskTermPlan) -> tuple[TaskTerm, ...]:
-    folded = text.casefold()
-    conflicts = {value.casefold() for value in plan.conflicts}
-    return tuple(term for term in plan.terms[:500] if term.source.casefold() in folded and (
-        term.protected or (not term.ambiguous and term.confidence >= _TERM_CONFIDENCE and term.source.casefold() not in conflicts)
-    ))
-
-
 async def _request(
     services: Any, batch: list[DocxTextItem], protected: Mapping[str, Any],
-    profile: DomainProfile, plan: TaskTermPlan, cancelled: CancelledCb,
+    profile: DomainProfile, plan: TaskTermPlan,
+    hit_index: Mapping[str, tuple[TaskTerm, ...]], cancelled: CancelledCb,
 ) -> tuple[dict[str, str], str | None]:
     payload = {_business_id(item): protected[item.id].text for item in batch}
     contexts = {_business_id(item): {
         "sheet": item.part, "cell": f"paragraph-{item.paragraph_index}",
         "row": list(item.context), "column": [],
     } for item in batch}
-    terms = tuple(dict.fromkeys(term for item in batch for term in _matched_terms(protected[item.id].text, plan)))
+    conflicts = {value.casefold() for value in plan.conflicts}
+    terms = tuple(dict.fromkeys(
+        term for item in batch for term in hit_index.get(item.id, ())
+        if term.protected or (
+            not term.ambiguous and term.confidence >= _TERM_CONFIDENCE
+            and term.source.casefold() not in conflicts
+        )
+    ))
     _cancel(cancelled)
     try:
         response = await services.translate_batch(payload, profile=profile, terms=terms, contexts=contexts)
@@ -97,14 +100,15 @@ async def _request(
     if any(not validate_placeholders(protected[item.id], values[_business_id(item)]) for item in batch):
         return {}, "工程占位符校验失败"
     if any(term.protected and term.target not in values[_business_id(item)]
-           for item in batch for term in _matched_terms(protected[item.id].text, plan)):
+           for item in batch for term in hit_index.get(item.id, ())):
         return {}, "锁定术语校验失败"
     return values, None
 
 
 async def _translate(
     items: tuple[DocxTextItem, ...], services: Any, profile: DomainProfile,
-    plan: TaskTermPlan, progress: ProgressCb, cancelled: CancelledCb,
+    plan: TaskTermPlan, hit_index: Mapping[str, tuple[TaskTerm, ...]],
+    progress: ProgressCb, cancelled: CancelledCb,
     batch_size: int, retries: int,
 ) -> tuple[dict[str, str], list[dict[str, str]], list[str], int]:
     protected = {item.id: protect_engineering_text(item.text) for item in items}
@@ -116,13 +120,13 @@ async def _translate(
     for offset in range(0, len(items), min(_MAX_BATCH, max(1, batch_size))):
         _cancel(cancelled)
         batch = list(items[offset:offset + min(_MAX_BATCH, max(1, batch_size))])
-        values, reason = await _request(services, batch, protected, profile, plan, cancelled)
+        values, reason = await _request(services, batch, protected, profile, plan, hit_index, cancelled)
         if reason:
             values = {}
             for item in batch:
                 item_reason = reason
                 for _ in range(max(0, retries - 1)):
-                    one, item_reason = await _request(services, [item], protected, profile, plan, cancelled)
+                    one, item_reason = await _request(services, [item], protected, profile, plan, hit_index, cancelled)
                     if item_reason is None:
                         values.update(one); break
                 if item_reason is not None: failures[_business_id(item)] = item_reason
@@ -198,11 +202,29 @@ async def translate_layout_docx(
     for source, target in locked.items():
         planned[source.casefold()] = TaskTerm(source.strip(), target.strip(), "locked", 1.0, protected=True)
     plan = TaskTermPlan(tuple(planned.values()), plan.conflicts)
+    matcher = _TermMatcher(tuple(plan.terms[:500]))
+    hit_index = {item.id: matcher.find(item.text) for item in items}
     progress(STAGES[2], 1, 1)
     _cancel(cancelled)
-    translations, failures, succeeded, failed_count = await _translate(items, services, profile, plan, progress, cancelled, batch_size, retries)
+    translations, failures, succeeded, failed_count = await _translate(items, services, profile, plan, hit_index, progress, cancelled, batch_size, retries)
     progress(STAGES[4], 0, 1)
-    residual = [_business_id(item) for item in items if item.id in succeeded and re.search(r"[A-Za-z]{2,}", protect_engineering_text(translations[item.id]).text)]
+    succeeded_set = set(succeeded)
+    residual = [_business_id(item) for item in items if item.id in succeeded_set and re.search(r"[A-Za-z]{2,}", protect_engineering_text(translations[item.id]).text)]
+    conflicts = {value.casefold() for value in plan.conflicts}
+    low_confidence_all: list[str] = []
+    term_issues: list[dict[str, str]] = []
+    for item in items:
+        if item.id not in succeeded_set:
+            continue
+        business_id = _business_id(item)
+        for term in hit_index.get(item.id, ()):
+            if term.protected:
+                continue
+            if term.ambiguous or term.confidence < _TERM_CONFIDENCE or term.source.casefold() in conflicts:
+                low_confidence_all.append(business_id)
+            elif term.target not in translations[item.id]:
+                term_issues.append({"id": business_id, "reason": "术语未采用"})
+    low_confidence_all = list(dict.fromkeys(low_confidence_all))
     progress(STAGES[4], 1, 1)
     output_path.parent.mkdir(parents=True, exist_ok=True); report_file.parent.mkdir(parents=True, exist_ok=True)
     staged_output: Path | None = None; staged_report: Path | None = None; report_backup: Path | None = None
@@ -217,12 +239,17 @@ async def translate_layout_docx(
         _cancel(cancelled); progress(STAGES[6], 0, 1)
         render = await async_render_smoke_check(staged_output, soffice=soffice, cancelled=cancelled)
         _cancel(cancelled); progress(STAGES[6], 1, 1)
-        succeeded_set = set(succeeded)
         report: dict[str, Any] = {
-            "domain": _domain_report(profile, items), "total_paragraphs": len(items),
+            "domain": _domain_report(profile, items),
+            "total_paragraphs": len(items) + scan.skipped_visible_paragraphs,
             "translated_paragraphs": len(succeeded_set), "failed_paragraphs": failed_count,
-            "skipped_paragraphs": len(items) - len(succeeded_set) - failed_count,
+            "skipped_paragraphs": scan.skipped_visible_paragraphs,
             "failures": failures, "english_residual_paragraphs": residual[:_MAX_REPORT_IDS],
+            "english_residual_paragraph_count": len(residual),
+            "low_confidence_paragraphs": low_confidence_all[:_MAX_REPORT_IDS],
+            "low_confidence_paragraph_count": len(low_confidence_all),
+            "term_issues": term_issues[:_MAX_REPORT_IDS],
+            "term_issue_count": len(term_issues),
             "textbox_count": scan.snapshot.textbox_count,
             "textboxes_before": scan.snapshot.textbox_count, "textboxes_after": after.textbox_count,
             "image_relationship_count": len(scan.snapshot.image_relationships),
@@ -252,11 +279,20 @@ async def translate_layout_docx(
             except OSError: pass
             report_backup = None
         # Term memory is deliberately best effort and contains only short term pairs.
-        observations = [{"source": term.source, "target": term.target, "category": term.category, "confidence": term.confidence}
-                        for term in plan.terms if not term.ambiguous and term.confidence >= _TERM_CONFIDENCE
-                        and len(term.source) <= 80 and len(term.target) <= 40
-                        and any(item.id in succeeded_set and term.source.casefold() in item.text.casefold()
-                                and term.target in translations[item.id] for item in items)]
+        full_values = {_normalise_phrase(value) for item in items for value in (item.text, translations[item.id]) if value.strip()}
+        observations = []
+        for term in plan.terms:
+            matching = [item for item in items if term in hit_index.get(item.id, ())]
+            used = any(item.id in succeeded_set and term.target in translations[item.id] for item in matching)
+            context_values = {
+                _normalise_phrase(value) for item in matching
+                for value in item.context if value.strip()
+            }
+            if safe_term_observation(
+                term, full_values=full_values, context_values=context_values,
+                conflict_keys=conflicts, used=used, reject_context_containment=True,
+            ):
+                observations.append({"source": term.source, "target": term.target, "category": term.category, "confidence": term.confidence})
         if observations:
             try: await asyncio.wait_for(services.observe_terms(profile.disciplines[0], observations), timeout=3.0)
             except asyncio.CancelledError:

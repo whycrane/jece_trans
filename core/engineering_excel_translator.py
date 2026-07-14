@@ -720,28 +720,14 @@ def _memory_observations(
     for term, matching_ids in cells_by_term.items():
         source = term.source.strip()
         target = term.target.strip()
-        if (
-            term.protected
-            or term.ambiguous
-            or term.confidence < _MEMORY_CONFIDENCE
-            or source.casefold() in conflicts
-            or _normalise_phrase(source) in full_cells
-            or _normalise_phrase(target) in full_cells
-            or _normalise_phrase(source) in context_leaks
-            or _normalise_phrase(target) in context_leaks
-            or len(source) > _MAX_TERM_SOURCE
-            or len(target) > _MAX_TERM_TARGET
-            or len(_WORD.findall(source)) > _MAX_TERM_WORDS
-            or term.category not in _TERM_CATEGORIES
-            or not _safe_term_phrase(source)
-            or not _safe_term_phrase(target)
-        ):
-            continue
         used = any(
             item_id in translated_set and target in translations[item_id]
             for item_id in matching_ids
         )
-        if used:
+        if safe_term_observation(
+            term, full_values=full_cells, context_values=context_leaks,
+            conflict_keys=conflicts, used=used,
+        ):
             observations.append({
                 "source": source,
                 "target": target,
@@ -762,6 +748,51 @@ def _safe_term_phrase(value: str) -> bool:
         return False
     punctuation = re.findall(r"[^\w\s\u3400-\u9fff]", value, flags=re.UNICODE)
     return len(punctuation) <= 3
+
+
+def safe_term_observation(
+    term: TaskTerm,
+    *,
+    full_values: set[str],
+    context_values: set[str],
+    conflict_keys: set[str],
+    used: bool,
+    reject_context_containment: bool = False,
+) -> bool:
+    """Shared privacy/quality gate for persistent automatic term memory.
+
+    Inputs are normalized values. Full segments are equality-only guards;
+    bounded context fragments additionally reject containment in either
+    direction so proprietary phrases cannot masquerade as terminology.
+    """
+    source = term.source.strip()
+    target = term.target.strip()
+    source_key = _normalise_phrase(source)
+    target_key = _normalise_phrase(target)
+    context_leak = any(
+        source_key == value or target_key == value or (
+            reject_context_containment and (
+                source_key in value or value in source_key
+                or target_key in value or value in target_key
+            )
+        ) for value in context_values if value
+    )
+    return bool(
+        used
+        and not term.protected
+        and not term.ambiguous
+        and term.confidence >= _MEMORY_CONFIDENCE
+        and source.casefold() not in conflict_keys
+        and source_key not in full_values
+        and target_key not in full_values
+        and not context_leak
+        and len(source) <= _MAX_TERM_SOURCE
+        and len(target) <= _MAX_TERM_TARGET
+        and len(_WORD.findall(source)) <= _MAX_TERM_WORDS
+        and term.category in _TERM_CATEGORIES
+        and _safe_term_phrase(source)
+        and _safe_term_phrase(target)
+    )
 
 
 def _snapshot_changes(before: WorkbookSnapshot, after: WorkbookSnapshot) -> list[str]:
@@ -1319,5 +1350,6 @@ __all__ = [
     "STAGES",
     "async_render_smoke_check",
     "render_smoke_check",
+    "safe_term_observation",
     "translate_engineering_excel",
 ]

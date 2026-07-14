@@ -12,6 +12,7 @@ from docx import Document
 from lxml import etree as ET
 
 from core.engineering_context import DomainProfile, TaskTerm, TaskTermPlan
+from core.engineering_excel_translator import safe_term_observation
 from core.layout_docx_translator import translate_layout_docx
 from core.ooxml_docx import XML_SPACE, patch_docx, scan_docx
 
@@ -29,6 +30,11 @@ def layout_docx(tmp_path: Path) -> Path:
     first.bold = True
     paragraph.add_run("Pressure")
     doc.add_paragraph("DCS")  # pure engineering code: not a translation item
+    doc.add_paragraph("DESIGN PRESSURE")
+    doc.add_paragraph("SERVICE")
+    doc.add_paragraph("PIPING")
+    doc.add_paragraph("FC-101")
+    doc.add_paragraph("D/P")
     doc.add_paragraph("PAGE ").add_run().add_break()
     table = doc.add_table(rows=1, cols=1)
     table.cell(0, 0).text = "Design Pressure 1.6 MPa"
@@ -71,6 +77,8 @@ def test_scan_includes_textboxes_headers_footers_and_tables(layout_docx: Path):
     assert sum(item.text == "Flow Measurement Notes" for item in scan.items) == 1
     assert any("Design Pressure" in item.text for item in scan.items)
     assert all(item.text != "DCS" for item in scan.items)
+    assert {"DESIGN PRESSURE", "SERVICE"} <= {item.text for item in scan.items}
+    assert not {"FC-101", "D/P"} & {item.text for item in scan.items}
     assert len(scan.snapshot.image_relationships) == 1
 
 
@@ -172,6 +180,25 @@ def test_rejects_duplicate_macro_and_independent_xxe(tmp_path: Path):
         archive.writestr("word/document.xml", f'<w:document xmlns:w="{W}"/>')
     with pytest.raises(ValueError, match="宏"): scan_docx(macro)
 
+    renamed = tmp_path / "renamed-vba.docx"
+    with zipfile.ZipFile(renamed, "w") as archive:
+        archive.writestr("[Content_Types].xml", content.replace("</Types>", '<Override PartName="/word/evil.bin" ContentType="application/vnd.ms-office.vbaProject"/></Types>'))
+        archive.writestr("word/document.xml", f'<w:document xmlns:w="{W}"/>')
+        archive.writestr("word/_rels/document.xml.rels", '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rEvil" Type="http://schemas.microsoft.com/office/2006/relationships/vbaProject" Target="evil.bin"/></Relationships>')
+        archive.writestr("word/evil.bin", b"macro")
+    with pytest.raises(ValueError, match="宏"): scan_docx(renamed)
+    existing = tmp_path / "unchanged.docx"; existing.write_bytes(b"old-output")
+    with pytest.raises(ValueError, match="宏"): patch_docx(renamed, existing, {})
+    assert existing.read_bytes() == b"old-output"
+
+    relation_only = tmp_path / "relation-macro.docx"
+    with zipfile.ZipFile(relation_only, "w") as archive:
+        archive.writestr("[Content_Types].xml", content)
+        archive.writestr("word/document.xml", f'<w:document xmlns:w="{W}"/>')
+        archive.writestr("word/_rels/document.xml.rels", '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rEvil" Type="urn:vendor:macroPayload" Target="evil.bin"/></Relationships>')
+        archive.writestr("word/evil.bin", b"macro")
+    with pytest.raises(ValueError, match="宏"): scan_docx(relation_only)
+
 
 class FakeServices:
     memory_enabled = False
@@ -236,5 +263,51 @@ def test_translation_failure_isolated_and_source_retained(layout_docx: Path, tmp
         text = " ".join(node.text or "" for node in ET.fromstring(archive.read("word/document.xml")).iter(f"{{{W}}}t"))
     assert "Flow Measurement Notes" in text
     assert result.report["failed_paragraphs"] == 1
-    assert result.report["translated_paragraphs"] == result.report["total_paragraphs"] - 1
+    assert result.report["translated_paragraphs"] == len(scan_docx(layout_docx).items) - 1
+    assert result.report["skipped_paragraphs"] >= 3
     assert result.report["failures"][0]["id"].startswith("word/document.xml:p")
+
+
+def test_quality_term_boundaries_and_safe_observation(layout_docx: Path, tmp_path: Path):
+    class Terms(FakeServices):
+        def __init__(self): self.observed = []
+        async def plan_terms(self, *_args):
+            return TaskTermPlan((
+                TaskTerm("Differential Pressure", "差压", "instrument", 0.99),
+                TaskTerm("Pressure", "压强", "instrument", 0.99),
+                TaskTerm("Flow Measurement", "流量测量", "instrument", 0.4, ambiguous=True),
+                TaskTerm("IN", "在", "other", 0.99),
+                TaskTerm("Flow Measurement Notes", "流量测量说明", "document", 0.99),
+            ), {})
+        async def observe_terms(self, _discipline, values): self.observed.extend(values)
+
+    services = Terms()
+    result = asyncio.run(translate_layout_docx(layout_docx, tmp_path / "terms.docx", services=services, soffice="missing", batch_size=50))
+    report = result.report
+    assert report["low_confidence_paragraph_count"] == 1
+    assert report["term_issue_count"] >= 1
+    assert all(row["reason"] == "术语未采用" and set(row) == {"id", "reason"} for row in report["term_issues"])
+    # Token-boundary matching: IN must not match the uppercase prose PIPING.
+    piping = next(item for item in scan_docx(layout_docx).items if item.text == "PIPING")
+    piping_id = f"{piping.part}:p{piping.paragraph_index}:textbox{int(piping.in_textbox)}"
+    assert not any(row["id"] == piping_id for row in report["term_issues"])
+    observed_sources = {row["source"] for row in services.observed}
+    assert "Differential Pressure" in observed_sources
+    assert "Flow Measurement Notes" not in observed_sources
+
+
+def test_shared_term_memory_gate_rejects_context_and_protected_content():
+    safe = TaskTerm("control valve", "控制阀", "equipment", 0.95)
+    assert safe_term_observation(safe, full_values=set(), context_values=set(), conflict_keys=set(), used=True)
+    assert not safe_term_observation(
+        safe, full_values=set(), context_values={"proprietary control valve schedule"},
+        conflict_keys=set(), used=True, reject_context_containment=True,
+    )
+    assert not safe_term_observation(
+        TaskTerm("FI-101", "仪表", "instrument", 0.99), full_values=set(),
+        context_values=set(), conflict_keys=set(), used=True,
+    )
+    assert not safe_term_observation(
+        TaskTerm("one two three four five six seven eight nine", "长术语", "other", 0.99),
+        full_values=set(), context_values=set(), conflict_keys=set(), used=True,
+    )
