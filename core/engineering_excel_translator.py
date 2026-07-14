@@ -15,9 +15,12 @@ import re
 import shutil
 import subprocess
 import tempfile
+import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Awaitable, Callable, Iterable, Mapping, Protocol
+from typing import Any, Callable, Iterable, Mapping, Protocol
+
+from sqlalchemy.orm import Session
 
 import config_store
 from config import settings
@@ -43,6 +46,8 @@ from core.ooxml_excel import (
     scan_workbook,
     workbook_snapshot,
 )
+from core.term_memory import lookup_terms as lookup_memory_terms
+from core.term_memory import observe_terms as persist_term_observations
 
 
 STAGES = (
@@ -61,8 +66,13 @@ _WORD = re.compile(r"[A-Za-z][A-Za-z0-9&+./'-]*")
 _MAX_REPORT_IDS = 2_000
 _MEMORY_CONFIDENCE = 0.85
 _MAX_TERM_SOURCE = 80
-_MAX_TERM_TARGET = 80
+_MAX_TERM_TARGET = 40
 _MAX_TERM_WORDS = 8
+_MAX_MODEL_BATCH = 50
+_MAX_CONTEXT_VALUE_CHARS = 60
+_MAX_CONTEXT_VALUES = 3
+_MAX_CONTEXT_PROMPT_CHARS = 30_000
+_TERM_CATEGORIES = {"equipment", "process", "instrument", "control", "material", "document", "other"}
 
 
 @dataclass(frozen=True)
@@ -113,12 +123,16 @@ class DefaultEngineeringServices:
         self,
         *,
         cfg: dict | None = None,
+        db: Session | None = None,
         memory_loader: Callable[[DomainProfile, Iterable[str]], Iterable[Any]] | None = None,
         term_observer: Callable[[str, Iterable[Mapping[str, Any]]], Any] | None = None,
     ) -> None:
         self.cfg = cfg
+        self.db = db
         self._memory_loader = memory_loader
         self._term_observer = term_observer
+        self.memory_enabled = bool(db is not None or memory_loader is not None or term_observer is not None)
+        self.memory_write_enabled = bool(db is not None or term_observer is not None)
 
     def _cfg(self) -> dict:
         return self.cfg if self.cfg is not None else config_store.get()
@@ -127,7 +141,24 @@ class DefaultEngineeringServices:
         return load_glossary()
 
     def memory_terms(self, profile: DomainProfile, texts: Iterable[str]) -> Iterable[Any]:
-        return self._memory_loader(profile, texts) if self._memory_loader else ()
+        if self._memory_loader:
+            return self._memory_loader(profile, texts)
+        if self.db is None:
+            return ()
+        candidates = _memory_lookup_candidates(texts)
+        if not candidates:
+            return ()
+        rows = lookup_memory_terms(
+            self.db, candidates, profile.disciplines[0], limit=min(500, len(candidates))
+        )
+        return tuple({
+            "source": row.source,
+            "target": row.target,
+            "category": row.category,
+            "confidence": row.confidence,
+            "protected": row.locked,
+            "ambiguous": row.conflict_count > 0,
+        } for row in rows)
 
     async def detect_domain(self, samples: Iterable[Mapping[str, Any]]) -> DomainProfile:
         return await detect_domain(samples, llm, self._cfg())
@@ -148,19 +179,82 @@ class DefaultEngineeringServices:
         profile: DomainProfile,
         terms: tuple[TaskTerm, ...],
         contexts: Mapping[str, Mapping[str, Any]],
-    ) -> Mapping[str, str]:
-        del contexts
-        lines = [f"当前专业：{profile.prompt_profile}。"]
+    ) -> Any:
+        lines = [f"当前专业：{_bounded_context_text(profile.prompt_profile)}。"]
         if terms:
             lines.append("本批术语（仅在语义命中时采用）：")
-            lines.extend(f"- {term.source} => {term.target}" for term in terms)
-        return await llm.translate_batch(dict(items), "\n".join(lines) + "\n", cfg=self._cfg())
+            lines.extend(
+                f"- {_bounded_context_text(term.source)} => {_bounded_context_text(term.target)}"
+                for term in terms[:50]
+            )
+        context_payload = _bounded_model_context(items, contexts)
+        lines.append("以下 context 按业务 ID 提供有限同行/同列表头和邻接信息，仅用于消歧：")
+        lines.append(json.dumps(context_payload, ensure_ascii=False, separators=(",", ":")))
+        return await llm.translate_engineering_batch(
+            dict(items), "\n".join(lines) + "\n", cfg=self._cfg()
+        )
 
     async def observe_terms(self, discipline: str, observations: Iterable[Mapping[str, Any]]) -> Any:
-        if self._term_observer is None:
+        observations = tuple(observations)
+        if self._term_observer is not None:
+            result = self._term_observer(discipline, observations)
+            return await result if inspect.isawaitable(result) else result
+        if self.db is None:
             return None
-        result = self._term_observer(discipline, observations)
-        return await result if inspect.isawaitable(result) else result
+        return persist_term_observations(self.db, discipline, observations)
+
+
+def _bounded_context_text(value: Any) -> str:
+    if not isinstance(value, str):
+        return ""
+    return " ".join(value.split())[:_MAX_CONTEXT_VALUE_CHARS]
+
+
+def _bounded_model_context(
+    items: Mapping[str, str], contexts: Mapping[str, Mapping[str, Any]]
+) -> dict[str, dict[str, Any]]:
+    if set(items) != set(contexts):
+        raise ValueError("翻译上下文 ID 集必须与输入 ID 集一致")
+    result: dict[str, dict[str, Any]] = {}
+
+    def values(value: Any) -> list[str]:
+        raw = [value] if isinstance(value, str) else (
+            list(value) if isinstance(value, (list, tuple)) else []
+        )
+        return [
+            text for item in raw[:_MAX_CONTEXT_VALUES]
+            if (text := _bounded_context_text(item))
+        ]
+
+    for item_id in items:
+        source = contexts[item_id]
+        result[item_id] = {
+            "sheet": _bounded_context_text(source.get("sheet")),
+            "cell": _bounded_context_text(source.get("cell")),
+            "row": values(source.get("row")),
+            "column": values(source.get("column")),
+        }
+    encoded = json.dumps(result, ensure_ascii=False, separators=(",", ":"))
+    if len(encoded) > _MAX_CONTEXT_PROMPT_CHARS:
+        raise ValueError("工程翻译批次上下文超过安全上限")
+    return result
+
+
+def _memory_lookup_candidates(texts: Iterable[str]) -> tuple[str, ...]:
+    candidates: list[str] = []
+    seen: set[str] = set()
+    for text in texts:
+        words = _WORD.findall(text)[:40]
+        for width in range(1, min(_MAX_TERM_WORDS, len(words)) + 1):
+            for offset in range(0, len(words) - width + 1):
+                phrase = " ".join(words[offset:offset + width])
+                key = _normalise_phrase(phrase)
+                if phrase and len(phrase) <= _MAX_TERM_SOURCE and key not in seen:
+                    seen.add(key)
+                    candidates.append(phrase)
+                    if len(candidates) >= 500:
+                        return tuple(candidates)
+    return tuple(candidates)
 
 
 def _cancel(cancelled: CancelledCb) -> None:
@@ -241,7 +335,6 @@ async def _request_exact(
     protected: Mapping[str, ProtectedText],
     profile: DomainProfile,
     plan: TaskTermPlan,
-    retries: int,
     cancelled: CancelledCb,
 ) -> tuple[dict[str, str], str | None]:
     payload = {_business_id(item): protected[item.id].text for item in batch}
@@ -258,34 +351,26 @@ async def _request_exact(
         )
     ))
     expected = set(payload)
-    for _ in range(max(1, retries)):
-        _cancel(cancelled)
-        try:
-            response = await services.translate_batch(
-                payload, profile=profile, terms=batch_terms, contexts=contexts
-            )
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            continue
-        values, duplicate = _normalise_response(response)
-        if duplicate or set(values) != expected or any(not value for value in values.values()):
-            continue
-        if any(not validate_placeholders(protected[item.id], values[_business_id(item)]) for item in batch):
-            continue
-        locked_ok = True
-        for item in batch:
-            translated = values[_business_id(item)]
-            for term in _hits(item.text, plan.terms):
-                if term.protected and term.target not in translated:
-                    locked_ok = False
-                    break
-            if not locked_ok:
-                break
-        if not locked_ok:
-            continue
-        return values, None
-    return {}, "模型返回的 ID、空值或工程占位符校验失败"
+    _cancel(cancelled)
+    try:
+        response = await services.translate_batch(
+            payload, profile=profile, terms=batch_terms, contexts=contexts
+        )
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        return {}, "模型请求失败"
+    values, duplicate = _normalise_response(response)
+    if duplicate or set(values) != expected or any(not value for value in values.values()):
+        return {}, "模型返回的 ID 或空值校验失败"
+    if any(not validate_placeholders(protected[item.id], values[_business_id(item)]) for item in batch):
+        return {}, "工程占位符校验失败"
+    for item in batch:
+        translated = values[_business_id(item)]
+        for term in _hits(item.text, plan.terms):
+            if term.protected and term.target not in translated:
+                return {}, "锁定术语校验失败"
+    return values, None
 
 
 async def _translate_items(
@@ -298,34 +383,37 @@ async def _translate_items(
     *,
     batch_size: int,
     retries: int,
-) -> tuple[dict[str, str], list[dict[str, str]], list[str]]:
+) -> tuple[dict[str, str], list[dict[str, str]], int, list[str]]:
     translations = {item.id: item.text for item in items}
     protected = {item.id: protect_engineering_text(item.text) for item in items}
     candidates = [item for item in items if _ENGLISH.search(protected[item.id].text)]
-    failures: list[dict[str, str]] = []
+    failures: dict[str, str] = {}
     translated_ids: list[str] = []
     _progress(progress, STAGES[3], 0, len(candidates))
     done = 0
-    for offset in range(0, len(candidates), max(1, batch_size)):
+    effective_batch = min(_MAX_MODEL_BATCH, max(1, batch_size))
+    for offset in range(0, len(candidates), effective_batch):
         _cancel(cancelled)
-        batch = candidates[offset : offset + max(1, batch_size)]
+        batch = candidates[offset : offset + effective_batch]
         values, reason = await _request_exact(
-            services, batch, protected, profile, plan, retries, cancelled
+            services, batch, protected, profile, plan, cancelled
         )
-        if reason is not None and len(batch) > 1:
-            # Isolate a persistently malformed batch so one bad cell cannot discard
-            # valid translations from its neighbours.
+        if reason is not None:
+            # The first whole-batch attempt consumes one retry unit for every ID.
+            # Remaining budget is spent on isolated cells, so no ID can trigger
+            # more than ``retries`` endpoint requests.
             values = {}
             for item in batch:
-                single, single_reason = await _request_exact(
-                    services, [item], protected, profile, plan, retries, cancelled
-                )
-                if single_reason is None:
-                    values.update(single)
-                else:
-                    failures.append({"id": _business_id(item), "reason": single_reason})
-        elif reason is not None:
-            failures.append({"id": _business_id(batch[0]), "reason": reason})
+                single_reason = reason
+                for _ in range(max(0, retries - 1)):
+                    single, single_reason = await _request_exact(
+                        services, [item], protected, profile, plan, cancelled
+                    )
+                    if single_reason is None:
+                        values.update(single)
+                        break
+                if single_reason is not None:
+                    failures[_business_id(item)] = single_reason
 
         for item in batch:
             business_id = _business_id(item)
@@ -334,13 +422,16 @@ async def _translate_items(
             try:
                 restored = restore_engineering_text(values[business_id], protected[item.id].tokens)
             except ValueError:
-                failures.append({"id": business_id, "reason": "工程占位符恢复失败"})
+                failures[business_id] = "工程占位符恢复失败"
                 continue
             translations[item.id] = restored
             translated_ids.append(item.id)
         done += len(batch)
         _progress(progress, STAGES[3], done, len(candidates))
-    return translations, failures[:_MAX_REPORT_IDS], translated_ids
+    failure_records = [
+        {"id": item_id, "reason": reason} for item_id, reason in failures.items()
+    ]
+    return translations, failure_records[:_MAX_REPORT_IDS], len(failures), translated_ids
 
 
 def _quality_findings(
@@ -381,7 +472,21 @@ def _memory_observations(
     plan: TaskTermPlan,
 ) -> list[dict[str, Any]]:
     translated_set = set(translated_ids)
-    full_cells = {item.text.strip().casefold() for item in items}
+    full_cells = {
+        _normalise_phrase(value)
+        for item in items
+        for value in (item.text, translations[item.id])
+        if value.strip()
+    }
+    context_leaks: set[str] = set()
+    for item in items:
+        for values in (item.row_context, item.column_context):
+            cleaned = [value for value in values if value.strip()]
+            for width in range(1, len(cleaned) + 1):
+                for offset in range(len(cleaned) - width + 1):
+                    context_leaks.add(
+                        _normalise_phrase(" ".join(cleaned[offset:offset + width]))
+                    )
     conflicts = {source.casefold() for source in plan.conflicts}
     observations = []
     for term in plan.terms:
@@ -392,10 +497,16 @@ def _memory_observations(
             or term.ambiguous
             or term.confidence < _MEMORY_CONFIDENCE
             or source.casefold() in conflicts
-            or source.casefold() in full_cells
+            or _normalise_phrase(source) in full_cells
+            or _normalise_phrase(target) in full_cells
+            or _normalise_phrase(source) in context_leaks
+            or _normalise_phrase(target) in context_leaks
             or len(source) > _MAX_TERM_SOURCE
             or len(target) > _MAX_TERM_TARGET
             or len(_WORD.findall(source)) > _MAX_TERM_WORDS
+            or term.category not in _TERM_CATEGORIES
+            or not _safe_term_phrase(source)
+            or not _safe_term_phrase(target)
         ):
             continue
         used = any(
@@ -414,12 +525,37 @@ def _memory_observations(
     return observations
 
 
+def _normalise_phrase(value: str) -> str:
+    return " ".join(unicodedata.normalize("NFKC", value).split()).casefold()
+
+
+def _safe_term_phrase(value: str) -> bool:
+    if not value or any(marker in value for marker in ("{{P", "\n", "\r", "\t", "|", ";")):
+        return False
+    if protect_engineering_text(value).tokens:
+        return False
+    punctuation = re.findall(r"[^\w\s\u3400-\u9fff]", value, flags=re.UNICODE)
+    return len(punctuation) <= 3
+
+
 def _snapshot_changes(before: WorkbookSnapshot, after: WorkbookSnapshot) -> list[str]:
     changes = []
     for field in before.__dataclass_fields__:
         if getattr(before, field) != getattr(after, field):
             changes.append(field)
     return changes
+
+
+def _cell_statistics(total: int, translated: int, failed: int) -> dict[str, int]:
+    skipped = total - translated - failed
+    if min(total, translated, failed, skipped) < 0:
+        raise ValueError("工程 Excel 单元格统计不一致")
+    return {
+        "total_text_cells": total,
+        "translated_cells": translated,
+        "skipped_cells": skipped,
+        "failed_cells": failed,
+    }
 
 
 def _atomic_json(path: Path, payload: Mapping[str, Any]) -> None:
@@ -535,7 +671,7 @@ async def translate_engineering_excel(
     _progress(progress, STAGES[2], 1, 1)
 
     _cancel(cancelled)
-    translations, failures, translated_ids = await _translate_items(
+    translations, failures, failed_count, translated_ids = await _translate_items(
         items, services, profile, plan, progress, cancelled,
         batch_size=batch_size, retries=retries,
     )
@@ -573,8 +709,17 @@ async def translate_engineering_excel(
     render = render_smoke_check(output_path, soffice=soffice)
     _progress(progress, STAGES[6], 1, 1)
 
-    observations = _memory_observations(items, translations, translated_ids, plan)
-    if observations:
+    memory_enabled = bool(getattr(services, "memory_enabled", True))
+    memory_write_enabled = bool(getattr(services, "memory_write_enabled", memory_enabled))
+    observations = (
+        _memory_observations(items, translations, translated_ids, plan)
+        if memory_write_enabled else []
+    )
+    if not memory_enabled:
+        memory_status = "disabled"
+    elif not memory_write_enabled:
+        memory_status = "readonly"
+    elif observations:
         discipline = profile.disciplines[0]
         try:
             await services.observe_terms(discipline, observations)
@@ -588,6 +733,7 @@ async def translate_engineering_excel(
         memory_status = "skipped"
 
     translated_set = set(translated_ids)
+    cell_statistics = _cell_statistics(len(items), len(translated_set), failed_count)
     protected_count = sum(len(protect_engineering_text(item.text).tokens) for item in items)
     preexisting_errors = sum(1 for value in before.nontext_values if value[2] == "e")
     report: dict[str, Any] = {
@@ -596,10 +742,7 @@ async def translate_engineering_excel(
             "term_count": len(plan.terms),
             "conflicts": {key: list(value) for key, value in plan.conflicts.items()},
         },
-        "total_text_cells": len(items),
-        "translated_cells": len(translated_set),
-        "skipped_cells": len(items) - len(translated_set) - len(failures),
-        "failed_cells": len(failures),
+        **cell_statistics,
         "failures": failures,
         "low_confidence_cells": low_confidence,
         "low_confidence_cell_count": len(low_confidence),

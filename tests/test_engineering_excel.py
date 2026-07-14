@@ -11,7 +11,9 @@ import pytest
 
 import core.engineering_excel_translator as translator
 from core.engineering_context import DomainProfile, TaskTerm, TaskTermPlan
+from core.llm_client import LLMClient
 from core.ooxml_excel import scan_workbook, workbook_snapshot
+from core.term_memory import lookup_terms, observe_terms
 
 
 def async_test(function):
@@ -170,10 +172,31 @@ async def test_batch_failure_isolated_and_good_single_cells_survive(
     monkeypatch.setattr(translator, "render_smoke_check", lambda *_args, **_kwargs: {"status": "warning"})
     result = await translator.translate_engineering_excel(
         engineering_book, tmp_path / "isolated.xlsx", services=services,
-        max_retries=1, batch_size=50,
+        max_retries=2, batch_size=50,
     )
     assert 0 < result.report["translated_cells"]
     assert result.report["failed_cells"] > 0
+
+
+@async_test
+async def test_failed_batch_consumes_one_per_id_and_never_exceeds_retry_budget(
+    engineering_book: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    calls_by_id = {}
+
+    def always_bad(_call, items):
+        for item_id in items:
+            calls_by_id[item_id] = calls_by_id.get(item_id, 0) + 1
+        return {}
+
+    monkeypatch.setattr(translator, "render_smoke_check", lambda *_args, **_kwargs: {"status": "warning"})
+    result = await translator.translate_engineering_excel(
+        engineering_book, tmp_path / "budget.xlsx",
+        services=FakeEngineeringServices(always_bad), max_retries=2, batch_size=50,
+    )
+
+    assert result.report["failed_cells"] == len(calls_by_id)
+    assert calls_by_id and set(calls_by_id.values()) == {2}
 
 
 @async_test
@@ -328,3 +351,213 @@ def test_report_json_is_valid_utf8(engineering_book: Path):
     path = engineering_book.parent / "质量.json"
     translator._atomic_json(path, {"状态": "通过"})
     assert json.loads(path.read_bytes().decode("utf-8")) == {"状态": "通过"}
+
+
+@async_test
+async def test_default_service_sends_bounded_context_to_strict_internal_llm(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    captured = {}
+
+    async def strict(items, context_prompt="", cfg=None):
+        captured.update(items=items, prompt=context_prompt, cfg=cfg)
+        return list(items.items())
+
+    monkeypatch.setattr(translator.llm, "translate_engineering_batch", strict)
+    services = translator.DefaultEngineeringServices(cfg={"use_mock": True})
+    profile = DomainProfile("化工工程", ("仪表与自控",), "仪表数据表", (), 0.9, (), "仪表")
+    items = {"Data Sheet!A1": "Maximum flow"}
+    contexts = {
+        "Data Sheet!A1": {
+            "sheet": "Data Sheet",
+            "cell": "A1",
+            "row": ["Service", "Maximum flow", "x" * 500],
+            "column": ["Item", "Value"],
+            "source_digest": "secret-internal-digest",
+        }
+    }
+
+    response = await services.translate_batch(
+        items, profile=profile, terms=(), contexts=contexts
+    )
+
+    assert response == list(items.items())
+    assert '"Data Sheet!A1"' in captured["prompt"]
+    assert '"row":["Service","Maximum flow","' in captured["prompt"]
+    assert "secret-internal-digest" not in captured["prompt"]
+    assert "x" * 61 not in captured["prompt"]
+
+
+@async_test
+@pytest.mark.parametrize("raw", [
+    '{"Sheet!A1":"译文","extra":"多余"}',
+    '{"other":"缺失"}',
+    '{"Sheet!A1":"甲","Sheet!A1":"乙"}',
+])
+async def test_default_service_chain_rejects_extra_missing_and_duplicate_keys(
+    monkeypatch: pytest.MonkeyPatch, raw: str,
+):
+
+    async def fake_call(*_args, **_kwargs):
+        return raw
+
+    monkeypatch.setattr(translator.llm, "_call", fake_call)
+    cfg = {
+        "use_mock": False,
+        "base_url": "http://internal/v1",
+        "api_key": "secret",
+        "model": "internal",
+        "temperature": 0,
+        "json_mode": True,
+        "model_profiles": {},
+    }
+    services = translator.DefaultEngineeringServices(cfg=cfg)
+    item = translator.ExcelTextItem(
+        id="Sheet!A1#inline#source=digest", sheet_name="Sheet", cell_ref="A1",
+        text="Description", shared_string_id=None, row_context=(), column_context=(),
+    )
+    values, reason = await translator._request_exact(
+        services,
+        [item],
+        {item.id: translator.protect_engineering_text(item.text)},
+        DomainProfile("化工工程", ("仪表与自控",), "仪表数据表", (), 0.9, (), "仪表"),
+        TaskTermPlan.from_terms(()),
+        lambda: False,
+    )
+    assert values == {}
+    assert reason == "模型返回的 ID 或空值校验失败"
+
+
+@async_test
+async def test_strict_llm_mock_returns_same_unfiltered_pair_shape():
+    pairs = await LLMClient().translate_engineering_batch(
+        {"Sheet!A1": "Service"}, cfg={"use_mock": True}
+    )
+    assert pairs == [("Sheet!A1", "【译】Service")]
+
+
+@async_test
+async def test_sqlalchemy_memory_adapter_reads_and_observes_without_commit(db_session, monkeypatch):
+    observe_terms(
+        db_session,
+        "仪表与自控",
+        [{"source": "Maximum flow", "target": "最大流量", "category": "instrument", "confidence": 0.91}],
+    )
+    services = translator.DefaultEngineeringServices(db=db_session, cfg={"use_mock": True})
+    profile = DomainProfile("化工工程", ("仪表与自控",), "仪表数据表", (), 0.9, (), "仪表")
+
+    candidates = tuple(services.memory_terms(profile, ["Maximum flow FI-120"]))
+    assert candidates[0]["source"] == "Maximum flow"
+    assert services.memory_enabled is True
+
+    def forbidden_commit():
+        raise AssertionError("core adapter must not commit the caller's transaction")
+
+    monkeypatch.setattr(db_session, "commit", forbidden_commit)
+    await services.observe_terms(
+        "仪表与自控",
+        [{"source": "meter factor", "target": "仪表系数", "category": "instrument", "confidence": 0.9}],
+    )
+    assert lookup_terms(db_session, ["meter factor"], "仪表与自控")[0].target == "仪表系数"
+    assert db_session.in_transaction()
+
+
+def test_default_service_without_database_explicitly_disables_memory():
+    services = translator.DefaultEngineeringServices(cfg={"use_mock": True})
+    assert services.memory_enabled is False
+
+
+@async_test
+async def test_pipeline_reports_memory_disabled_for_default_service_without_db(
+    engineering_book: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+):
+    services = translator.DefaultEngineeringServices(cfg={"use_mock": True})
+    profile = DomainProfile("化工工程", ("仪表与自控",), "仪表数据表", (), 0.9, (), "仪表")
+
+    async def domain(_samples):
+        return profile
+
+    async def terms(_texts, _profile, _locked, _memory):
+        return TaskTermPlan.from_terms(())
+
+    async def translated(items, **_kwargs):
+        return [(key, f"中文 {value}") for key, value in items.items()]
+
+    monkeypatch.setattr(services, "detect_domain", domain)
+    monkeypatch.setattr(services, "plan_terms", terms)
+    monkeypatch.setattr(services, "translate_batch", translated)
+    monkeypatch.setattr(services, "locked_terms", lambda: {})
+    monkeypatch.setattr(translator, "render_smoke_check", lambda *_args, **_kwargs: {"status": "warning"})
+    result = await translator.translate_engineering_excel(
+        engineering_book, tmp_path / "disabled.xlsx", services=services, max_retries=1,
+    )
+    assert result.report["term_memory"] == {"status": "disabled", "observed": 0}
+
+
+def test_term_observation_rejects_full_cells_identifiers_and_context_leaks():
+    source = "valid term extra FI-120 leak\ncontext a|b neighbor context"
+    translated = "包含 合格术语 extra 完整译文 位号 泄露 拼接 整格原文 相邻上下文"
+    item = translator.ExcelTextItem(
+        id="Sheet!A1#inline#source=digest",
+        sheet_name="Sheet",
+        cell_ref="A1",
+        text=source,
+        shared_string_id=None,
+        row_context=("neighbor context",),
+        column_context=(),
+    )
+    plan = TaskTermPlan.from_terms((
+        TaskTerm("valid term", "合格术语", "instrument", 0.95),
+        TaskTerm(source, "整格原文", "other", 0.95),
+        TaskTerm("extra", translated, "other", 0.95),
+        TaskTerm("FI-120", "位号", "instrument", 0.95),
+        TaskTerm("leak\ncontext", "泄露", "other", 0.95),
+        TaskTerm("a|b", "拼接", "other", 0.95),
+        TaskTerm("neighbor context", "相邻上下文", "other", 0.95),
+    ))
+
+    observations = translator._memory_observations(
+        (item,), {item.id: translated}, [item.id], plan
+    )
+
+    assert observations == [{
+        "source": "valid term",
+        "target": "合格术语",
+        "category": "instrument",
+        "confidence": 0.95,
+    }]
+
+
+@async_test
+async def test_failure_detail_truncation_keeps_full_counts():
+    class FailedServices:
+        async def translate_batch(self, *_args, **_kwargs):
+            return {}
+
+    items = tuple(
+        translator.ExcelTextItem(
+            id=f"Sheet!A{index}#inline#source={index}",
+            sheet_name="Sheet",
+            cell_ref=f"A{index}",
+            text=f"Description {index}",
+            shared_string_id=None,
+            row_context=(),
+            column_context=(),
+        )
+        for index in range(1, 2006)
+    )
+    profile = DomainProfile("化工工程", ("仪表与自控",), "仪表数据表", (), 0.9, (), "仪表")
+    result = await translator._translate_items(
+        items, FailedServices(), profile, TaskTermPlan.from_terms(()),
+        lambda *_: None, lambda: False, batch_size=50, retries=1,
+    )
+    _translations, failure_details, failure_count, translated_ids = result
+    assert len(failure_details) == 2000
+    assert failure_count == 2005
+    assert translated_ids == []
+    assert translator._cell_statistics(len(items), len(translated_ids), failure_count) == {
+        "total_text_cells": 2005,
+        "translated_cells": 0,
+        "skipped_cells": 0,
+        "failed_cells": 2005,
+    }
