@@ -20,6 +20,7 @@ MAX_DISCIPLINE_LENGTH = 64
 MAX_CATEGORY_LENGTH = 64
 MAX_LOOKUP_TERMS = 500
 MAX_RESULT_LIMIT = 500
+_UNSET = object()
 
 
 class DuplicateTermError(ValueError):
@@ -325,22 +326,22 @@ def update_managed_term(
     db: Session,
     term_id: str,
     *,
-    source: str | None = None,
-    target: str | None = None,
-    discipline: str | None = None,
-    category: str | None = None,
+    source: Any = _UNSET,
+    target: Any = _UNSET,
+    discipline: Any = _UNSET,
+    category: Any = _UNSET,
 ) -> TermMemory | None:
     initial = db.get(TermMemory, term_id)
     if initial is None:
         return None
     old_group = (initial.discipline, initial.source_key)
-    values = _admin_term_values(
-        source=initial.source if source is None else source,
-        target=initial.target if target is None else target,
-        discipline=initial.discipline if discipline is None else discipline,
-        category=initial.category if category is None else category,
+    candidate_source = initial.source if source is _UNSET else _bounded_text(
+        source, "source", MAX_SOURCE_LENGTH,
     )
-    new_group = (values["discipline"], values["source_key"])
+    candidate_discipline = initial.discipline if discipline is _UNSET else _bounded_text(
+        discipline, "discipline", MAX_DISCIPLINE_LENGTH,
+    )
+    new_group = (candidate_discipline, _validated_source_key(candidate_source))
     dialect_name = db.get_bind().dialect.name
     with db.no_autoflush:
         _acquire_term_group_locks(db, dialect_name, (old_group, new_group))
@@ -349,12 +350,28 @@ def update_managed_term(
     ).with_for_update().execution_options(populate_existing=True))
     if current is None:
         return None
+    # An explicit refresh is required for sessions whose identity map was
+    # populated before another transaction committed a non-group field update.
+    db.refresh(current)
     if (current.discipline, current.source_key) != old_group:
         raise ConcurrentTermChangeError("术语已被并发移动，请重试")
+    values = _admin_term_values(
+        source=current.source if source is _UNSET else source,
+        target=current.target if target is _UNSET else target,
+        discipline=current.discipline if discipline is _UNSET else discipline,
+        category=current.category if category is _UNSET else category,
+    )
     try:
         with db.begin_nested():
-            for field, value in values.items():
-                setattr(current, field, value)
+            if source is not _UNSET:
+                current.source = values["source"]
+                current.source_key = values["source_key"]
+            if target is not _UNSET:
+                current.target = values["target"]
+            if discipline is not _UNSET:
+                current.discipline = values["discipline"]
+            if category is not _UNSET:
+                current.category = values["category"]
             current.updated_at = utcnow()
             db.flush()
     except IntegrityError as err:

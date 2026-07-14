@@ -29,6 +29,7 @@ from core.term_memory import (
     lookup_terms,
     normalize_term_source,
     observe_terms,
+    update_managed_term,
 )
 from models import AuditEvent, Base, TermMemory, TranslationVersion, User
 
@@ -476,6 +477,87 @@ def test_concurrent_admin_alternatives_keep_conflict_counts(tmp_path):
         rows = db.scalars(select(TermMemory).where(TermMemory.id.in_(ids))).all()
         assert len(rows) == 2
         assert {row.conflict_count for row in rows} == {1}
+    engine.dispose()
+
+
+def test_stale_admin_patch_preserves_fresh_fields_and_audits_only_explicit_patch(tmp_path):
+    database = tmp_path / "term-stale.sqlite3"
+    engine = create_engine(f"sqlite:///{database}", connect_args={"check_same_thread": False})
+    Base.metadata.create_all(engine)
+    factory = sessionmaker(engine, expire_on_commit=False)
+    with factory() as setup:
+        admin = User(username="stale.admin", display_name="管理员", is_admin=True)
+        setup.add(admin)
+        setup.flush()
+        term = create_locked_term(
+            setup, source="pump", target="泵", discipline="process",
+            category="equipment", created_by_id=admin.id,
+        )
+        setup.commit()
+        admin_id, term_id = admin.id, term.id
+
+    session_b = factory()
+    try:
+        stale_term = session_b.get(TermMemory, term_id)
+        admin_b = session_b.get(User, admin_id)
+        assert stale_term.target == "泵"
+        with factory() as session_a:
+            update_managed_term(session_a, term_id, target="离心泵")
+            session_a.commit()
+
+        client = _client_as(session_b, admin_b)
+        try:
+            response = client.put(
+                f"/api/admin/term-memory/{term_id}", json={"category": "rotating_equipment"},
+            )
+        finally:
+            app.dependency_overrides.clear()
+        assert response.status_code == 200
+        session_b.commit()
+    finally:
+        session_b.close()
+
+    with factory() as verification:
+        final = verification.get(TermMemory, term_id)
+        assert final.target == "离心泵"
+        assert final.category == "rotating_equipment"
+        event = verification.scalar(select(AuditEvent).where(AuditEvent.action == "term_update"))
+        assert event.metadata_json == {"term_id": term_id, "fields": ["category"]}
+        assert "source" not in event.metadata_json and "target" not in event.metadata_json
+    engine.dispose()
+
+
+def test_stale_group_patch_returns_retry_conflict_without_clobbering_move(tmp_path):
+    database = tmp_path / "term-stale-group.sqlite3"
+    engine = create_engine(f"sqlite:///{database}", connect_args={"check_same_thread": False})
+    Base.metadata.create_all(engine)
+    factory = sessionmaker(engine, expire_on_commit=False)
+    with factory() as setup:
+        term = create_locked_term(
+            setup, source="pump", target="泵", discipline="process",
+            category="equipment", created_by_id=None,
+        )
+        setup.commit()
+        term_id = term.id
+
+    session_b = factory()
+    try:
+        stale_term = session_b.get(TermMemory, term_id)
+        assert stale_term.source == "pump"
+        with factory() as session_a:
+            update_managed_term(session_a, term_id, source="centrifugal pump", discipline="equipment")
+            session_a.commit()
+        with pytest.raises(RuntimeError, match="并发移动"):
+            update_managed_term(session_b, term_id, category="rotating_equipment")
+        session_b.rollback()
+    finally:
+        session_b.close()
+
+    with factory() as verification:
+        final = verification.get(TermMemory, term_id)
+        assert (final.source, final.discipline, final.category) == (
+            "centrifugal pump", "equipment", "equipment",
+        )
     engine.dispose()
 
 
