@@ -4,8 +4,8 @@ from __future__ import annotations
 import uuid
 from datetime import datetime, timezone
 
-from sqlalchemy import Boolean, CheckConstraint, DateTime, Float, ForeignKey, Integer, JSON, String, Text, UniqueConstraint
-from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
+from sqlalchemy import Boolean, CheckConstraint, DateTime, Float, ForeignKey, Index, Integer, JSON, String, Text, UniqueConstraint, and_, event, or_, select
+from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, relationship
 
 
 def utcnow() -> datetime:
@@ -38,7 +38,7 @@ class Asset(Base):
     sha256: Mapped[str] = mapped_column(String(64), unique=True, index=True)
     size_bytes: Mapped[int] = mapped_column(Integer)
     suffix: Mapped[str] = mapped_column(String(20), default="")
-    storage_path: Mapped[str] = mapped_column(Text)
+    storage_path: Mapped[str] = mapped_column(Text, index=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     purge_after: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
@@ -78,10 +78,10 @@ class TranslationVersion(Base):
     parser_version: Mapped[str] = mapped_column(String(100), default="")
     model_fingerprint: Mapped[str] = mapped_column(String(64), default="")
     glossary_version: Mapped[str] = mapped_column(String(64), default="")
-    ir_path: Mapped[str] = mapped_column(Text, default="")
-    translated_ir_path: Mapped[str] = mapped_column(Text, default="")
-    pdf_path: Mapped[str] = mapped_column(Text, default="")
-    output_path: Mapped[str] = mapped_column(Text, default="", server_default="")
+    ir_path: Mapped[str] = mapped_column(Text, default="", index=True)
+    translated_ir_path: Mapped[str] = mapped_column(Text, default="", index=True)
+    pdf_path: Mapped[str] = mapped_column(Text, default="", index=True)
+    output_path: Mapped[str] = mapped_column(Text, default="", server_default="", index=True)
     stats: Mapped[dict] = mapped_column(JSON, default=dict)
     error: Mapped[str] = mapped_column(Text, default="")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
@@ -154,3 +154,94 @@ class AuditEvent(Base):
     target_user_id: Mapped[str | None] = mapped_column(ForeignKey("users.id"))
     metadata_json: Mapped[dict] = mapped_column(JSON, default=dict)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class StorageReference(Base):
+    """Indexed canonical path ownership for safe candidate-driven cleanup."""
+    __tablename__ = "storage_references"
+    __table_args__ = (
+        UniqueConstraint(
+            "owner_type", "owner_id", "role", "normalized_path_hash",
+            name="uq_storage_reference_owner_role_path",
+        ),
+        Index("ix_storage_references_owner", "owner_type", "owner_id"),
+    )
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
+    owner_type: Mapped[str] = mapped_column(String(32), index=True)
+    owner_id: Mapped[str] = mapped_column(String(32), index=True)
+    role: Mapped[str] = mapped_column(String(64))
+    normalized_path: Mapped[str] = mapped_column(Text)
+    normalized_path_hash: Mapped[str] = mapped_column(String(64), index=True)
+    ancestor_path: Mapped[str] = mapped_column(Text)
+    ancestor_path_hash: Mapped[str] = mapped_column(String(64), index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+def _desired_storage_references(owner, data_dir):
+    from storage_paths import deduplicate_references, extract_task_result_paths, normalize_storage_path
+
+    if isinstance(owner, TaskRecord):
+        raw = extract_task_result_paths(owner.result or {}, data_dir)
+    elif isinstance(owner, Asset):
+        path = normalize_storage_path(owner.storage_path, data_dir)
+        raw = (("storage_path", path),) if path else ()
+    elif isinstance(owner, TranslationVersion):
+        raw = []
+        for role in ("ir_path", "translated_ir_path", "pdf_path", "output_path"):
+            path = normalize_storage_path(getattr(owner, role, ""), data_dir)
+            if path:
+                raw.append((role, path))
+    else:
+        raw = ()
+    return tuple(deduplicate_references(raw, data_dir))
+
+
+@event.listens_for(Session, "before_flush")
+def _sync_storage_references(session, _flush_context, _instances) -> None:
+    """Bulk-sync refs even when callers assign TaskRecord.result directly."""
+    import config as app_config
+
+    owner_classes = (TaskRecord, Asset, TranslationVersion)
+    changed = {
+        owner for owner in session.new.union(session.dirty)
+        if isinstance(owner, owner_classes)
+        and (owner in session.new or session.is_modified(owner, include_collections=False))
+    }
+    deleted = {owner for owner in session.deleted if isinstance(owner, owner_classes)}
+    owners = changed | deleted
+    if not owners:
+        return
+    owner_type = {TaskRecord: "task", Asset: "asset", TranslationVersion: "version"}
+    targets = {}
+    for owner in owners:
+        if not owner.id:
+            owner.id = new_id()
+        key = (owner_type[type(owner)], owner.id)
+        targets[key] = () if owner in deleted else _desired_storage_references(owner, app_config.DATA_DIR)
+
+    conditions = [
+        and_(StorageReference.owner_type == kind, StorageReference.owner_id == owner_id)
+        for kind, owner_id in targets
+    ]
+    existing = session.scalars(select(StorageReference).where(or_(*conditions))).all()
+    by_owner = {}
+    for reference in existing:
+        by_owner.setdefault((reference.owner_type, reference.owner_id), []).append(reference)
+    for key, desired in targets.items():
+        desired_map = {
+            (item["role"], item["normalized_path_hash"]): item for item in desired
+        }
+        existing_map = {
+            (item.role, item.normalized_path_hash): item for item in by_owner.get(key, ())
+        }
+        for identity, reference in existing_map.items():
+            if identity not in desired_map:
+                session.delete(reference)
+        for identity, item in desired_map.items():
+            reference = existing_map.get(identity)
+            if reference is None:
+                session.add(StorageReference(owner_type=key[0], owner_id=key[1], **item))
+            else:
+                reference.normalized_path = item["normalized_path"]
+                reference.ancestor_path = item["ancestor_path"]
+                reference.ancestor_path_hash = item["ancestor_path_hash"]

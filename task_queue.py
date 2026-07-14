@@ -8,6 +8,12 @@ from database import SessionLocal
 from models import TaskRecord, TranslationVersion, new_id, utcnow
 
 
+def set_task_result(db: Session, task: TaskRecord, result: dict | None) -> None:
+    """Central assignment API; before_flush guarantees indexed refs stay in sync."""
+    task.result = dict(result or {})
+    db.add(task)
+
+
 def create_task(db: Session, *, kind: str, user_id: str, document_id=None, version_id=None) -> TaskRecord:
     task = TaskRecord(
         id=new_id(), kind=kind, user_id=user_id, document_id=document_id, version_id=version_id,
@@ -34,7 +40,7 @@ def update_task(task_id: str, *, status=None, stage=None, done=None, total=None,
         if error is not None:
             task.error = error
         if result is not None:
-            task.result = result
+            set_task_result(db, task, result)
         task.updated_at = utcnow()
 
 

@@ -107,10 +107,13 @@ def test_restart_orphan_requires_strict_name_old_mtime_and_no_symlink(
 
 
 def test_persistent_ids_and_path_references_protect_legacy_shaped_groups(
-    db_session, tmp_path,
+    db_session, tmp_path, monkeypatch,
 ):
+    import config as app_config
+
     _clear_jobs()
     data, upload, output = _paths(tmp_path)
+    monkeypatch.setattr(app_config, "DATA_DIR", data)
     now = utcnow()
     old_timestamp = (now - timedelta(hours=48)).timestamp()
     user = User(username="legacy-owner")
@@ -154,9 +157,10 @@ def test_persistent_ids_and_path_references_protect_legacy_shaped_groups(
     assert cleanup_legacy_jobs(
         now=now, retention_hours=24, upload_dir=upload, output_dir=output,
         session_factory=_factory(db_session),
-    ) == 1
-    assert all(path.exists() for path in (*task_paths, *document_paths, *asset_paths))
-    assert all(not path.exists() for path in referenced_paths)
+    ) == 0
+    assert all(path.exists() for path in (
+        *task_paths, *referenced_paths, *document_paths, *asset_paths,
+    ))
 
 
 def test_explicit_active_id_protects_restart_orphan(db_session, tmp_path):
@@ -200,7 +204,9 @@ def test_candidate_limit_and_filtered_queries_do_not_load_full_history(
     statements = []
 
     def capture(_conn, _cursor, statement, _params, _context, _many):
-        if "task_records" in statement.lower() or "user_documents" in statement.lower():
+        if any(table in statement.lower() for table in (
+            "task_records", "user_documents", "storage_references",
+        )):
             statements.append(statement.lower())
 
     event.listen(db_session.bind, "before_cursor_execute", capture)

@@ -6,14 +6,15 @@ import shutil
 import threading
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Iterable
 
 import jobs
 from sqlalchemy import or_, select
 
 from config import OUTPUT_DIR, UPLOAD_DIR, settings
 from database import SessionLocal
-from models import Asset, TaskRecord, TranslationVersion, UserDocument
+from models import StorageReference, TaskRecord, UserDocument
+from storage_paths import path_hash
 
 
 _ID = r"(?P<id>[0-9a-f]{32})"
@@ -26,34 +27,9 @@ _cursor = 0
 _cursor_lock = threading.Lock()
 
 
-def _escape_like(value: str) -> str:
-    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-
-
-def _canonical(value: Any, data_dir: Path) -> Path | None:
-    if not isinstance(value, (str, Path)) or not str(value):
-        return None
-    path = Path(value)
-    if not path.is_absolute():
-        path = data_dir / path
-    return path.resolve(strict=False)
-
-
-def _chunks(values: list[Any], size: int = 40):
+def _chunks(values: list[str], size: int = 40):
     for index in range(0, len(values), size):
         yield values[index:index + size]
-
-
-def _needles(paths: Iterable[Path], data_dir: Path) -> set[str]:
-    result: set[str] = set()
-    for path in paths:
-        resolved = path.resolve(strict=False)
-        result.add(str(resolved))
-        try:
-            result.add(resolved.relative_to(data_dir).as_posix())
-        except ValueError:
-            pass
-    return result
 
 
 def _persistent_protection(
@@ -63,46 +39,31 @@ def _persistent_protection(
     ids: set[str] = set()
     paths: set[Path] = set()
     id_values = sorted(candidate_ids)
-    path_needles = sorted(_needles(candidate_paths, data_dir))
+    normalized_candidates = {str(path.resolve(strict=False)) for path in candidate_paths}
+    candidate_hashes = sorted(path_hash(path) for path in normalized_candidates)
     with session_factory() as db:
         for batch in _chunks(id_values):
             ids.update(db.scalars(select(TaskRecord.id).where(TaskRecord.id.in_(batch))).all())
             ids.update(db.scalars(select(UserDocument.id).where(UserDocument.id.in_(batch))).all())
-        for batch in _chunks(path_needles):
-            asset_conditions = [Asset.storage_path.in_(batch)]
-            asset_conditions.extend(
-                Asset.storage_path.like(f"{_escape_like(needle.rstrip('/'))}%", escape="\\")
-                for needle in batch
-            )
-            for value in db.scalars(select(Asset.storage_path).where(
-                or_(*asset_conditions)
-            )).all():
-                path = _canonical(value, data_dir)
-                if path is not None:
-                    paths.add(path)
-
-            columns = (
-                TranslationVersion.ir_path, TranslationVersion.translated_ir_path,
-                TranslationVersion.pdf_path, TranslationVersion.output_path,
-            )
-            version_conditions = []
-            for column in columns:
-                version_conditions.append(column.in_(batch))
-                version_conditions.extend(
-                    column.like(f"{_escape_like(needle.rstrip('/'))}%", escape="\\")
-                    for needle in batch
-                )
-            for row in db.execute(select(*columns).where(or_(*version_conditions))):
-                for value in row:
-                    path = _canonical(value, data_dir)
-                    if path is not None:
-                        paths.add(path)
-
-        # Persistent task artifacts are required to live under their own task
-        # ID. Candidate TaskRecord IDs above therefore protect all canonical
-        # task outputs. Cross-ID JSON path references are intentionally not
-        # supported; scanning JSON with leading-wildcard LIKE would full-scan
-        # unbounded task history and violate the storage invariant.
+        # Hash indexes keep this candidate-driven even on PostgreSQL where a
+        # B-tree index on an unbounded Text path is unsafe.  Compare the stored
+        # path too so an (extremely unlikely) digest collision cannot protect or
+        # delete the wrong candidate.
+        for batch in _chunks(candidate_hashes):
+            rows = db.execute(select(
+                StorageReference.normalized_path,
+                StorageReference.normalized_path_hash,
+                StorageReference.ancestor_path,
+                StorageReference.ancestor_path_hash,
+            ).where(or_(
+                StorageReference.normalized_path_hash.in_(batch),
+                StorageReference.ancestor_path_hash.in_(batch),
+            )))
+            for normalized, normalized_hash, ancestor, ancestor_hash in rows:
+                if normalized_hash in batch and normalized in normalized_candidates:
+                    paths.add(Path(normalized))
+                if ancestor_hash in batch and ancestor in normalized_candidates:
+                    paths.add(Path(ancestor))
     return ids, paths
 
 

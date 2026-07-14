@@ -23,7 +23,7 @@ from core.engineering_context import DOMAIN_OVERRIDE_PROFILES
 from core.ooxml_excel import scan_workbook
 from database import SessionLocal, get_db
 from models import AuditEvent, TaskRecord, User, new_id, utcnow
-from task_queue import enqueue, public_task, request_cancel
+from task_queue import enqueue, public_task, request_cancel, set_task_result
 from worker import run_engineering_excel_task_async
 
 
@@ -149,12 +149,12 @@ async def upload_engineering_excel(
         status="queued", stage="排队中…",
     )
     db.add(task)
-    task.result = {
+    set_task_result(db, task, {
         "original_filename": filename,
         "upload_path": _relative(upload_path),
         "expires_at": expires_at.isoformat(),
         "domain_override": override or None,
-    }
+    })
     db.add(AuditEvent(
         actor_id=user.id,
         action="engineering_excel_upload",
@@ -178,11 +178,11 @@ async def upload_engineering_excel(
         upload_path.unlink(missing_ok=True)
         task.status, task.stage = "error", "入队失败"
         task.error = "任务队列暂时不可用，请稍后重试"
-        task.result = {
+        set_task_result(db, task, {
             "original_filename": filename,
             "expires_at": expires_at.isoformat(),
             "domain_override": override or None,
-        }
+        })
         db.add(AuditEvent(
             actor_id=user.id, action="engineering_excel_enqueue_failed",
             metadata_json={"task_id": task.id},
@@ -421,7 +421,7 @@ def _commit_task_removal(
         raise
     try:
         _audit_path_mismatches(db, task, mismatches, actor_id)
-        task.result = _cleared_result(task)
+        set_task_result(db, task, _cleared_result(task))
         task.status, task.stage = status, stage
         db.add(AuditEvent(
             actor_id=actor_id,
