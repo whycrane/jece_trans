@@ -43,7 +43,7 @@ def main() -> None:
         "REDIS_URL": "redis://redis:6379/0", "TASK_QUEUE": "documents", "USE_INLINE_TASKS": "false",
         "LOCAL_AUTH": "false", "LDAP_URL": args.ldap_url, "LDAP_BIND_DN": args.ldap_bind_dn,
         "LDAP_BIND_PASSWORD": ldap_password, "LDAP_SEARCH_BASE": args.ldap_search_base,
-        "LDAP_USER_ATTRIBUTE": "cn", "LDAP_MAIL_ATTRIBUTE": "mail",
+        "LDAP_USER_ATTRIBUTE": "cn", "LDAP_MAIL_ATTRIBUTE": "mail", "LDAP_ADMIN_USERS": "wangheyao",
         "LDAP_START_TLS": str(args.start_tls).lower(), "LDAP_VALIDATE_CERT": "true",
         "RECYCLE_DAYS": "30", "MAX_UPLOAD_MB": "500", "USE_MOCK": "false",
     }

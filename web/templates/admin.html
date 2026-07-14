@@ -6,16 +6,6 @@
   <p>配置院内 gpustack（OpenAI 兼容接口）。保存后运行时即时生效，api_key 以掩码返回、留空不覆盖已存值。</p>
 </div>
 <div class="wrap">
-{% if not logged_in %}
-  <section class="card form" style="max-width:420px">
-    <form method="post" action="/admin/login">
-      <label>管理员密码</label>
-      <input type="password" name="password" autofocus required />
-      {% if error %}<div class="msg err">{{ error }}</div>{% endif %}
-      <div class="actions"><button type="submit" class="btn">登录</button></div>
-    </form>
-  </section>
-{% else %}
   <section class="card form">
     <label>模型网关地址（gpustack OpenAI 兼容接口，以 /v1 结尾）</label>
     <input type="text" id="base_url" placeholder="http://10.0.0.5:80/v1" />
@@ -86,7 +76,6 @@
       <button type="button" class="btn ghost" id="btn-test">测试连接</button>
       <button type="button" class="btn ghost" id="btn-test-ocr">测试 OCR</button>
       <button type="button" class="btn ghost" id="btn-test-bbox">测试位置检测</button>
-      <form method="post" action="/admin/logout" style="margin-left:auto"><button class="btn ghost">退出登录</button></form>
     </div>
     <div class="msg" id="msg"></div>
   </section>
@@ -97,12 +86,10 @@
       <div id="admin-content-list" class="admin-data"></div>
     </div>
   </section>
-{% endif %}
 </div>
 {% endblock %}
 
 {% block scripts %}
-{% if logged_in %}
 <script>
   const $ = id => document.getElementById(id);
   const msg = (t, ok) => { const m = $("msg"); m.textContent = t; m.className = "msg " + (ok ? "ok" : "err"); };
@@ -265,5 +252,4 @@
   $("btn-admin-docs").onclick=async()=>{const root=$("admin-content-list");root.textContent="加载中…";try{const d=await(await fetch("/api/admin/documents")).json();root.innerHTML=(d.assets||[]).map(a=>`<div class="admin-row"><b>${htmlEsc(a.uploads?.[0]?.filename||a.sha256_short)}</b><small>${htmlEsc(a.sha256_short)} · ${a.size_bytes} B · ${a.translation_count} 个版本</small>${(a.uploads||[]).map(u=>`<span>${htmlEsc(u.username)} · ${new Date(u.uploaded_at).toLocaleString()}${u.deleted?" · 已删除":""}</span>`).join("")}<button class="btn ghost compact purge" data-id="${a.asset_id}">物理删除</button></div>`).join("")||"暂无文档";root.querySelectorAll(".purge").forEach(b=>b.onclick=async()=>{if(!confirm("确认永久删除底层文件、解析结果和所有用户入口？此操作不可恢复。"))return;const r=await fetch(`/api/admin/assets/${b.dataset.id}?confirm=true`,{method:"DELETE"});if(!r.ok)alert((await r.json()).detail||r.status);else $("btn-admin-docs").click();});}catch(e){root.textContent=e.message;}};
   $("btn-admin-audit").onclick=async()=>{const root=$("admin-content-list");root.textContent="加载中…";try{const d=await(await fetch("/api/admin/audit")).json();root.innerHTML=(d.events||[]).map(e=>`<div class="admin-row"><b>${htmlEsc(e.action)}</b><small>${new Date(e.created_at).toLocaleString()} · 操作者 ${htmlEsc(e.actor_id||"系统")}</small><span>资源 ${htmlEsc(e.asset_id||"-")}</span></div>`).join("")||"暂无审计记录";}catch(e){root.textContent=e.message;}};
 </script>
-{% endif %}
 {% endblock %}

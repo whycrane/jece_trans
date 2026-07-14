@@ -1,11 +1,10 @@
 """FastAPI 入口：
 - 普通用户：Excel / 文档 上传 -> 后台异步翻译 -> 进度查询 -> 下载（无需登录）。
-- 管理员：/admin 密码登录后配置大模型（base_url/api_key/model/mock 等），运行时生效。
+- 管理员：LDAP 登录且具备管理员权限后，在 /admin 配置大模型（base_url/api_key/model/mock 等），运行时生效。
 """
 from __future__ import annotations
 
 import asyncio
-import hmac
 import json
 import logging
 import shutil
@@ -31,7 +30,7 @@ from core.llm_client import llm
 from core.model_profiles import public_profiles
 from core.ocr_adapters import paddle_region, unlimited_pages, vision_review
 from core.mineru_client import parse_document
-from auth import current_user
+from auth import current_admin, current_user
 from database import get_db, init_db
 from document_api import router as document_router
 
@@ -43,11 +42,11 @@ app.add_middleware(
     https_only=settings.session_https_only,
 )
 
-# 安全：部署前若仍用默认管理员密码/会话密钥，醒目告警，防止管理页裸奔上线
+# 安全：部署前若仍用默认本地管理员密码/会话密钥，醒目告警
 if settings.admin_password == "admin" or settings.session_secret == "change-me-please":
     logging.getLogger("uvicorn.error").warning(
         "⚠️  检测到默认 ADMIN_PASSWORD 或 SESSION_SECRET！"
-        "请在 .env 中改成自己的值再部署，否则管理员配置页可被任意访问。"
+        "请在 .env 中改成自己的值再部署，或关闭 LOCAL_AUTH。"
     )
 app.mount("/static", StaticFiles(directory=BASE_DIR / "web" / "static"), name="static")
 templates = Jinja2Templates(directory=BASE_DIR / "web" / "templates")
@@ -345,11 +344,6 @@ def _require_legacy_job(job_id: str, user):
 
 
 # ===================== 管理员：配置 =====================
-def require_admin(request: Request) -> None:
-    if not request.session.get("admin"):
-        raise HTTPException(401, "需要管理员登录")
-
-
 def _masked(cfg: dict) -> dict:
     out = dict(cfg)
     out["api_key"] = MASK if cfg.get("api_key") else ""
@@ -509,46 +503,25 @@ def _sample_ocr_png() -> bytes:
 
 
 @app.get("/admin", response_class=HTMLResponse)
-async def admin_page(request: Request):
+async def admin_page(request: Request, admin=Depends(current_admin)):
     return templates.TemplateResponse(
         request, "admin.html",
-        {"logged_in": bool(request.session.get("admin")), "user_id": request.session.get("user_id"), **_page_ctx("admin")},
+        {"user_id": admin.id, **_page_ctx("admin")},
     )
 
 
-@app.post("/admin/login")
-async def admin_login(request: Request, password: str = Form(...), db=Depends(get_db)):
-    if hmac.compare_digest(password, settings.admin_password):
-        from auth import ensure_system_admin
-        user = ensure_system_admin(db)
-        request.session["user_id"] = user.id
-        request.session["admin"] = True
-        return RedirectResponse("/admin", status_code=303)
-    return templates.TemplateResponse(
-        request, "admin.html",
-        {"logged_in": False, "error": "密码错误", **_page_ctx("admin")},
-        status_code=401,
-    )
-
-
-@app.post("/admin/logout")
-async def admin_logout(request: Request):
-    request.session.clear()
-    return RedirectResponse("/admin", status_code=303)
-
-
-@app.get("/api/admin/config", dependencies=[Depends(require_admin)])
+@app.get("/api/admin/config", dependencies=[Depends(current_admin)])
 async def admin_get_config():
     return _masked(config_store.get())
 
 
-@app.post("/api/admin/config", dependencies=[Depends(require_admin)])
+@app.post("/api/admin/config", dependencies=[Depends(current_admin)])
 async def admin_save_config(body: dict):
     saved = config_store.save(_resolve(body))
     return _masked(saved)
 
 
-@app.post("/api/admin/models", dependencies=[Depends(require_admin)])
+@app.post("/api/admin/models", dependencies=[Depends(current_admin)])
 async def admin_list_models(body: dict):
     cfg = _resolve(body)
     try:
@@ -562,7 +535,7 @@ async def admin_list_models(body: dict):
         raise HTTPException(502, f"获取模型列表失败：{err}")
 
 
-@app.post("/api/admin/test", dependencies=[Depends(require_admin)])
+@app.post("/api/admin/test", dependencies=[Depends(current_admin)])
 async def admin_test(body: dict):
     cfg = _resolve(body)
     try:
@@ -587,7 +560,7 @@ async def admin_test(body: dict):
         return {"ok": False, "error": msg, "config": _masked(config_store.get())}
 
 
-@app.post("/api/admin/test-ocr", dependencies=[Depends(require_admin)])
+@app.post("/api/admin/test-ocr", dependencies=[Depends(current_admin)])
 async def admin_test_ocr(body: dict):
     cfg = _resolve(body)
     try:
@@ -608,7 +581,7 @@ async def admin_test_ocr(body: dict):
         return {"ok": False, "error": msg, "config": _masked(saved)}
 
 
-@app.post("/api/admin/test-bbox", dependencies=[Depends(require_admin)])
+@app.post("/api/admin/test-bbox", dependencies=[Depends(current_admin)])
 async def admin_test_bbox(body: dict):
     cfg = _resolve(body)
     try:
@@ -638,7 +611,7 @@ async def admin_test_bbox(body: dict):
         return {"ok": False, "error": msg, "config": _masked(saved)}
 
 
-@app.post("/api/admin/profile-test/{role}", dependencies=[Depends(require_admin)])
+@app.post("/api/admin/profile-test/{role}", dependencies=[Depends(current_admin)])
 async def admin_test_profile(role: str, body: dict):
     cfg = _resolve(body)
     profile = (cfg.get("model_profiles") or {}).get(role)

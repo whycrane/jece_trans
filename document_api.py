@@ -12,8 +12,8 @@ from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
 import config_store
-from config import PARSE_DIR
-from auth import authenticate, current_admin, current_user, find_directory_user
+from config import PARSE_DIR, settings
+from auth import authenticate, current_admin, current_user, find_directory_user, normalize_username
 from core.document_ir import DocumentIR
 from core.versioned_translation import PROMPT_VERSION, glossary_fingerprint, model_fingerprint
 from database import get_db
@@ -44,7 +44,6 @@ async def login(request: Request, username: str = Form(...), password: str = For
         )
     request.session.clear()
     request.session["user_id"] = user.id
-    request.session["admin"] = user.is_admin
     db.add(AuditEvent(actor_id=user.id, action="login"))
     return RedirectResponse("/documents", status_code=303)
 
@@ -364,6 +363,31 @@ async def admin_documents(db: Session = Depends(get_db)):
             "translation_count": len(versions),
         })
     return {"assets": rows}
+
+
+@router.post("/api/admin/users/{username}/admin")
+async def grant_admin(username: str, db: Session = Depends(get_db), admin: User = Depends(current_admin)):
+    target = find_directory_user(db, normalize_username(username))
+    if not target:
+        raise HTTPException(404, "LDAP中未找到该用户")
+    target.is_admin = True
+    db.add(AuditEvent(actor_id=admin.id, action="admin_grant", target_user_id=target.id))
+    return {"ok": True, "user": {"username": target.username, "display_name": target.display_name,
+                                  "is_admin": target.is_admin}}
+
+
+@router.delete("/api/admin/users/{username}/admin")
+async def revoke_admin(username: str, db: Session = Depends(get_db), admin: User = Depends(current_admin)):
+    normalized = normalize_username(username)
+    if normalized in settings.ldap_admin_users:
+        raise HTTPException(409, "初始管理员不能撤销")
+    target = db.scalar(select(User).where(User.username == normalized))
+    if not target:
+        raise HTTPException(404, "用户不存在")
+    target.is_admin = False
+    db.add(AuditEvent(actor_id=admin.id, action="admin_revoke", target_user_id=target.id))
+    return {"ok": True, "user": {"username": target.username, "display_name": target.display_name,
+                                  "is_admin": target.is_admin}}
 
 
 @router.get("/api/admin/audit", dependencies=[Depends(current_admin)])

@@ -30,6 +30,10 @@ def _bool(name: str, default: bool) -> bool:
     return os.getenv(name, str(default)).strip().lower() in {"1", "true", "yes", "on"}
 
 
+def _csv(name: str, default: str = "") -> tuple[str, ...]:
+    return tuple(value.strip().lower() for value in os.getenv(name, default).split(",") if value.strip())
+
+
 @dataclass(frozen=True)
 class Settings:
     production_mode: bool = _bool("PRODUCTION_MODE", False)
@@ -60,6 +64,7 @@ class Settings:
     ldap_search_base: str = os.getenv("LDAP_SEARCH_BASE", "")
     ldap_user_attribute: str = os.getenv("LDAP_USER_ATTRIBUTE", "cn")
     ldap_mail_attribute: str = os.getenv("LDAP_MAIL_ATTRIBUTE", "mail")
+    ldap_admin_users: tuple[str, ...] = _csv("LDAP_ADMIN_USERS", "wangheyao")
     ldap_start_tls: bool = _bool("LDAP_START_TLS", True)
     ldap_validate_cert: bool = _bool("LDAP_VALIDATE_CERT", True)
     recycle_days: int = int(os.getenv("RECYCLE_DAYS", "30"))

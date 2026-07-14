@@ -1,0 +1,168 @@
+from types import SimpleNamespace
+
+from fastapi.testclient import TestClient
+from sqlalchemy import select
+
+import auth
+import config
+import document_api
+from app import app
+from auth import current_user
+from database import get_db
+from models import AuditEvent, User
+
+
+def _auth_settings(*, admins=("wangheyao",)):
+    return SimpleNamespace(
+        ldap_admin_users=admins,
+        local_auth=False,
+        ldap_url="",
+        ldap_search_base="",
+    )
+
+
+def test_csv_environment_values_are_stripped_and_lowercased(monkeypatch):
+    monkeypatch.setenv("LDAP_ADMIN_USERS", " WangHeYao, SECOND.ADMIN ,,")
+
+    assert config._csv("LDAP_ADMIN_USERS") == ("wangheyao", "second.admin")
+
+
+def test_ldap_username_is_normalized_and_bootstrap_admin_is_applied(db_session, monkeypatch):
+    monkeypatch.setattr(auth, "settings", _auth_settings())
+
+    user = auth._upsert_user(db_session, "  WangHeYao  ", "王鹤尧")
+
+    assert user.username == "wangheyao"
+    assert user.is_admin is True
+
+
+def test_ordinary_employee_is_not_automatically_admin(db_session, monkeypatch):
+    monkeypatch.setattr(auth, "settings", _auth_settings())
+
+    user = auth._upsert_user(db_session, "  Employee.One  ", "普通员工")
+
+    assert user.username == "employee.one"
+    assert user.is_admin is False
+
+
+def test_login_does_not_demote_database_granted_admin(db_session, monkeypatch):
+    monkeypatch.setattr(auth, "settings", _auth_settings())
+    existing = User(username="granted.user", display_name="Granted", is_admin=True)
+    db_session.add(existing)
+    db_session.flush()
+
+    user = auth._upsert_user(db_session, " GRANTED.USER ", "Granted User")
+
+    assert user.id == existing.id
+    assert user.is_admin is True
+
+
+def _client_as(db_session, user):
+    app.dependency_overrides[get_db] = lambda: db_session
+    app.dependency_overrides[current_user] = lambda: user
+    return TestClient(app)
+
+
+def test_bootstrap_admin_cannot_be_revoked(db_session, monkeypatch):
+    monkeypatch.setattr(document_api, "settings", _auth_settings())
+    admin = User(username="wangheyao", display_name="王鹤尧", is_admin=True)
+    db_session.add(admin)
+    db_session.flush()
+    client = _client_as(db_session, admin)
+    try:
+        response = client.delete("/api/admin/users/WangHeYao/admin")
+    finally:
+        app.dependency_overrides.clear()
+
+    assert response.status_code == 409
+    assert admin.is_admin is True
+
+
+def test_admin_can_grant_an_ldap_user(db_session, monkeypatch):
+    admin = User(username="wangheyao", display_name="王鹤尧", is_admin=True)
+    target = User(username="employee.one", display_name="Employee One")
+    db_session.add_all([admin, target])
+    db_session.flush()
+    monkeypatch.setattr(document_api, "find_directory_user", lambda db, username: target)
+    client = _client_as(db_session, admin)
+    try:
+        response = client.post("/api/admin/users/Employee.One/admin")
+    finally:
+        app.dependency_overrides.clear()
+
+    assert response.status_code == 200
+    assert target.is_admin is True
+    event = db_session.scalar(select(AuditEvent).where(AuditEvent.action == "admin_grant"))
+    assert event.actor_id == admin.id
+    assert event.target_user_id == target.id
+
+
+def test_admin_can_revoke_a_database_granted_admin(db_session, monkeypatch):
+    monkeypatch.setattr(document_api, "settings", _auth_settings())
+    admin = User(username="wangheyao", display_name="王鹤尧", is_admin=True)
+    target = User(username="employee.one", display_name="Employee One", is_admin=True)
+    db_session.add_all([admin, target])
+    db_session.flush()
+    client = _client_as(db_session, admin)
+    try:
+        response = client.delete("/api/admin/users/Employee.One/admin")
+    finally:
+        app.dependency_overrides.clear()
+
+    assert response.status_code == 200
+    assert target.is_admin is False
+    event = db_session.scalar(select(AuditEvent).where(AuditEvent.action == "admin_revoke"))
+    assert event.actor_id == admin.id
+    assert event.target_user_id == target.id
+
+
+def test_ordinary_user_cannot_grant_admin(db_session, monkeypatch):
+    ordinary = User(username="employee.one", display_name="Employee One", is_admin=False)
+    target = User(username="employee.two", display_name="Employee Two")
+    db_session.add_all([ordinary, target])
+    db_session.flush()
+    monkeypatch.setattr(document_api, "find_directory_user", lambda db, username: target)
+    client = _client_as(db_session, ordinary)
+    try:
+        response = client.post("/api/admin/users/employee.two/admin")
+    finally:
+        app.dependency_overrides.clear()
+
+    assert response.status_code == 403
+    assert target.is_admin is False
+
+
+def test_app_admin_api_uses_live_database_admin_permission(db_session):
+    ordinary = User(username="employee.one", display_name="Employee One", is_admin=False)
+    db_session.add(ordinary)
+    db_session.flush()
+    client = _client_as(db_session, ordinary)
+    try:
+        response = client.get("/api/admin/config")
+        page_response = client.get("/admin")
+    finally:
+        app.dependency_overrides.clear()
+
+    assert response.status_code == 403
+    assert page_response.status_code == 403
+
+
+def test_authenticated_admin_can_open_admin_page(db_session):
+    admin = User(username="wangheyao", display_name="王鹤尧", is_admin=True)
+    db_session.add(admin)
+    db_session.flush()
+    client = _client_as(db_session, admin)
+    try:
+        response = client.get("/admin")
+    finally:
+        app.dependency_overrides.clear()
+
+    assert response.status_code == 200
+    assert "管理员配置" in response.text
+
+
+def test_separate_admin_password_routes_are_removed():
+    client = TestClient(app)
+
+    assert client.post("/admin/login", data={"password": "anything"}).status_code == 404
+    assert client.post("/admin/logout").status_code == 404

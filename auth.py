@@ -17,6 +17,10 @@ from database import get_db
 from models import User
 
 
+def normalize_username(username: str) -> str:
+    return username.strip().lower()
+
+
 def _ldap_server() -> Server | None:
     raw = settings.ldap_url.strip()
     parsed = urlparse(raw if "://" in raw else f"ldap://{raw}")
@@ -42,14 +46,21 @@ def _open_ldap_connection(connection: Connection) -> bool:
 
 
 def _upsert_user(db: Session, username: str, display_name: str = "", email: str = "", admin=False) -> User:
+    username = normalize_username(username)
+    is_bootstrap_admin = username in settings.ldap_admin_users
     user = db.scalar(select(User).where(User.username == username))
     if user is None:
-        user = User(username=username, display_name=display_name or username, email=email, is_admin=admin)
+        user = User(
+            username=username,
+            display_name=display_name or username,
+            email=email,
+            is_admin=admin or is_bootstrap_admin,
+        )
         db.add(user)
     else:
         user.display_name = display_name or user.display_name
         user.email = email or user.email
-        if admin:
+        if admin or is_bootstrap_admin:
             user.is_admin = True
     user.last_login_at = datetime.now(timezone.utc)
     db.flush()
@@ -57,6 +68,7 @@ def _upsert_user(db: Session, username: str, display_name: str = "", email: str 
 
 
 def authenticate(db: Session, username: str, password: str) -> User | None:
+    username = normalize_username(username)
     if settings.local_auth and username == "admin":
         import hmac
         if hmac.compare_digest(password, settings.admin_password):
@@ -99,6 +111,7 @@ def ensure_system_admin(db: Session) -> User:
 
 def find_directory_user(db: Session, username: str) -> User | None:
     """Resolve a share target with the service account; no employee password is needed."""
+    username = normalize_username(username)
     existing = db.scalar(select(User).where(User.username == username))
     if existing:
         return existing
