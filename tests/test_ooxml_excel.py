@@ -442,6 +442,28 @@ def test_rejects_utf16_dtd_and_entity(tmp_path: Path, encoding: str, declaration
         scan_workbook(source)
 
 
+@pytest.mark.parametrize("encoding", ["utf-32-le", "utf-32-be"])
+def test_rejects_utf32_without_bom_dtd_and_entity(tmp_path: Path, encoding: str):
+    source = tmp_path / "unsafe.xlsx"
+    xml = '<!DOCTYPE Types [<!ENTITY x "boom">]><Types>&x;</Types>'.encode(encoding)
+    with zipfile.ZipFile(source, "w") as archive:
+        archive.writestr("[Content_Types].xml", xml)
+        archive.writestr("_rels/.rels", b"<Relationships/>")
+
+    with pytest.raises(ValueError, match="不安全|DOCTYPE|实体"):
+        scan_workbook(source)
+
+
+def test_lxml_docinfo_rejects_doctype_if_encoding_precheck_misses(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    malicious = b'<!DOCTYPE root [<!ENTITY x "boom">]><root>&x;</root>'
+    monkeypatch.setattr(ooxml_excel, "_reject_unsafe_xml", lambda data, part: None)
+
+    with pytest.raises(ValueError, match="DOCTYPE|实体"):
+        ooxml_excel._parse_xml(malicious, "malicious.xml")
+
+
 def test_formula_reference_prevents_shared_string_translation_leak(tmp_path: Path):
     source = tmp_path / "input.xlsx"
     output = tmp_path / "output.xlsx"

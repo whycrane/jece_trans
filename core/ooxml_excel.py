@@ -166,6 +166,10 @@ def _xml_encoding(data: bytes) -> str:
         encoding = "utf-32"
     elif data.startswith((b"\xff\xfe", b"\xfe\xff")):
         encoding = "utf-16"
+    elif data.startswith(b"\x00\x00\x00<"):
+        encoding = "utf-32-be"
+    elif data.startswith(b"<\x00\x00\x00"):
+        encoding = "utf-32-le"
     elif len(data) >= 4 and data[0] == 0 and data[1] != 0 and data[2] == 0:
         encoding = "utf-16-be"
     elif len(data) >= 4 and data[0] != 0 and data[1] == 0 and data[2] != 0 and data[3] == 0:
@@ -206,6 +210,11 @@ def _parse_xml_details(data: bytes, part: str) -> tuple[ET.Element, tuple[tuple[
         root = ET.fromstring(data, parser=parser)
     except (ET.XMLSyntaxError, ValueError) as exc:
         raise ValueError(f"工作簿 XML 损坏：{part}") from exc
+    docinfo = root.getroottree().docinfo
+    dtds = (docinfo.internalDTD, docinfo.externalDTD)
+    has_entities = any(dtd is not None and any(dtd.iterentities()) for dtd in dtds)
+    if docinfo.doctype or any(dtd is not None for dtd in dtds) or has_entities:
+        raise ValueError(f"工作簿 XML 不安全（禁止 DOCTYPE/实体声明）：{part}")
     namespaces = []
     for element in root.iter():
         for prefix, uri in element.nsmap.items():
