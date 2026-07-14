@@ -32,10 +32,12 @@ from auth import current_admin, current_user
 from database import get_db, init_db
 from document_api import router as document_router
 from engineering_excel_api import (
+    cleanup_engineering_trash,
     cleanup_expired_engineering_excel,
     router as engineering_excel_router,
 )
 from legacy_cleanup import cleanup_legacy_jobs
+from upload_limit import UploadBodyLimitMiddleware
 
 MASK = "********"
 
@@ -43,6 +45,12 @@ app = FastAPI(title="PID 翻译工具")
 app.add_middleware(
     SessionMiddleware, secret_key=settings.session_secret, same_site="lax",
     https_only=settings.session_https_only,
+)
+app.add_middleware(
+    UploadBodyLimitMiddleware,
+    max_file_bytes=settings.max_upload_mb * 1024 * 1024,
+    overhead_bytes=1024 * 1024,
+    paths={"/api/engineering-excel", "/api/documents", "/api/excel", "/api/document"},
 )
 
 # 安全：部署前若仍用默认本地管理员密码/会话密钥，醒目告警
@@ -79,6 +87,10 @@ def _clean_old(active_legacy_ids: tuple[str, ...] | None = None) -> None:
         cleanup_expired_engineering_excel(reason="scheduled")
     except Exception as err:
         logging.getLogger("uvicorn.error").warning("工程 Excel 清理失败：%s", err)
+    try:
+        cleanup_engineering_trash()
+    except Exception as err:
+        logging.getLogger("uvicorn.error").warning("工程 Excel 暂存清理失败：%s", type(err).__name__)
     try:
         cleanup_legacy_jobs(active_ids=active_legacy_ids if active_legacy_ids is not None else tuple(_tasks))
     except Exception as err:

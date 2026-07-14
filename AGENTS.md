@@ -26,6 +26,7 @@ data/                 # 运行时数据（单卷持久化），不进版本库�
   terms.json            # 专家词库 {"英文":"中文"}，初始 {}
   uploads/              # 上传
   outputs/{job}/        # 产出：reader/ | viewer/ | 工程Excel的 translated.xlsx、quality-report.json、render-check/ | *.pdf
+  trash/{operation}/    # 工程Excel删除/过期的同文件系统事务暂存；提交后清理，不对外提供下载
 ```
 
 ## 命名与风格

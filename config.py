@@ -20,9 +20,10 @@ UPLOAD_DIR = DATA_DIR / "uploads"
 OUTPUT_DIR = DATA_DIR / "outputs"
 CONTENT_DIR = DATA_DIR / "content"
 PARSE_DIR = DATA_DIR / "parsed"
+TRASH_DIR = DATA_DIR / "trash"
 GLOSSARY_PATH = DATA_DIR / "terms.json"
 CONFIG_PATH = DATA_DIR / "config.json"
-for d in (DATA_DIR, UPLOAD_DIR, OUTPUT_DIR, CONTENT_DIR, PARSE_DIR):
+for d in (DATA_DIR, UPLOAD_DIR, OUTPUT_DIR, CONTENT_DIR, PARSE_DIR, TRASH_DIR):
     d.mkdir(parents=True, exist_ok=True)
 
 

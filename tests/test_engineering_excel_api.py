@@ -3,6 +3,8 @@ from __future__ import annotations
 import asyncio
 import io
 import json
+import os
+import threading
 from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -53,15 +55,16 @@ def _client(db_session, user):
 @pytest.fixture(autouse=True)
 def isolated_paths(tmp_path, monkeypatch, db_session):
     data = tmp_path / "data"
-    uploads, outputs = data / "uploads", data / "outputs"
+    uploads, outputs, trash = data / "uploads", data / "outputs", data / "trash"
     uploads.mkdir(parents=True)
     outputs.mkdir()
+    trash.mkdir()
     monkeypatch.setattr(api, "DATA_DIR", data)
     monkeypatch.setattr(api, "UPLOAD_DIR", uploads)
     monkeypatch.setattr(api, "OUTPUT_DIR", outputs)
+    monkeypatch.setattr(api, "TRASH_DIR", trash)
     monkeypatch.setattr(worker, "DATA_DIR", data)
     monkeypatch.setattr(worker, "OUTPUT_DIR", outputs)
-    monkeypatch.setattr(legacy_cleanup, "DATA_DIR", data)
     monkeypatch.setattr(legacy_cleanup, "UPLOAD_DIR", uploads)
     monkeypatch.setattr(legacy_cleanup, "OUTPUT_DIR", outputs)
     factory = sessionmaker(bind=db_session.bind, expire_on_commit=False)
@@ -71,7 +74,7 @@ def isolated_paths(tmp_path, monkeypatch, db_session):
     monkeypatch.setattr(database, "SessionLocal", factory)
     monkeypatch.setattr(legacy_cleanup, "SessionLocal", factory)
     monkeypatch.setattr(api, "enqueue", lambda *_args: "rq")
-    yield SimpleNamespace(data=data, uploads=uploads, outputs=outputs, factory=factory)
+    yield SimpleNamespace(data=data, uploads=uploads, outputs=outputs, trash=trash, factory=factory)
     app.dependency_overrides.clear()
 
 
@@ -250,6 +253,10 @@ def test_worker_uses_persistent_services_override_and_safe_result(
     encoded = json.dumps(saved.result)
     assert "api_key" not in encoded and "raw_prompt" not in encoded and "Flow meter" not in encoded
     assert (isolated_paths.data / saved.result["output_path"]).is_file()
+    completed_event = db_session.scalar(select(AuditEvent).where(
+        AuditEvent.action == "engineering_excel_complete"
+    ))
+    assert completed_event.actor_id is None and completed_event.target_user_id == alice.id
     asyncio.run(worker.run_engineering_excel_task_async(task.id))
     assert db_session.get(TaskRecord, task.id).status == "done"
 
@@ -403,3 +410,186 @@ def test_admin_cleanup_is_attributed_to_admin(db_session, users, isolated_paths)
     assert by_action["engineering_excel_cleanup"].metadata_json == {
         "expired_count": 1, "reason": "manual",
     }
+
+
+def test_admin_cancel_of_other_users_task_keeps_real_actor(db_session, users):
+    alice, _, admin = users
+    task_id = _upload(_client(db_session, alice)).json()["task_id"]
+    response = _client(db_session, admin).post(
+        f"/api/engineering-excel/tasks/{task_id}/cancel"
+    )
+    assert response.status_code == 200
+    event = db_session.scalar(select(AuditEvent).where(
+        AuditEvent.action == "engineering_excel_cancel"
+    ))
+    assert event.actor_id == admin.id and event.actor_id != alice.id
+
+
+class _FakeUpload:
+    def __init__(self, chunks):
+        self.chunks = iter(chunks)
+        self.closed = False
+
+    async def read(self, _size):
+        value = next(self.chunks, b"")
+        if isinstance(value, BaseException):
+            raise value
+        return value
+
+    async def close(self):
+        self.closed = True
+
+
+def test_cancelled_upload_read_and_fsync_leave_no_temporary_file(isolated_paths, monkeypatch):
+    destination = isolated_paths.uploads / f"{'a' * 32}.xlsx"
+    upload = _FakeUpload([asyncio.CancelledError()])
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(api._stream_upload(upload, destination))
+    assert upload.closed and list(isolated_paths.uploads.iterdir()) == []
+
+    upload = _FakeUpload([_xlsx_bytes(), b""])
+    monkeypatch.setattr(api.os, "fsync", lambda _fd: (_ for _ in ()).throw(
+        asyncio.CancelledError()
+    ))
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(api._stream_upload(upload, destination))
+    assert list(isolated_paths.uploads.iterdir()) == []
+
+
+def test_cancelled_scan_unlinks_temporary_while_worker_thread_finishes(
+    isolated_paths, monkeypatch,
+):
+    destination = isolated_paths.uploads / f"{'b' * 32}.xlsx"
+    started, release = threading.Event(), threading.Event()
+
+    def blocked_scan(_path):
+        started.set()
+        release.wait(timeout=5)
+
+    monkeypatch.setattr(api, "scan_workbook", blocked_scan)
+
+    async def run():
+        task = asyncio.create_task(api._stream_upload(_FakeUpload([_xlsx_bytes(), b""]), destination))
+        await asyncio.to_thread(started.wait, 5)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert list(isolated_paths.uploads.iterdir()) == []
+        release.set()
+
+    asyncio.run(run())
+
+
+def test_delete_commit_failure_restores_files_and_database(
+    db_session, users, isolated_paths, monkeypatch,
+):
+    alice, *_ = users
+    task_id = _upload(_client(db_session, alice)).json()["task_id"]
+    task, output, report = _finish(db_session, task_id, isolated_paths)
+    upload = isolated_paths.data / task.result["upload_path"]
+
+    def fail_commit():
+        raise RuntimeError("database unavailable")
+
+    monkeypatch.setattr(db_session, "commit", fail_commit)
+    with pytest.raises(RuntimeError):
+        api._commit_task_removal(
+            db_session, task, status="deleted", stage="已删除",
+            action="engineering_excel_delete", actor_id=alice.id, reason="test",
+        )
+    assert upload.exists() and output.exists() and report.exists()
+    db_session.expire_all()
+    assert db_session.get(TaskRecord, task_id).status == "done"
+
+
+def test_staging_partial_rename_failure_compensates_all_moves(
+    db_session, users, isolated_paths, monkeypatch,
+):
+    alice, *_ = users
+    task_id = _upload(_client(db_session, alice)).json()["task_id"]
+    task, output, _ = _finish(db_session, task_id, isolated_paths)
+    upload = isolated_paths.data / task.result["upload_path"]
+    real_replace = os.replace
+    calls = 0
+
+    def fail_second(source, destination):
+        nonlocal calls
+        calls += 1
+        if calls == 3:
+            raise OSError("simulated rename failure")
+        return real_replace(source, destination)
+
+    monkeypatch.setattr(api.os, "replace", fail_second)
+    with pytest.raises(OSError):
+        api._stage_task_files(task, "c" * 32)
+    assert upload.exists() and output.exists()
+    assert not (isolated_paths.trash / ("c" * 32)).exists()
+
+
+def test_committed_tombstone_is_not_downloadable_and_periodic_cleanup_removes_it(
+    db_session, users, isolated_paths, monkeypatch,
+):
+    alice, *_ = users
+    client = _client(db_session, alice)
+    task_id = _upload(client).json()["task_id"]
+    task, _, _ = _finish(db_session, task_id, isolated_paths)
+    monkeypatch.setattr(api._Tombstone, "purge", lambda _self: None)
+    assert client.delete(f"/api/engineering-excel/tasks/{task.id}").status_code == 200
+    tombstones = list(isolated_paths.trash.iterdir())
+    assert len(tombstones) == 1
+    assert client.get(f"/api/engineering-excel/tasks/{task.id}/download").status_code == 404
+    old = (utcnow() - timedelta(hours=48)).timestamp()
+    os.utime(tombstones[0], (old, old))
+    assert api.cleanup_engineering_trash(now=utcnow(), retention_hours=24) == 1
+    assert list(isolated_paths.trash.iterdir()) == []
+
+
+def test_expiry_commit_failure_is_isolated_and_restores_files(
+    db_session, users, isolated_paths, monkeypatch,
+):
+    alice, *_ = users
+    task_id = _upload(_client(db_session, alice)).json()["task_id"]
+    task, output, report = _finish(db_session, task_id, isolated_paths)
+    upload = isolated_paths.data / task.result["upload_path"]
+    task.created_at = utcnow() - timedelta(hours=48)
+    task.result = {
+        **task.result,
+        "expires_at": (utcnow() - timedelta(hours=1)).isoformat(),
+    }
+    db_session.commit()
+    real_factory = isolated_paths.factory
+
+    class FailRemovalCommit:
+        calls = 0
+
+        def __call__(self):
+            session = real_factory()
+            self.calls += 1
+            if self.calls == 2:
+                session.commit = lambda: (_ for _ in ()).throw(RuntimeError("commit failed"))
+            return session
+
+    monkeypatch.setattr(api, "SessionLocal", FailRemovalCommit())
+    assert api.cleanup_expired_engineering_excel(now=utcnow()) == 0
+    db_session.expire_all()
+    assert db_session.get(TaskRecord, task_id).status == "done"
+    assert upload.exists() and output.exists() and report.exists()
+
+
+def test_stale_pending_tombstone_recovers_when_database_was_not_committed(
+    db_session, users, isolated_paths,
+):
+    alice, *_ = users
+    task_id = _upload(_client(db_session, alice)).json()["task_id"]
+    task, output, _ = _finish(db_session, task_id, isolated_paths)
+    upload = isolated_paths.data / task.result["upload_path"]
+    tombstone, _ = api._stage_task_files(task, "d" * 32)
+    assert not upload.exists() and not output.exists()
+    old = (utcnow() - timedelta(hours=48)).timestamp()
+    os.utime(tombstone.root, (old, old))
+    assert api.cleanup_engineering_trash(
+        now=utcnow(), retention_hours=24, session_factory=isolated_paths.factory,
+    ) == 0
+    assert upload.exists() and output.exists() and not tombstone.root.exists()
+    db_session.expire_all()
+    assert db_session.get(TaskRecord, task_id).status == "done"

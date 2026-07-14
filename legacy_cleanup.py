@@ -3,21 +3,31 @@ from __future__ import annotations
 
 import re
 import shutil
+import threading
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable
 
 import jobs
-from config import DATA_DIR, OUTPUT_DIR, UPLOAD_DIR, settings
+from sqlalchemy import Text, cast, or_, select
+
+from config import OUTPUT_DIR, UPLOAD_DIR, settings
 from database import SessionLocal
 from models import Asset, TaskRecord, TranslationVersion, UserDocument
 
 
 _ID = r"(?P<id>[0-9a-f]{32})"
 _UPLOAD = re.compile(rf"^{_ID}(?:\.xlsx|\.xlsm|\.pdf|\.docx|\.txt|\.md)$")
+_TEMP_UPLOAD = re.compile(rf"^\.{_ID}\.upload\.xlsx$")
 _EXCEL_OUTPUT = re.compile(rf"^{_ID}_.+_translated\.xlsx$")
 _PLAIN_ID = re.compile(r"^[0-9a-f]{32}$")
 _TERMINAL = {"done", "error", "cancelled"}
+_cursor = 0
+_cursor_lock = threading.Lock()
+
+
+def _escape_like(value: str) -> str:
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
 def _canonical(value: Any, data_dir: Path) -> Path | None:
@@ -50,25 +60,73 @@ def _result_paths(value: Any, data_dir: Path, key: str = "") -> Iterable[Path]:
                 yield path
 
 
-def _persistent_protection(session_factory, data_dir: Path) -> tuple[set[str], set[Path]]:
+def _chunks(values: list[Any], size: int = 40):
+    for index in range(0, len(values), size):
+        yield values[index:index + size]
+
+
+def _needles(paths: Iterable[Path], data_dir: Path) -> set[str]:
+    result: set[str] = set()
+    for path in paths:
+        resolved = path.resolve(strict=False)
+        result.add(str(resolved))
+        try:
+            result.add(resolved.relative_to(data_dir).as_posix())
+        except ValueError:
+            pass
+    return result
+
+
+def _persistent_protection(
+    session_factory, data_dir: Path, candidate_ids: set[str], candidate_paths: set[Path],
+) -> tuple[set[str], set[Path]]:
+    """Load only rows selected by candidate IDs or controlled path needles."""
     ids: set[str] = set()
     paths: set[Path] = set()
+    id_values = sorted(candidate_ids)
+    path_needles = sorted(_needles(candidate_paths, data_dir))
     with session_factory() as db:
-        for task in db.query(TaskRecord).all():
-            ids.add(task.id)
-            paths.update(_result_paths(task.result or {}, data_dir))
-        ids.update(row.id for row in db.query(UserDocument.id).all())
-        for asset in db.query(Asset).all():
-            path = _canonical(asset.storage_path, data_dir)
-            if path is not None:
-                paths.add(path)
-        for version in db.query(TranslationVersion).all():
-            for value in (
-                version.ir_path, version.translated_ir_path, version.pdf_path, version.output_path,
-            ):
+        for batch in _chunks(id_values):
+            ids.update(db.scalars(select(TaskRecord.id).where(TaskRecord.id.in_(batch))).all())
+            ids.update(db.scalars(select(UserDocument.id).where(UserDocument.id.in_(batch))).all())
+        for batch in _chunks(path_needles):
+            asset_conditions = [Asset.storage_path.in_(batch)]
+            asset_conditions.extend(
+                Asset.storage_path.like(f"{_escape_like(needle.rstrip('/'))}%", escape="\\")
+                for needle in batch
+            )
+            for value in db.scalars(select(Asset.storage_path).where(
+                or_(*asset_conditions)
+            )).all():
                 path = _canonical(value, data_dir)
                 if path is not None:
                     paths.add(path)
+
+            columns = (
+                TranslationVersion.ir_path, TranslationVersion.translated_ir_path,
+                TranslationVersion.pdf_path, TranslationVersion.output_path,
+            )
+            version_conditions = []
+            for column in columns:
+                version_conditions.append(column.in_(batch))
+                version_conditions.extend(
+                    column.like(f"{_escape_like(needle.rstrip('/'))}%", escape="\\")
+                    for needle in batch
+                )
+            for row in db.execute(select(*columns).where(or_(*version_conditions))):
+                for value in row:
+                    path = _canonical(value, data_dir)
+                    if path is not None:
+                        paths.add(path)
+
+            json_text = cast(TaskRecord.result, Text)
+            result_conditions = [
+                json_text.like(f"%{_escape_like(needle)}%", escape="\\") for needle in batch
+            ]
+            for result in db.scalars(select(TaskRecord.result).where(
+                or_(*result_conditions)
+            )).all():
+                paths.update(_result_paths(result or {}, data_dir))
     return ids, paths
 
 
@@ -87,7 +145,7 @@ def _discover(upload_dir: Path, output_dir: Path) -> tuple[dict[str, list[Path]]
 
     if upload_dir.is_dir():
         for path in upload_dir.iterdir():
-            match = _UPLOAD.fullmatch(path.name)
+            match = _UPLOAD.fullmatch(path.name) or _TEMP_UPLOAD.fullmatch(path.name)
             if match:
                 add(match.group("id"), path, "file")
     if output_dir.is_dir():
@@ -101,29 +159,25 @@ def _discover(upload_dir: Path, output_dir: Path) -> tuple[dict[str, list[Path]]
     return groups, unsafe
 
 
-def _tree_has_symlink(path: Path) -> bool:
-    if path.is_symlink():
-        return True
-    if not path.is_dir():
-        return False
-    try:
-        return any(child.is_symlink() for child in path.rglob("*"))
-    except OSError:
-        return True
-
-
-def _is_referenced(candidate: Path, references: set[Path]) -> bool:
-    resolved = candidate.resolve(strict=False)
+def _protected_candidate_paths(
+    candidates: set[Path], references: set[Path], data_dir: Path,
+) -> set[Path]:
+    """Map references to candidate ancestors in O(c + r * bounded-depth)."""
+    candidate_set = {path.resolve(strict=False) for path in candidates}
+    protected: set[Path] = set()
     for reference in references:
-        if resolved == reference:
-            return True
-        if candidate.is_dir():
+        current = reference.resolve(strict=False)
+        while True:
+            if current in candidate_set:
+                protected.add(current)
+            if current == data_dir or current.parent == current:
+                break
             try:
-                reference.relative_to(resolved)
-                return True
+                current.relative_to(data_dir)
             except ValueError:
-                pass
-    return False
+                break
+            current = current.parent
+    return protected
 
 
 def _old_enough(paths: list[Path], cutoff_timestamp: float) -> bool:
@@ -141,6 +195,7 @@ def cleanup_legacy_jobs(
     upload_dir: Path | None = None,
     output_dir: Path | None = None,
     session_factory=None,
+    max_candidates: int = 200,
 ) -> int:
     """Remove only strict legacy groups proven expired and unreferenced.
 
@@ -155,16 +210,14 @@ def cleanup_legacy_jobs(
     output_dir = output_dir or OUTPUT_DIR
     data_dir = upload_dir.parent.resolve()
     session_factory = session_factory or SessionLocal
-    persistent_ids, references = _persistent_protection(session_factory, data_dir)
     groups, unsafe = _discover(upload_dir, output_dir)
     memory = jobs.snapshot()
     protected_active = set(active_ids)
-    removed = 0
-
+    candidates: list[tuple[str, list[Path]]] = []
     for job_id, paths in groups.items():
-        if job_id in unsafe or job_id in persistent_ids or job_id in protected_active:
+        if job_id in unsafe or job_id in protected_active:
             continue
-        if any(_tree_has_symlink(path) or _is_referenced(path, references) for path in paths):
+        if any(path.is_symlink() for path in paths):
             continue
         record = memory.get(job_id)
         if record is not None:
@@ -177,6 +230,34 @@ def cleanup_legacy_jobs(
         else:
             eligible = _old_enough(paths, cutoff.timestamp())
         if not eligible:
+            continue
+        candidates.append((job_id, paths))
+
+    candidates.sort(key=lambda pair: pair[0])
+    limit = max(0, max_candidates)
+    global _cursor
+    with _cursor_lock:
+        if candidates and limit:
+            total_candidates = len(candidates)
+            start = _cursor % total_candidates
+            take = min(limit, total_candidates)
+            candidates = (candidates[start:] + candidates[:start])[:take]
+            _cursor = (start + take) % total_candidates
+        else:
+            candidates = []
+    candidate_ids = {job_id for job_id, _ in candidates}
+    candidate_paths = {
+        path.resolve(strict=False) for _, paths in candidates for path in paths
+    }
+    persistent_ids, references = _persistent_protection(
+        session_factory, data_dir, candidate_ids, candidate_paths
+    ) if candidates else (set(), set())
+    protected_paths = _protected_candidate_paths(candidate_paths, references, data_dir)
+    removed = 0
+    for job_id, paths in candidates:
+        if job_id in persistent_ids or any(
+            path.resolve(strict=False) in protected_paths for path in paths
+        ):
             continue
         try:
             for path in paths:

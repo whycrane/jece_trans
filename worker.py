@@ -189,7 +189,7 @@ def _audit_engineering_task(task_id: str, action: str) -> None:
             task = db.get(TaskRecord, task_id)
             if task and task.kind == "engineering_excel":
                 db.add(AuditEvent(
-                    actor_id=task.user_id, action=action,
+                    actor_id=None, action=action, target_user_id=task.user_id,
                     metadata_json={"task_id": task.id},
                 ))
     except Exception:

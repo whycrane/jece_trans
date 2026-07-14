@@ -4,9 +4,11 @@ import os
 from datetime import timedelta
 from pathlib import Path
 
+from sqlalchemy import event
 from sqlalchemy.orm import sessionmaker
 
 import jobs
+import legacy_cleanup
 from legacy_cleanup import cleanup_legacy_jobs
 from models import Asset, TaskRecord, User, UserDocument, utcnow
 
@@ -34,6 +36,8 @@ def _legacy_excel(upload: Path, output: Path, job_id: str):
 def _clear_jobs():
     with jobs._lock:
         jobs._jobs.clear()
+    with legacy_cleanup._cursor_lock:
+        legacy_cleanup._cursor = 0
 
 
 def test_same_process_cleanup_uses_terminal_completion_and_preserves_running(
@@ -93,15 +97,6 @@ def test_restart_orphan_requires_strict_name_old_mtime_and_no_symlink(
     symlink_result.write_bytes(b"result")
     os.utime(symlink_result, (old_timestamp, old_timestamp))
 
-    nested_id = "8" * 32
-    nested_source = upload / f"{nested_id}.docx"
-    nested_source.write_bytes(b"source")
-    nested_result = output / nested_id
-    nested_result.mkdir()
-    (nested_result / "external-link").symlink_to(target)
-    os.utime(nested_source, (old_timestamp, old_timestamp))
-    os.utime(nested_result, (old_timestamp, old_timestamp))
-
     assert cleanup_legacy_jobs(
         now=now, retention_hours=24, upload_dir=upload, output_dir=output,
         session_factory=_factory(db_session),
@@ -109,7 +104,6 @@ def test_restart_orphan_requires_strict_name_old_mtime_and_no_symlink(
     assert not source.exists() and not result.exists()
     assert unknown.exists() and nonhex.exists()
     assert symlink_source.is_symlink() and symlink_result.exists() and target.exists()
-    assert nested_source.exists() and nested_result.exists()
 
 
 def test_persistent_ids_and_path_references_protect_legacy_shaped_groups(
@@ -178,3 +172,89 @@ def test_explicit_active_id_protects_restart_orphan(db_session, tmp_path):
         output_dir=output, session_factory=_factory(db_session),
     ) == 0
     assert all(path.exists() for path in paths)
+
+
+def test_candidate_limit_and_filtered_queries_do_not_load_full_history(
+    db_session, tmp_path,
+):
+    _clear_jobs()
+    _, upload, output = _paths(tmp_path)
+    now = utcnow()
+    old_timestamp = (now - timedelta(hours=48)).timestamp()
+    user = User(username="large-history")
+    db_session.add(user)
+    db_session.flush()
+    db_session.add_all([
+        TaskRecord(
+            id=f"{index:032x}", kind="document_translation", user_id=user.id, status="done",
+        )
+        for index in range(1000, 1500)
+    ])
+    db_session.commit()
+    candidate_ids = [f"{index:032x}" for index in range(800, 805)]
+    for job_id in candidate_ids:
+        for path in _legacy_excel(upload, output, job_id):
+            os.utime(path, (old_timestamp, old_timestamp))
+
+    statements = []
+
+    def capture(_conn, _cursor, statement, _params, _context, _many):
+        if "task_records" in statement.lower() or "user_documents" in statement.lower():
+            statements.append(statement.lower())
+
+    event.listen(db_session.bind, "before_cursor_execute", capture)
+    try:
+        removed = cleanup_legacy_jobs(
+            now=now, retention_hours=24, upload_dir=upload, output_dir=output,
+            session_factory=_factory(db_session), max_candidates=2,
+        )
+    finally:
+        event.remove(db_session.bind, "before_cursor_execute", capture)
+    assert removed == 2
+    assert len([job_id for job_id in candidate_ids if not (upload / f"{job_id}.xlsx").exists()]) == 2
+    assert statements and all("where" in statement for statement in statements)
+
+
+def test_stale_strict_temporary_upload_is_cleaned_without_rglob(db_session, tmp_path, monkeypatch):
+    _clear_jobs()
+    _, upload, output = _paths(tmp_path)
+    now = utcnow()
+    job_id = "9" * 32
+    temporary = upload / f".{job_id}.upload.xlsx"
+    temporary.write_bytes(b"partial")
+    old_timestamp = (now - timedelta(hours=48)).timestamp()
+    os.utime(temporary, (old_timestamp, old_timestamp))
+    monkeypatch.setattr(Path, "rglob", lambda *_args, **_kwargs: (_ for _ in ()).throw(
+        AssertionError("legacy cleanup must not recursively scan output trees")
+    ))
+    assert cleanup_legacy_jobs(
+        now=now, retention_hours=24, upload_dir=upload, output_dir=output,
+        session_factory=_factory(db_session),
+    ) == 1
+    assert not temporary.exists()
+
+
+def test_candidate_cursor_advances_past_persistently_protected_group(db_session, tmp_path):
+    _clear_jobs()
+    _, upload, output = _paths(tmp_path)
+    now = utcnow()
+    old_timestamp = (now - timedelta(hours=48)).timestamp()
+    user = User(username="cursor-owner")
+    db_session.add(user)
+    db_session.flush()
+    protected_id, removable_id = "0" * 32, "1" * 32
+    db_session.add(TaskRecord(
+        id=protected_id, kind="document_translation", user_id=user.id, status="done",
+    ))
+    db_session.commit()
+    for job_id in (protected_id, removable_id):
+        for path in _legacy_excel(upload, output, job_id):
+            os.utime(path, (old_timestamp, old_timestamp))
+    kwargs = dict(
+        now=now, retention_hours=24, upload_dir=upload, output_dir=output,
+        session_factory=_factory(db_session), max_candidates=1,
+    )
+    assert cleanup_legacy_jobs(**kwargs) == 0
+    assert cleanup_legacy_jobs(**kwargs) == 1
+    assert (upload / f"{protected_id}.xlsx").exists()
+    assert not (upload / f"{removable_id}.xlsx").exists()
