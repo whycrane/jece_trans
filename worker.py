@@ -169,7 +169,11 @@ def _report_summary(report: dict) -> dict:
         "low_confidence_cell_count", "skipped_formula_cells", "protected_token_count",
         "preexisting_error_cells", "drawing_parts",
     )
-    summary = {key: int(report.get(key, 0) or 0) for key in integer_fields}
+    summary = {
+        key: report[key]
+        for key in integer_fields
+        if type(report.get(key)) is int and report[key] >= 0
+    }
     render = report.get("render_check") if isinstance(report.get("render_check"), dict) else {}
     summary["render_check"] = {
         key: render[key] for key in ("status", "pages", "reason")
@@ -177,8 +181,9 @@ def _report_summary(report: dict) -> dict:
     }
     term_plan = report.get("term_plan") if isinstance(report.get("term_plan"), dict) else {}
     summary["term_plan"] = {
-        key: int(term_plan.get(key, 0) or 0)
+        key: term_plan[key]
         for key in ("term_count", "active_term_count", "conflict_count")
+        if type(term_plan.get(key)) is int and term_plan[key] >= 0
     }
     return summary
 

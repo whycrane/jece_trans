@@ -123,6 +123,7 @@ def test_engineering_excel_page_copy_options_and_navigation(db_session, users):
     assert "required" not in html
     assert 'type="file"' in html and "术语表文件" not in html
     assert all(f'value="{value}"' in html for value in api.DOMAIN_OVERRIDE_PROFILES)
+    assert html.count(">—</dd>") == 8
     navigation = html[html.index('<nav class="nav">'):html.index("</nav>")]
     assert navigation.index("文档库与翻译") < navigation.index("工程 Excel 翻译") < navigation.index("图纸表格翻译")
     assert 'href="/admin"' not in html
@@ -136,7 +137,30 @@ def test_engineering_excel_script_is_isolated_and_xss_safe():
     assert '"jcec:engineering-excel:" + root.dataset.userKey' in script
     assert "textContent" in script
     assert "innerHTML" not in script
+    assert "Object.prototype.hasOwnProperty.call(reportSummary, key)" in script
+    assert '? String(reportSummary[key]) : "—"' in script
     assert "visibilitychange" in script and "beforeunload" in script
+
+
+def test_report_summary_keeps_real_zero_and_omits_missing_or_invalid_counts():
+    summary = worker._report_summary({
+        "translated_cells": 0,
+        "failed_cells": 0,
+        "protected_token_count": True,
+        "low_confidence_cell_count": -1,
+        "skipped_formula_cells": "3",
+        "drawing_parts": 1.0,
+        "render_check": {"status": "ok", "pages": 1},
+        "term_plan": {"term_count": 0, "conflict_count": False},
+    })
+    assert summary["translated_cells"] == 0
+    assert summary["failed_cells"] == 0
+    assert summary["render_check"] == {"status": "ok", "pages": 1}
+    assert summary["term_plan"] == {"term_count": 0}
+    assert not {
+        "protected_token_count", "low_confidence_cell_count",
+        "skipped_formula_cells", "drawing_parts",
+    } & summary.keys()
 
 
 def test_upload_is_persistent_owned_and_audited(db_session, users, isolated_paths):
@@ -281,6 +305,12 @@ def test_worker_uses_persistent_services_override_and_safe_result(
     db_session.expire_all()
     saved = db_session.get(TaskRecord, task.id)
     assert saved.status == "done"
+    public = _client(db_session, alice).get(
+        f"/api/engineering-excel/tasks/{task.id}"
+    ).json()["result"]["report_summary"]
+    assert public["translated_cells"] == 2 and public["failed_cells"] == 0
+    assert "low_confidence_cell_count" not in public
+    assert "protected_token_count" not in public
     assert isinstance(captured["services"]._delegate, worker.DefaultEngineeringServices)
     assert captured["services"]._delegate._session_factory is isolated_paths.factory
     encoded = json.dumps(saved.result)
