@@ -14,7 +14,7 @@ from lxml import etree as ET
 from core.engineering_context import DomainProfile, TaskTerm, TaskTermPlan
 from core.engineering_excel_translator import match_locked_engineering_terms, safe_term_observation
 from core.layout_docx_translator import translate_layout_docx
-from core.ooxml_docx import XML_SPACE, patch_docx, scan_docx
+from core.ooxml_docx import XML_SPACE, normalise_relationship_target, patch_docx, scan_docx
 
 
 W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
@@ -415,3 +415,21 @@ def test_reference_marker_flushes_segments_and_stays_in_place(layout_docx: Path,
     with zipfile.ZipFile(output) as archive:
         paragraph = ET.fromstring(archive.read("word/document.xml")).find(f".//{{{W}}}body/{{{W}}}p")
         assert [child[0].tag.rsplit("}", 1)[-1] if len(child) else "" for child in paragraph] == ["t", "footnoteReference", "t"]
+
+
+def test_absolute_internal_story_target_and_relationship_safety(layout_docx: Path, tmp_path: Path):
+    absolute = tmp_path / "absolute-header.docx"
+    with zipfile.ZipFile(layout_docx) as source, zipfile.ZipFile(absolute, "w") as target:
+        for info in source.infolist():
+            data = source.read(info)
+            if info.filename == "word/_rels/document.xml.rels":
+                root = ET.fromstring(data)
+                header = next(rel for rel in root if rel.get("Type", "").endswith("/header"))
+                header.set("Target", "/word/header1.xml")
+                data = ET.tostring(root, xml_declaration=True, encoding="UTF-8")
+            target.writestr(info, data)
+    assert any(item.part == "word/header1.xml" for item in scan_docx(absolute).items)
+    assert normalise_relationship_target("word/document.xml", "header1.xml") == "word/header1.xml"
+    assert normalise_relationship_target("word/document.xml", "/word/header1.xml") == "word/header1.xml"
+    with pytest.raises(ValueError): normalise_relationship_target("word/document.xml", "../../escape.xml")
+    with pytest.raises(ValueError): normalise_relationship_target("word/document.xml", "https://internal/header.xml")

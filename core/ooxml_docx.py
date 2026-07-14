@@ -19,6 +19,7 @@ import zlib
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Callable, Mapping
+from urllib.parse import unquote, urlsplit
 
 from lxml import etree as ET
 
@@ -140,6 +141,29 @@ def _member_name(name: str) -> None:
     path = PurePosixPath(name.replace("\\", "/"))
     if not name or name.startswith(("/", "\\")) or "\\" in name or ".." in path.parts:
         raise ValueError("DOCX 包含非法成员路径")
+
+
+def normalise_relationship_target(source_part: str, target: str) -> str:
+    """Resolve an internal OPC relationship target to a safe ZIP member key."""
+    if not isinstance(target, str) or not target or "\\" in target:
+        raise ValueError("DOCX 关系目标路径无效")
+    parsed = urlsplit(target)
+    if parsed.scheme or parsed.netloc or parsed.query or parsed.fragment:
+        raise ValueError("DOCX 内部关系不得使用外部 URI")
+    try:
+        path = unquote(parsed.path, errors="strict")
+    except (UnicodeError, ValueError) as exc:
+        raise ValueError("DOCX 关系目标编码无效") from exc
+    if not path or path.endswith("/") or "\\" in path:
+        raise ValueError("DOCX 关系目标路径无效")
+    if path.startswith("/"):
+        resolved = posixpath.normpath(path.lstrip("/"))
+    else:
+        resolved = posixpath.normpath(posixpath.join(posixpath.dirname(source_part), path))
+    if not resolved or resolved in {".", ".."} or resolved.startswith("../") or resolved.startswith("/"):
+        raise ValueError("DOCX 关系目标越界")
+    _member_name(resolved)
+    return resolved
 
 
 def _open_checked(path: Path) -> tuple[zipfile.ZipFile, tuple[zipfile.ZipInfo, ...]]:
@@ -516,7 +540,7 @@ def scan_docx(path: str | os.PathLike[str], *, cancelled: CancelledCb | None = N
                     or kind == "endnotes" and bool(endnote_ids)
                 )
                 if referenced:
-                    target = posixpath.normpath(posixpath.join("word", rel.get("Target", "")))
+                    target = normalise_relationship_target("word/document.xml", rel.get("Target", ""))
                     if target in roots: allowed.add(target)
         roots = {name: root for name, root in roots.items() if name in allowed}
         reasons: dict[str, int] = {}
@@ -647,4 +671,4 @@ def patch_docx(source: str | os.PathLike[str], output: str | os.PathLike[str], t
         if temp is not None: temp.unlink(missing_ok=True)
 
 
-__all__ = ["DocxScan", "DocxSnapshot", "DocxTextItem", "docx_snapshot", "patch_docx", "scan_docx"]
+__all__ = ["DocxScan", "DocxSnapshot", "DocxTextItem", "docx_snapshot", "normalise_relationship_target", "patch_docx", "scan_docx"]
