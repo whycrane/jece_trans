@@ -1,0 +1,629 @@
+"""Engineering-workbook translation orchestration and deterministic QA.
+
+The orchestration layer deliberately depends on a small injectable service
+surface.  Web/database code can provide term-memory repositories, while unit
+tests and offline workers can use deterministic fakes without importing
+FastAPI or opening a network connection.
+"""
+from __future__ import annotations
+
+import asyncio
+import inspect
+import json
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Awaitable, Callable, Iterable, Mapping, Protocol
+
+import config_store
+from config import settings
+from core.engineering_context import (
+    DomainProfile,
+    TaskTerm,
+    TaskTermPlan,
+    detect_domain,
+    plan_terms,
+)
+from core.engineering_protection import (
+    ProtectedText,
+    protect_engineering_text,
+    restore_engineering_text,
+    validate_placeholders,
+)
+from core.glossary import load_glossary
+from core.llm_client import llm
+from core.ooxml_excel import (
+    ExcelTextItem,
+    WorkbookSnapshot,
+    patch_workbook,
+    scan_workbook,
+    workbook_snapshot,
+)
+
+
+STAGES = (
+    "解析工作簿",
+    "识别专业场景",
+    "规划术语",
+    "翻译",
+    "一致性复核",
+    "生成文件",
+    "版式检查",
+)
+ProgressCb = Callable[[str, int, int], None]
+CancelledCb = Callable[[], bool]
+_ENGLISH = re.compile(r"[A-Za-z]{2,}")
+_WORD = re.compile(r"[A-Za-z][A-Za-z0-9&+./'-]*")
+_MAX_REPORT_IDS = 2_000
+_MEMORY_CONFIDENCE = 0.85
+_MAX_TERM_SOURCE = 80
+_MAX_TERM_TARGET = 80
+_MAX_TERM_WORDS = 8
+
+
+@dataclass(frozen=True)
+class EngineeringExcelResult:
+    output_path: Path
+    report_path: Path
+    report: dict
+
+
+class EngineeringServices(Protocol):
+    """Injectable boundary for model calls and term-memory persistence."""
+
+    async def detect_domain(self, samples: Iterable[Mapping[str, Any]]) -> DomainProfile: ...
+
+    async def plan_terms(
+        self,
+        texts: Iterable[str],
+        profile: DomainProfile,
+        locked_terms: Mapping[str, str],
+        memory_terms: Iterable[Any],
+    ) -> TaskTermPlan: ...
+
+    async def translate_batch(
+        self,
+        items: Mapping[str, str],
+        *,
+        profile: DomainProfile,
+        terms: tuple[TaskTerm, ...],
+        contexts: Mapping[str, Mapping[str, Any]],
+    ) -> Any: ...
+
+    async def observe_terms(self, discipline: str, observations: Iterable[Mapping[str, Any]]) -> Any: ...
+
+    def locked_terms(self) -> Mapping[str, str]: ...
+
+    def memory_terms(self, profile: DomainProfile, texts: Iterable[str]) -> Iterable[Any]: ...
+
+
+class DefaultEngineeringServices:
+    """Internal-model defaults; database term memory remains explicitly injected.
+
+    ``memory_loader`` and ``term_observer`` are intentionally callbacks rather
+    than hidden sessions.  A worker owns its transaction lifetime and may pass
+    adapters around :mod:`core.term_memory`.
+    """
+
+    def __init__(
+        self,
+        *,
+        cfg: dict | None = None,
+        memory_loader: Callable[[DomainProfile, Iterable[str]], Iterable[Any]] | None = None,
+        term_observer: Callable[[str, Iterable[Mapping[str, Any]]], Any] | None = None,
+    ) -> None:
+        self.cfg = cfg
+        self._memory_loader = memory_loader
+        self._term_observer = term_observer
+
+    def _cfg(self) -> dict:
+        return self.cfg if self.cfg is not None else config_store.get()
+
+    def locked_terms(self) -> Mapping[str, str]:
+        return load_glossary()
+
+    def memory_terms(self, profile: DomainProfile, texts: Iterable[str]) -> Iterable[Any]:
+        return self._memory_loader(profile, texts) if self._memory_loader else ()
+
+    async def detect_domain(self, samples: Iterable[Mapping[str, Any]]) -> DomainProfile:
+        return await detect_domain(samples, llm, self._cfg())
+
+    async def plan_terms(
+        self,
+        texts: Iterable[str],
+        profile: DomainProfile,
+        locked_terms: Mapping[str, str],
+        memory_terms: Iterable[Any],
+    ) -> TaskTermPlan:
+        return await plan_terms(texts, profile, locked_terms, memory_terms, llm, self._cfg())
+
+    async def translate_batch(
+        self,
+        items: Mapping[str, str],
+        *,
+        profile: DomainProfile,
+        terms: tuple[TaskTerm, ...],
+        contexts: Mapping[str, Mapping[str, Any]],
+    ) -> Mapping[str, str]:
+        del contexts
+        lines = [f"当前专业：{profile.prompt_profile}。"]
+        if terms:
+            lines.append("本批术语（仅在语义命中时采用）：")
+            lines.extend(f"- {term.source} => {term.target}" for term in terms)
+        return await llm.translate_batch(dict(items), "\n".join(lines) + "\n", cfg=self._cfg())
+
+    async def observe_terms(self, discipline: str, observations: Iterable[Mapping[str, Any]]) -> Any:
+        if self._term_observer is None:
+            return None
+        result = self._term_observer(discipline, observations)
+        return await result if inspect.isawaitable(result) else result
+
+
+def _cancel(cancelled: CancelledCb) -> None:
+    if cancelled():
+        raise asyncio.CancelledError("工程 Excel 翻译已取消")
+
+
+def _progress(progress: ProgressCb, stage: str, done: int, total: int) -> None:
+    progress(stage, done, total)
+
+
+def _business_id(item: ExcelTextItem) -> str:
+    # Sheet names may legally contain '#'; the two trailing fragments are the
+    # OOXML storage identity and source digest.
+    return item.id.rsplit("#", 2)[0]
+
+
+def _domain_samples(source: Path, items: tuple[ExcelTextItem, ...]) -> list[dict[str, Any]]:
+    grouped: dict[str, list[ExcelTextItem]] = {}
+    for item in items:
+        grouped.setdefault(item.sheet_name, []).append(item)
+    samples = []
+    for sheet, sheet_items in grouped.items():
+        representatives = sheet_items if len(sheet_items) <= 8 else (
+            sheet_items[:4] + sheet_items[-4:]
+        )
+        samples.append({
+            "filename": source.name,
+            "sheet_name": sheet,
+            "title": representatives[0].text if representatives else "",
+            "representative_phrases": [item.text for item in representatives],
+        })
+    return samples
+
+
+def _normalise_response(response: Any) -> tuple[dict[str, str], bool]:
+    """Return a response mapping and whether duplicate keys were observed."""
+    if isinstance(response, Mapping):
+        pairs = list(response.items())
+    elif isinstance(response, (list, tuple)):
+        pairs = list(response)
+        if any(not isinstance(pair, (list, tuple)) or len(pair) != 2 for pair in pairs):
+            return {}, False
+    else:
+        return {}, False
+    result: dict[str, str] = {}
+    duplicate = False
+    for key, value in pairs:
+        if not isinstance(key, str) or not isinstance(value, str):
+            return {}, duplicate
+        if key in result:
+            duplicate = True
+        result[key] = value.strip()
+    return result, duplicate
+
+
+def _hits(text: str, terms: Iterable[TaskTerm]) -> tuple[TaskTerm, ...]:
+    folded = text.casefold()
+    return tuple(term for term in terms if term.source.casefold() in folded)
+
+
+def _contexts(items: Iterable[ExcelTextItem]) -> dict[str, dict[str, Any]]:
+    return {
+        _business_id(item): {
+            "sheet": item.sheet_name,
+            "cell": item.cell_ref,
+            "row": list(item.row_context),
+            "column": list(item.column_context),
+            "source_digest": item.id.rsplit("#source=", 1)[-1],
+        }
+        for item in items
+    }
+
+
+async def _request_exact(
+    services: EngineeringServices,
+    batch: list[ExcelTextItem],
+    protected: Mapping[str, ProtectedText],
+    profile: DomainProfile,
+    plan: TaskTermPlan,
+    retries: int,
+    cancelled: CancelledCb,
+) -> tuple[dict[str, str], str | None]:
+    payload = {_business_id(item): protected[item.id].text for item in batch}
+    contexts = _contexts(batch)
+    conflict_keys = {source.casefold() for source in plan.conflicts}
+    batch_terms = tuple(dict.fromkeys(
+        term
+        for item in batch
+        for term in _hits(item.text, plan.terms)
+        if term.protected or (
+            not term.ambiguous
+            and term.confidence >= _MEMORY_CONFIDENCE
+            and term.source.casefold() not in conflict_keys
+        )
+    ))
+    expected = set(payload)
+    for _ in range(max(1, retries)):
+        _cancel(cancelled)
+        try:
+            response = await services.translate_batch(
+                payload, profile=profile, terms=batch_terms, contexts=contexts
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            continue
+        values, duplicate = _normalise_response(response)
+        if duplicate or set(values) != expected or any(not value for value in values.values()):
+            continue
+        if any(not validate_placeholders(protected[item.id], values[_business_id(item)]) for item in batch):
+            continue
+        locked_ok = True
+        for item in batch:
+            translated = values[_business_id(item)]
+            for term in _hits(item.text, plan.terms):
+                if term.protected and term.target not in translated:
+                    locked_ok = False
+                    break
+            if not locked_ok:
+                break
+        if not locked_ok:
+            continue
+        return values, None
+    return {}, "模型返回的 ID、空值或工程占位符校验失败"
+
+
+async def _translate_items(
+    items: tuple[ExcelTextItem, ...],
+    services: EngineeringServices,
+    profile: DomainProfile,
+    plan: TaskTermPlan,
+    progress: ProgressCb,
+    cancelled: CancelledCb,
+    *,
+    batch_size: int,
+    retries: int,
+) -> tuple[dict[str, str], list[dict[str, str]], list[str]]:
+    translations = {item.id: item.text for item in items}
+    protected = {item.id: protect_engineering_text(item.text) for item in items}
+    candidates = [item for item in items if _ENGLISH.search(protected[item.id].text)]
+    failures: list[dict[str, str]] = []
+    translated_ids: list[str] = []
+    _progress(progress, STAGES[3], 0, len(candidates))
+    done = 0
+    for offset in range(0, len(candidates), max(1, batch_size)):
+        _cancel(cancelled)
+        batch = candidates[offset : offset + max(1, batch_size)]
+        values, reason = await _request_exact(
+            services, batch, protected, profile, plan, retries, cancelled
+        )
+        if reason is not None and len(batch) > 1:
+            # Isolate a persistently malformed batch so one bad cell cannot discard
+            # valid translations from its neighbours.
+            values = {}
+            for item in batch:
+                single, single_reason = await _request_exact(
+                    services, [item], protected, profile, plan, retries, cancelled
+                )
+                if single_reason is None:
+                    values.update(single)
+                else:
+                    failures.append({"id": _business_id(item), "reason": single_reason})
+        elif reason is not None:
+            failures.append({"id": _business_id(batch[0]), "reason": reason})
+
+        for item in batch:
+            business_id = _business_id(item)
+            if business_id not in values:
+                continue
+            try:
+                restored = restore_engineering_text(values[business_id], protected[item.id].tokens)
+            except ValueError:
+                failures.append({"id": business_id, "reason": "工程占位符恢复失败"})
+                continue
+            translations[item.id] = restored
+            translated_ids.append(item.id)
+        done += len(batch)
+        _progress(progress, STAGES[3], done, len(candidates))
+    return translations, failures[:_MAX_REPORT_IDS], translated_ids
+
+
+def _quality_findings(
+    items: tuple[ExcelTextItem, ...],
+    translations: Mapping[str, str],
+    translated_ids: Iterable[str],
+    plan: TaskTermPlan,
+) -> tuple[list[str], list[dict[str, str]], list[str]]:
+    translated_set = set(translated_ids)
+    residual: list[str] = []
+    term_issues: list[dict[str, str]] = []
+    low_confidence: list[str] = []
+    conflict_keys = {source.casefold() for source in plan.conflicts}
+    for item in items:
+        if item.id not in translated_set:
+            continue
+        translated = translations[item.id]
+        remainder = protect_engineering_text(translated).text
+        if _ENGLISH.search(remainder):
+            residual.append(_business_id(item))
+        for term in _hits(item.text, plan.terms):
+            if term.ambiguous or term.source.casefold() in conflict_keys or term.confidence < _MEMORY_CONFIDENCE:
+                low_confidence.append(_business_id(item))
+                continue
+            if term.target not in translated:
+                term_issues.append({"id": _business_id(item), "term": term.source})
+    return (
+        list(dict.fromkeys(residual))[:_MAX_REPORT_IDS],
+        term_issues[:_MAX_REPORT_IDS],
+        list(dict.fromkeys(low_confidence))[:_MAX_REPORT_IDS],
+    )
+
+
+def _memory_observations(
+    items: tuple[ExcelTextItem, ...],
+    translations: Mapping[str, str],
+    translated_ids: Iterable[str],
+    plan: TaskTermPlan,
+) -> list[dict[str, Any]]:
+    translated_set = set(translated_ids)
+    full_cells = {item.text.strip().casefold() for item in items}
+    conflicts = {source.casefold() for source in plan.conflicts}
+    observations = []
+    for term in plan.terms:
+        source = term.source.strip()
+        target = term.target.strip()
+        if (
+            term.protected
+            or term.ambiguous
+            or term.confidence < _MEMORY_CONFIDENCE
+            or source.casefold() in conflicts
+            or source.casefold() in full_cells
+            or len(source) > _MAX_TERM_SOURCE
+            or len(target) > _MAX_TERM_TARGET
+            or len(_WORD.findall(source)) > _MAX_TERM_WORDS
+        ):
+            continue
+        used = any(
+            item.id in translated_set
+            and source.casefold() in item.text.casefold()
+            and target in translations[item.id]
+            for item in items
+        )
+        if used:
+            observations.append({
+                "source": source,
+                "target": target,
+                "category": term.category,
+                "confidence": term.confidence,
+            })
+    return observations
+
+
+def _snapshot_changes(before: WorkbookSnapshot, after: WorkbookSnapshot) -> list[str]:
+    changes = []
+    for field in before.__dataclass_fields__:
+        if getattr(before, field) != getattr(after, field):
+            changes.append(field)
+    return changes
+
+
+def _atomic_json(path: Path, payload: Mapping[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp_name: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", prefix=f".{path.name}.", suffix=".tmp",
+            dir=path.parent, delete=False,
+        ) as handle:
+            temp_name = handle.name
+            json.dump(payload, handle, ensure_ascii=False, indent=2, sort_keys=True)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp_name, path)
+        temp_name = None
+    finally:
+        if temp_name:
+            Path(temp_name).unlink(missing_ok=True)
+
+
+def render_smoke_check(path: Path, soffice: str = "soffice", timeout: int = 180) -> dict:
+    """Render with an isolated LibreOffice profile; every render failure is a warning."""
+    binary = shutil.which(soffice)
+    if binary is None:
+        return {"status": "warning", "reason": "服务器未安装LibreOffice"}
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        profile = root / "profile"
+        output = root / "output"
+        profile.mkdir()
+        output.mkdir()
+        command = [
+            binary,
+            "--headless",
+            f"-env:UserInstallation={profile.as_uri()}",
+            "--convert-to",
+            "pdf",
+            "--outdir",
+            str(output),
+            str(path),
+        ]
+        try:
+            completed = subprocess.run(
+                command, capture_output=True, text=True, timeout=timeout, check=False
+            )
+        except (subprocess.TimeoutExpired, OSError):
+            return {"status": "warning", "reason": "LibreOffice渲染超时或无法启动"}
+        pdf = output / f"{path.stem}.pdf"
+        if completed.returncode != 0 or not pdf.is_file() or pdf.stat().st_size == 0:
+            return {"status": "warning", "reason": "LibreOffice无法导出文件"}
+        try:
+            import fitz
+
+            with fitz.open(pdf) as rendered:
+                pages = rendered.page_count
+        except Exception:
+            return {"status": "warning", "reason": "LibreOffice导出的PDF无法验证"}
+        return {"status": "ok", "pages": pages} if pages else {
+            "status": "warning", "reason": "LibreOffice导出的PDF页数为零", "pages": 0,
+        }
+
+
+async def translate_engineering_excel(
+    source: str | os.PathLike[str],
+    output: str | os.PathLike[str],
+    *,
+    services: EngineeringServices | None = None,
+    progress: ProgressCb | None = None,
+    cancelled: CancelledCb | None = None,
+    report_path: str | os.PathLike[str] | None = None,
+    batch_size: int | None = None,
+    max_retries: int | None = None,
+    soffice: str = "soffice",
+) -> EngineeringExcelResult:
+    """Translate ordinary XLSX text constants while preserving package structure."""
+    source_path = Path(source)
+    output_path = Path(output)
+    report_file = Path(report_path) if report_path else output_path.with_name("quality-report.json")
+    if source_path.resolve() == output_path.resolve():
+        raise ValueError("工程 Excel 输出路径不能覆盖源文件")
+    if report_file.resolve() in {source_path.resolve(), output_path.resolve()}:
+        raise ValueError("质量报告路径必须与源文件和输出文件不同")
+    services = services or DefaultEngineeringServices()
+    progress = progress or (lambda _stage, _done, _total: None)
+    cancelled = cancelled or (lambda: False)
+    retries = max(1, max_retries if max_retries is not None else settings.max_retries)
+    batch_size = max(1, batch_size if batch_size is not None else settings.excel_batch_size)
+
+    _cancel(cancelled)
+    _progress(progress, STAGES[0], 0, 1)
+    scan = scan_workbook(source_path)
+    before = scan.snapshot
+    items = scan.items
+    _progress(progress, STAGES[0], 1, 1)
+
+    _cancel(cancelled)
+    _progress(progress, STAGES[1], 0, 1)
+    profile = await services.detect_domain(_domain_samples(source_path, items))
+    if not isinstance(profile, DomainProfile):
+        raise ValueError("专业场景识别服务必须返回 DomainProfile")
+    _progress(progress, STAGES[1], 1, 1)
+
+    _cancel(cancelled)
+    _progress(progress, STAGES[2], 0, 1)
+    texts = tuple(dict.fromkeys(item.text for item in items))
+    locked = dict(services.locked_terms())
+    memories = tuple(services.memory_terms(profile, texts))
+    plan = await services.plan_terms(texts, profile, locked, memories)
+    if not isinstance(plan, TaskTermPlan):
+        raise ValueError("术语规划服务必须返回 TaskTermPlan")
+    _progress(progress, STAGES[2], 1, 1)
+
+    _cancel(cancelled)
+    translations, failures, translated_ids = await _translate_items(
+        items, services, profile, plan, progress, cancelled,
+        batch_size=batch_size, retries=retries,
+    )
+
+    _cancel(cancelled)
+    _progress(progress, STAGES[4], 0, 1)
+    residual, term_issues, low_confidence = _quality_findings(
+        items, translations, translated_ids, plan
+    )
+    _progress(progress, STAGES[4], 1, 1)
+
+    _cancel(cancelled)
+    _progress(progress, STAGES[5], 0, 1)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    staging_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            prefix=f".{output_path.name}.", suffix=".xlsx", dir=output_path.parent, delete=False
+        ) as handle:
+            staging_path = Path(handle.name)
+        patch_workbook(source_path, staging_path, translations)
+        after = workbook_snapshot(staging_path)
+        structural_changes = _snapshot_changes(before, after)
+        if structural_changes:
+            raise ValueError("工程工作簿结构校验失败：" + ", ".join(structural_changes))
+        os.replace(staging_path, output_path)
+        staging_path = None
+    finally:
+        if staging_path is not None:
+            staging_path.unlink(missing_ok=True)
+    _progress(progress, STAGES[5], 1, 1)
+
+    _cancel(cancelled)
+    _progress(progress, STAGES[6], 0, 1)
+    render = render_smoke_check(output_path, soffice=soffice)
+    _progress(progress, STAGES[6], 1, 1)
+
+    observations = _memory_observations(items, translations, translated_ids, plan)
+    if observations:
+        discipline = profile.disciplines[0]
+        try:
+            await services.observe_terms(discipline, observations)
+        except Exception:
+            # Translation delivery must not be lost because optional memory storage
+            # is temporarily unavailable.  The report records only a safe status.
+            memory_status = "warning"
+        else:
+            memory_status = "ok"
+    else:
+        memory_status = "skipped"
+
+    translated_set = set(translated_ids)
+    protected_count = sum(len(protect_engineering_text(item.text).tokens) for item in items)
+    preexisting_errors = sum(1 for value in before.nontext_values if value[2] == "e")
+    report: dict[str, Any] = {
+        "domain": profile.to_dict(),
+        "term_plan": {
+            "term_count": len(plan.terms),
+            "conflicts": {key: list(value) for key, value in plan.conflicts.items()},
+        },
+        "total_text_cells": len(items),
+        "translated_cells": len(translated_set),
+        "skipped_cells": len(items) - len(translated_set) - len(failures),
+        "failed_cells": len(failures),
+        "failures": failures,
+        "low_confidence_cells": low_confidence,
+        "low_confidence_cell_count": len(low_confidence),
+        "skipped_formula_cells": len(before.formulas),
+        "protected_token_count": protected_count,
+        "preexisting_error_cells": preexisting_errors,
+        "drawing_parts": len(before.drawing_parts),
+        "drawing_text_warning": bool(before.drawing_parts),
+        "formula_changes": 0,
+        "structural_changes": [],
+        "term_issues": term_issues,
+        "english_residual_cells": residual,
+        "term_memory": {"status": memory_status, "observed": len(observations)},
+        "render_check": render,
+    }
+    _atomic_json(report_file, report)
+    return EngineeringExcelResult(output_path, report_file, report)
+
+
+__all__ = [
+    "DefaultEngineeringServices",
+    "EngineeringExcelResult",
+    "EngineeringServices",
+    "STAGES",
+    "render_smoke_check",
+    "translate_engineering_excel",
+]
