@@ -4,16 +4,18 @@ from __future__ import annotations
 from collections.abc import Iterable, Mapping
 from typing import Any
 
-from sqlalchemy import Select, or_, select
+from sqlalchemy import Select, case, or_, select, update
+from sqlalchemy.dialects.postgresql import insert as postgresql_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
 
-from models import TermMemory
+from models import TermMemory, new_id, utcnow
 
 
-MAX_SOURCE_LENGTH = 500
-MAX_TARGET_LENGTH = 1000
-MAX_DISCIPLINE_LENGTH = 100
-MAX_CATEGORY_LENGTH = 100
+MAX_SOURCE_LENGTH = 200
+MAX_TARGET_LENGTH = 300
+MAX_DISCIPLINE_LENGTH = 64
+MAX_CATEGORY_LENGTH = 64
 MAX_LOOKUP_TERMS = 500
 MAX_RESULT_LIMIT = 500
 
@@ -23,6 +25,13 @@ def normalize_term_source(source: str) -> str:
     if not isinstance(source, str):
         raise ValueError("source 必须是字符串")
     return " ".join(source.split()).casefold()
+
+
+def _validated_source_key(source: str) -> str:
+    source_key = normalize_term_source(source)
+    if len(source_key) > MAX_SOURCE_LENGTH:
+        raise ValueError(f"source_key 最长为 {MAX_SOURCE_LENGTH} 个字符")
+    return source_key
 
 
 def _bounded_text(value: Any, field: str, max_length: int) -> str:
@@ -77,7 +86,7 @@ def lookup_terms(
     source_keys: list[str] = []
     for source in source_list:
         source = _bounded_text(source, "source", MAX_SOURCE_LENGTH)
-        key = normalize_term_source(source)
+        key = _validated_source_key(source)
         if key not in source_keys:
             source_keys.append(key)
     if not source_keys:
@@ -110,11 +119,42 @@ def _validated_observation(observation: Any) -> dict[str, Any]:
     confidence = _confidence(_observation_value(observation, "confidence", 0.0))
     return {
         "source": source,
-        "source_key": normalize_term_source(source),
+        "source_key": _validated_source_key(source),
         "target": target,
         "category": category,
         "confidence": confidence,
     }
+
+
+def _term_upsert_statement(dialect_name: str, values: Mapping[str, Any]):
+    """Build the native atomic increment for supported production/test databases."""
+    if dialect_name == "postgresql":
+        statement = postgresql_insert(TermMemory).values(**values)
+    elif dialect_name == "sqlite":
+        statement = sqlite_insert(TermMemory).values(**values)
+    else:
+        raise RuntimeError(
+            f"术语记忆仅支持 PostgreSQL 和 SQLite，当前数据库为 {dialect_name!r}"
+        )
+    excluded = statement.excluded
+    return statement.on_conflict_do_update(
+        index_elements=["source_key", "target", "discipline"],
+        set_={
+            "usage_count": TermMemory.usage_count + 1,
+            "confidence": case(
+                (excluded.confidence > TermMemory.confidence, excluded.confidence),
+                else_=TermMemory.confidence,
+            ),
+            "category": case(
+                (
+                    (TermMemory.category == "other") & (excluded.category != "other"),
+                    excluded.category,
+                ),
+                else_=TermMemory.category,
+            ),
+            "updated_at": values["updated_at"],
+        },
+    ).returning(TermMemory.id)
 
 
 def observe_terms(
@@ -131,31 +171,43 @@ def observe_terms(
     del model_fingerprint
     discipline = _bounded_text(discipline, "discipline", MAX_DISCIPLINE_LENGTH)
     validated = [_validated_observation(item) for item in observations]
+    bind = db.get_bind()
+    dialect_name = bind.dialect.name
+    if dialect_name not in {"postgresql", "sqlite"}:
+        raise RuntimeError(
+            f"术语记忆仅支持 PostgreSQL 和 SQLite，当前数据库为 {dialect_name!r}"
+        )
+    db.flush()
     results: list[TermMemory] = []
     for item in validated:
-        candidates = list(db.scalars(select(TermMemory).where(
+        timestamp = utcnow()
+        values = {
+            "id": new_id(),
+            "discipline": discipline,
+            "usage_count": 1,
+            "conflict_count": 0,
+            "locked": False,
+            "created_by_id": None,
+            "created_at": timestamp,
+            "updated_at": timestamp,
+            **item,
+        }
+        matching_id = db.execute(
+            _term_upsert_statement(dialect_name, values)
+        ).scalar_one()
+        db.execute(update(TermMemory).where(
             TermMemory.discipline == discipline,
             TermMemory.source_key == item["source_key"],
-        )))
-        matching = next((row for row in candidates if row.target == item["target"]), None)
-        conflicting = [row for row in candidates if row.target != item["target"]]
-
-        if matching is None:
-            matching = TermMemory(discipline=discipline, usage_count=1, **item)
-            if conflicting:
-                matching.conflict_count = 1
-            db.add(matching)
-        else:
-            matching.usage_count += 1
-            matching.confidence = max(matching.confidence, item["confidence"])
-            if matching.category == "other" and item["category"] != "other":
-                matching.category = item["category"]
-            if conflicting:
-                matching.conflict_count += 1
-
-        for row in conflicting:
-            row.conflict_count += 1
-        db.flush()
+            TermMemory.target != item["target"],
+        ).values(
+            conflict_count=TermMemory.conflict_count + 1,
+            updated_at=timestamp,
+        ).execution_options(synchronize_session=False))
+        matching = db.scalar(select(TermMemory).where(
+            TermMemory.id == matching_id
+        ).execution_options(populate_existing=True))
+        if matching is None:  # Defensive: RETURNING must identify the upserted row.
+            raise RuntimeError("术语记忆写入后无法读取")
         results.append(matching)
     return results
 

@@ -2,13 +2,21 @@ from __future__ import annotations
 
 import inspect
 from dataclasses import replace
+from datetime import datetime, timezone
 
 import pytest
 from alembic import command
 from alembic.config import Config
-from sqlalchemy import create_engine, inspect as sa_inspect
+from sqlalchemy import create_engine, inspect as sa_inspect, select
+from sqlalchemy.dialects import postgresql
 
-from core.term_memory import list_terms, lookup_terms, normalize_term_source, observe_terms
+from core.term_memory import (
+    _term_upsert_statement,
+    list_terms,
+    lookup_terms,
+    normalize_term_source,
+    observe_terms,
+)
 from models import TermMemory, TranslationVersion
 
 
@@ -35,11 +43,14 @@ def test_locked_low_frequency_beats_frequent_unlocked(db_session):
 def test_observation_increments_matching_usage_and_updates_evidence(db_session):
     first = _observe(db_session, "heat exchanger", "换热器", category="equipment", confidence=0.4)
     second = _observe(db_session, "Heat Exchanger", "换热器", category="equipment", confidence=0.8)
+    third = _observe(db_session, "HEAT EXCHANGER", "换热器", category="other", confidence=0.3)
 
     assert first.id == second.id
-    assert second.usage_count == 2
-    assert second.confidence == pytest.approx(0.8)
-    assert second.conflict_count == 0
+    assert second.id == third.id
+    assert third.usage_count == 3
+    assert third.confidence == pytest.approx(0.8)
+    assert third.category == "equipment"
+    assert third.conflict_count == 0
 
 
 def test_conflicting_mapping_records_conflicts_without_locking(db_session):
@@ -48,9 +59,22 @@ def test_conflicting_mapping_records_conflicts_without_locking(db_session):
     db_session.refresh(first)
 
     assert first.conflict_count == 1
-    assert second.conflict_count == 1
+    assert second.conflict_count == 0
     assert first.locked is False
     assert second.locked is False
+
+
+def test_reobserving_alternative_increments_usage_not_its_conflicts(db_session):
+    first = _observe(db_session, "drum", "罐", confidence=0.7)
+    second = _observe(db_session, "DRUM", "汽包", confidence=0.7)
+    repeated = _observe(db_session, "drum", "汽包", confidence=0.7)
+    db_session.refresh(first)
+
+    assert repeated.id == second.id
+    assert repeated.usage_count == 2
+    assert repeated.conflict_count == 0
+    assert first.conflict_count == 2
+    assert [row.target for row in lookup_terms(db_session, ["drum"], "process")] == ["汽包", "罐"]
 
 
 def test_lookup_isolated_by_discipline(db_session):
@@ -73,9 +97,9 @@ def test_case_and_whitespace_are_normalized_for_lookup(db_session):
 def test_validation_rejects_empty_overlong_and_invalid_confidence(db_session):
     for observation in (
         {"source": "", "target": "译文"},
-        {"source": "x" * 501, "target": "译文"},
+        {"source": "x" * 201, "target": "译文"},
         {"source": "term", "target": ""},
-        {"source": "term", "target": "x" * 1001},
+        {"source": "term", "target": "x" * 301},
         {"source": "term", "target": "译文", "confidence": 1.1},
     ):
         with pytest.raises(ValueError):
@@ -84,6 +108,52 @@ def test_validation_rejects_empty_overlong_and_invalid_confidence(db_session):
 
     with pytest.raises(ValueError):
         lookup_terms(db_session, ["term"], "")
+
+
+def test_normalized_source_key_length_is_validated_after_casefold(db_session):
+    assert len("İ" * 101) == 101
+    assert len(normalize_term_source("İ" * 101)) == 202
+
+    with pytest.raises(ValueError, match="source_key"):
+        _observe(db_session, "İ" * 101, "译文")
+
+    accepted = _observe(db_session, "泵" * 200, "译文")
+    assert len(accepted.source_key) == 200
+
+
+def test_repeated_observations_use_atomic_increment(db_session):
+    for _ in range(25):
+        _observe(db_session, "pump", "泵", confidence=0.5)
+
+    rows = list(db_session.scalars(select(TermMemory)))
+    assert len(rows) == 1
+    assert rows[0].usage_count == 25
+
+
+def test_postgresql_upsert_compiles_with_conflict_update():
+    timestamp = datetime.now(timezone.utc)
+    statement = _term_upsert_statement(
+        "postgresql",
+        {
+            "id": "a" * 32,
+            "source": "pump",
+            "source_key": "pump",
+            "target": "泵",
+            "discipline": "process",
+            "category": "equipment",
+            "confidence": 0.8,
+            "usage_count": 1,
+            "conflict_count": 0,
+            "locked": False,
+            "created_by_id": None,
+            "created_at": timestamp,
+            "updated_at": timestamp,
+        },
+    )
+
+    compiled = str(statement.compile(dialect=postgresql.dialect()))
+    assert "ON CONFLICT (source_key, target, discipline) DO UPDATE" in compiled
+    assert "usage_count = (term_memories.usage_count +" in compiled
 
 
 def test_ranking_and_list_search_helper(db_session):
@@ -122,8 +192,11 @@ def test_model_fields_constraints_and_output_path(db_session):
     unique_sets = {tuple(item["column_names"]) for item in inspector.get_unique_constraints("term_memories")}
     indexes = {item["name"]: tuple(item["column_names"]) for item in inspector.get_indexes("term_memories")}
 
-    assert columns["source"]["type"].length == 500
-    assert columns["target"]["type"].length == 1000
+    assert columns["source"]["type"].length == 200
+    assert columns["source_key"]["type"].length == 200
+    assert columns["target"]["type"].length == 300
+    assert columns["discipline"]["type"].length == 64
+    assert columns["category"]["type"].length == 64
     assert ("source_key", "target", "discipline") in unique_sets
     assert indexes["ix_term_memories_source_key"] == ("source_key",)
     assert indexes["ix_term_memories_discipline"] == ("discipline",)
