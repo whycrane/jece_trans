@@ -139,7 +139,18 @@ def test_scan_notes_and_skips_fields_hidden_and_deleted(layout_docx: Path, tmp_p
     hidden = ET.Element(f"{{{W}}}p"); run = ET.SubElement(hidden, f"{{{W}}}r"); rpr = ET.SubElement(run, f"{{{W}}}rPr"); ET.SubElement(rpr, f"{{{W}}}vanish"); ET.SubElement(run, f"{{{W}}}t").text = "Hidden English"
     deleted = ET.Element(f"{{{W}}}p"); deletion = ET.SubElement(deleted, f"{{{W}}}del"); run = ET.SubElement(deletion, f"{{{W}}}r"); ET.SubElement(run, f"{{{W}}}t").text = "Deleted English"
     for paragraph in (field, hidden, deleted): body.insert(len(body) - 1, paragraph)
-    entries = [(info, ET.tostring(root, xml_declaration=True, encoding="UTF-8") if info.filename == "word/document.xml" else data) for info, data in entries]
+    patched_entries = []
+    for info, data in entries:
+        if info.filename == "word/document.xml":
+            data = ET.tostring(root, xml_declaration=True, encoding="UTF-8")
+        elif info.filename == "word/_rels/document.xml.rels":
+            rels = ET.fromstring(data)
+            for rid, kind, target_name in (("rFoot", "footnotes", "footnotes.xml"), ("rEnd", "endnotes", "endnotes.xml")):
+                rel = ET.SubElement(rels, "{http://schemas.openxmlformats.org/package/2006/relationships}Relationship")
+                rel.set("Id", rid); rel.set("Type", f"http://schemas.openxmlformats.org/officeDocument/2006/relationships/{kind}"); rel.set("Target", target_name)
+            data = ET.tostring(rels, xml_declaration=True, encoding="UTF-8")
+        patched_entries.append((info, data))
+    entries = patched_entries
     note_xml = lambda root_name, text: (f'<w:{root_name} xmlns:w="{W}"><w:{root_name[:-1]} w:id="1"><w:p><w:r><w:t>{text}</w:t></w:r></w:p></w:{root_name[:-1]}></w:{root_name}>').encode()
     with zipfile.ZipFile(path, "w") as target:
         for info, data in entries: target.writestr(info, data)
@@ -290,7 +301,7 @@ def test_quality_term_boundaries_and_safe_observation(layout_docx: Path, tmp_pat
     assert all(row["reason"] == "术语未采用" and set(row) == {"id", "reason"} for row in report["term_issues"])
     # Token-boundary matching: IN must not match the uppercase prose PIPING.
     piping = next(item for item in scan_docx(layout_docx).items if item.text == "PIPING")
-    piping_id = f"{piping.part}:p{piping.paragraph_index}:textbox{int(piping.in_textbox)}"
+    piping_id = f"{piping.part}:p{piping.paragraph_index}:s{piping.segment_index}:textbox{int(piping.in_textbox)}"
     assert not any(row["id"] == piping_id for row in report["term_issues"])
     observed_sources = {row["source"] for row in services.observed}
     assert "Differential Pressure" in observed_sources
@@ -344,3 +355,35 @@ def test_locked_prefilter_uses_token_boundaries_not_substrings():
     locked["Critical Service"] = "关键服务"
     texts = [f"word{index:03d}" for index in range(251)] + ["Critical Service"]
     assert match_locked_engineering_terms(locked, texts) == {"Critical Service": "关键服务"}
+
+
+def test_hyperlink_is_a_separate_segment_and_keeps_relationship(layout_docx: Path, tmp_path: Path):
+    path = tmp_path / "hyperlink.docx"
+    with zipfile.ZipFile(layout_docx) as source, zipfile.ZipFile(path, "w") as target:
+        for info in source.infolist():
+            data = source.read(info)
+            if info.filename == "word/document.xml":
+                root = ET.fromstring(data); paragraph = root.find(f".//{{{W}}}body/{{{W}}}p")
+                for child in list(paragraph): paragraph.remove(child)
+                run = ET.SubElement(paragraph, f"{{{W}}}r"); ET.SubElement(run, f"{{{W}}}t").text = "See "
+                link = ET.SubElement(paragraph, f"{{{W}}}hyperlink"); link.set("{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id", "rLink")
+                run = ET.SubElement(link, f"{{{W}}}r"); ET.SubElement(run, f"{{{W}}}t").text = "Project Link"
+                run = ET.SubElement(paragraph, f"{{{W}}}r"); ET.SubElement(run, f"{{{W}}}t").text = " for details"
+                data = ET.tostring(root, xml_declaration=True, encoding="UTF-8")
+            elif info.filename == "word/_rels/document.xml.rels":
+                rels = ET.fromstring(data); rel = ET.SubElement(rels, "{http://schemas.openxmlformats.org/package/2006/relationships}Relationship")
+                rel.set("Id", "rLink"); rel.set("Type", "http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink"); rel.set("Target", "https://internal.invalid"); rel.set("TargetMode", "External")
+                data = ET.tostring(rels, xml_declaration=True, encoding="UTF-8")
+            target.writestr(info, data)
+    scan = scan_docx(path)
+    paragraph_items = [item for item in scan.items if item.part == "word/document.xml" and item.paragraph_index == 0]
+    assert [item.text for item in paragraph_items] == ["See ", "Project Link", " for details"]
+    output = tmp_path / "hyperlink-zh.docx"
+    values = {item.id: item.text for item in scan.items}
+    for item, value in zip(paragraph_items, ("参见", "项目链接", "了解详情")): values[item.id] = value
+    patch_docx(path, output, values)
+    with zipfile.ZipFile(output) as archive:
+        root = ET.fromstring(archive.read("word/document.xml"))
+        link = root.find(f".//{{{W}}}hyperlink")
+        assert "".join(node.text or "" for node in link.iter(f"{{{W}}}t")) == "项目链接"
+        assert link.get("{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id") == "rLink"

@@ -46,6 +46,7 @@ class DocxTextItem:
     id: str
     part: str
     paragraph_index: int
+    segment_index: int
     text: str
     in_textbox: bool
     run_count: int
@@ -65,6 +66,7 @@ class DocxSnapshot:
     non_text_xml_node_count: int
     paragraph_count: int
     run_count: int
+    external_relationship_count: int
 
 
 @dataclass(frozen=True)
@@ -72,6 +74,8 @@ class DocxScan:
     items: tuple[DocxTextItem, ...]
     snapshot: DocxSnapshot
     skipped_visible_paragraphs: int
+    total_visible_paragraphs: int = 0
+    skipped_reasons: tuple[tuple[str, int], ...] = ()
 
 
 def _lname(tag: object) -> str:
@@ -166,12 +170,16 @@ def _open_checked(path: Path) -> tuple[zipfile.ZipFile, tuple[zipfile.ZipInfo, .
     return archive, infos
 
 
-def _read_member(archive: zipfile.ZipFile, info: zipfile.ZipInfo) -> tuple[bytes, str]:
+def _read_member(archive: zipfile.ZipFile, info: zipfile.ZipInfo, *, limit: int | None = None) -> tuple[bytes, str]:
     digest = hashlib.sha256()
     chunks: list[bytes] = []
+    size = 0
     try:
         with archive.open(info) as stream:
             while chunk := stream.read(65536):
+                size += len(chunk)
+                if limit is not None and size > limit:
+                    raise ValueError(f"DOCX XML 部件超过安全上限：{info.filename}")
                 digest.update(chunk); chunks.append(chunk)
     except _READ_ERRORS as exc:
         raise ValueError(f"DOCX 成员校验失败：{info.filename}") from exc
@@ -220,6 +228,22 @@ def _is_hidden_or_deleted(node: ET._Element, paragraph: ET._Element) -> bool:
                     if _lname(child.tag) in {"vanish", "webHidden"} and child.get(f"{{{W}}}val", "true").lower() not in {"0", "false", "off", "no"}:
                         return True
         current = current.getparent()
+    for branch in node.iterancestors():
+        if _lname(branch.tag) not in {"Choice", "Fallback"}: continue
+        alternate = branch.getparent()
+        if alternate is None or _lname(alternate.tag) != "AlternateContent": continue
+        choices = [child for child in alternate if _lname(child.tag) == "Choice"]
+        selected = choices[0] if choices else next((child for child in alternate if _lname(child.tag) == "Fallback"), None)
+        if branch is not selected: return True
+    return False
+
+
+def _is_bound_sdt(node: ET._Element, paragraph: ET._Element) -> bool:
+    for parent in node.iterancestors():
+        if _lname(parent.tag) == "sdt":
+            sdt_pr = next((child for child in parent if _lname(child.tag) == "sdtPr"), None)
+            if sdt_pr is not None and any(_lname(child.tag) == "dataBinding" for child in sdt_pr.iter()):
+                return True
     return False
 
 
@@ -245,7 +269,7 @@ def _text_nodes(paragraph: ET._Element) -> tuple[ET._Element, ...]:
             if kind == "begin": field_depth += 1; field_result = False
             elif kind == "separate" and field_depth: field_result = True
             elif kind == "end" and field_depth: field_depth -= 1; field_result = False
-        elif name == "t" and not field_depth and not field_result and not _is_hidden_or_deleted(node, paragraph):
+        elif name == "t" and not field_depth and not field_result and not _is_hidden_or_deleted(node, paragraph) and not _is_bound_sdt(node, paragraph):
             result.append(node)
     return tuple(result)
 
@@ -254,9 +278,9 @@ def _in_textbox(paragraph: ET._Element) -> bool:
     return any(_lname(parent.tag) == "txbxContent" for parent in paragraph.iterancestors())
 
 
-def _source_id(part: str, index: int, textbox: bool, text: str) -> str:
+def _source_id(part: str, index: int, segment: int, textbox: bool, text: str) -> str:
     digest = hashlib.sha256(unicodedata.normalize("NFC", text).encode()).hexdigest()
-    return f"{part}#p={index}#textbox={int(textbox)}#source={digest}"
+    return f"{part}#p={index}#s={segment}#textbox={int(textbox)}#source={digest}"
 
 
 def _is_translatable(text: str) -> bool:
@@ -272,18 +296,33 @@ def _is_translatable(text: str) -> bool:
     return True
 
 
+def _paragraph_segments(paragraph: ET._Element) -> tuple[tuple[ET._Element, ...], ...]:
+    groups: list[list[ET._Element]] = []
+    last_owner: object = object()
+    for node in _text_nodes(paragraph):
+        owner: object = "normal"
+        for parent in node.iterancestors():
+            if parent is paragraph: break
+            if _lname(parent.tag) in {"hyperlink", "ins", "sdtContent"}:
+                owner = parent; break
+        if owner is not last_owner:
+            groups.append([]); last_owner = owner
+        groups[-1].append(node)
+    return tuple(tuple(group) for group in groups)
+
+
 def _story_items(part: str, root: ET._Element) -> tuple[DocxTextItem, ...]:
-    raw: list[tuple[int, str, bool, int]] = []
+    raw: list[tuple[int, int, str, bool, int]] = []
     for index, paragraph in enumerate(root.iter(f"{{{W}}}p")):
-        nodes = _text_nodes(paragraph)
-        text = "".join(node.text or "" for node in nodes)
-        if _is_translatable(text):
-            runs = {node.getparent() for node in nodes if node.getparent() is not None}
-            raw.append((index, text, _in_textbox(paragraph), len(runs)))
+        for segment, nodes in enumerate(_paragraph_segments(paragraph)):
+            text = "".join(node.text or "" for node in nodes)
+            if _is_translatable(text):
+                runs = {node.getparent() for node in nodes if node.getparent() is not None}
+                raw.append((index, segment, text, _in_textbox(paragraph), len(runs)))
     items: list[DocxTextItem] = []
-    for pos, (index, text, textbox, runs) in enumerate(raw):
-        context = tuple(value[1][:120] for value in raw[max(0, pos - 1):pos] + raw[pos + 1:pos + 2])
-        items.append(DocxTextItem(_source_id(part, index, textbox, text), part, index, text, textbox, runs, context))
+    for pos, (index, segment, text, textbox, runs) in enumerate(raw):
+        context = tuple(value[2][:120] for value in raw[max(0, pos - 1):pos] + raw[pos + 1:pos + 2])
+        items.append(DocxTextItem(_source_id(part, index, segment, textbox, text), part, index, segment, text, textbox, runs, context))
     return tuple(items)
 
 
@@ -332,11 +371,13 @@ def _snapshot(
     page_breaks = sum(1 for root in roots.values() for br in root.findall(f".//{{{W}}}br") if br.get(f"{{{W}}}type") == "page")
     non_text = sum(1 for root in roots.values() for node in root.iter() if _lname(node.tag) != "t")
     images: list[tuple[str, str, str, str, str]] = []
+    external_relationships = 0
     for name, root in relationship_roots.items():
+        external_relationships += sum(1 for rel in root if rel.get("TargetMode", "").casefold() == "external")
         for rel in root:
             if _lname(rel.tag) == "Relationship" and rel.get("Type", "").rstrip("/").endswith("/image"):
                 images.append((_rel_source(name), rel.get("Id", ""), rel.get("Type", ""), rel.get("Target", ""), rel.get("TargetMode", "")))
-    return DocxSnapshot(tuple(parts), opaque, structure, tuple(preserved), textboxes, tuple(sorted(images)), sections, page_breaks, non_text, paragraphs, runs)
+    return DocxSnapshot(tuple(parts), opaque, structure, tuple(preserved), textboxes, tuple(sorted(images)), sections, page_breaks, non_text, paragraphs, runs, external_relationships)
 
 
 def scan_docx(path: str | os.PathLike[str]) -> DocxScan:
@@ -353,15 +394,15 @@ def scan_docx(path: str | os.PathLike[str]) -> DocxScan:
         for info in infos:
             is_xml = info.filename.endswith((".xml", ".rels"))
             if is_xml:
-                data, digest = _read_member(archive, info)
+                if info.file_size > _MAX_XML: raise ValueError("DOCX XML 部件超过安全上限")
+                xml_total += info.file_size
+                if xml_total > _MAX_XML_TOTAL: raise ValueError("DOCX XML 总大小超过安全上限")
+                data, digest = _read_member(archive, info, limit=_MAX_XML)
             else:
                 data = b""
                 digest = _hash_member(archive, info)
             digests[info.filename] = digest
             if is_xml:
-                if info.file_size > _MAX_XML: raise ValueError("DOCX XML 部件超过安全上限")
-                xml_total += info.file_size
-                if xml_total > _MAX_XML_TOTAL: raise ValueError("DOCX XML 总大小超过安全上限")
                 root = _parse(data, info.filename)
                 if _STORY.fullmatch(info.filename):
                     roots[info.filename] = root
@@ -382,17 +423,31 @@ def scan_docx(path: str | os.PathLike[str]) -> DocxScan:
                         and "wordprocessingml.document.main+xml" in node.get("ContentType", "")
                         for node in root
                     )
-            if _STORY.fullmatch(info.filename):
-                root = roots[info.filename]
-                items.extend(_story_items(info.filename, root))
-                for paragraph in root.iter(f"{{{W}}}p"):
-                    nodes = _text_nodes(paragraph)
-                    text = "".join(node.text or "" for node in nodes)
-                    if text.strip() and not _is_translatable(text):
-                        skipped_visible += 1
         if not valid_main_content_type:
             raise ValueError("DOCX 主文档内容类型无效")
-        return DocxScan(tuple(items), _snapshot(tuple(info.filename for info in infos), digests, roots, relationship_roots), skipped_visible)
+        allowed = {"word/document.xml"}
+        document_rels = relationship_roots.get("word/_rels/document.xml.rels")
+        if document_rels is not None:
+            for rel in document_rels:
+                if rel.get("TargetMode", "").casefold() == "external": continue
+                kind = rel.get("Type", "").rstrip("/").rsplit("/", 1)[-1]
+                if kind in {"header", "footer", "footnotes", "endnotes"}:
+                    target = posixpath.normpath(posixpath.join("word", rel.get("Target", "")))
+                    if target in roots: allowed.add(target)
+        roots = {name: root for name, root in roots.items() if name in allowed}
+        reasons: dict[str, int] = {}
+        total_visible = 0
+        for name, root in roots.items():
+            items.extend(_story_items(name, root))
+            for paragraph_index, paragraph in enumerate(root.iter(f"{{{W}}}p")):
+                visible = [node for node in paragraph.iter(f"{{{W}}}t") if _nearest_paragraph(node) is paragraph and not _is_hidden_or_deleted(node, paragraph)]
+                if not visible: continue
+                total_visible += 1
+                if any(_is_bound_sdt(node, paragraph) for node in visible):
+                    skipped_visible += 1; reasons["data_binding"] = reasons.get("data_binding", 0) + 1
+                elif not any(item.part == name and item.paragraph_index == paragraph_index for item in items):
+                    skipped_visible += 1; reasons["non_translatable_or_field"] = reasons.get("non_translatable_or_field", 0) + 1
+        return DocxScan(tuple(items), _snapshot(tuple(info.filename for info in infos), digests, roots, relationship_roots), skipped_visible, total_visible, tuple(sorted(reasons.items())))
     finally:
         archive.close()
 
@@ -434,9 +489,11 @@ def patch_docx(source: str | os.PathLike[str], output: str | os.PathLike[str], t
                     for item in by_part[info.filename]:
                         if item.paragraph_index >= len(paragraphs): raise ValueError("DOCX 源文结构已变化")
                         paragraph = paragraphs[item.paragraph_index]
-                        nodes = _text_nodes(paragraph)
+                        segments = _paragraph_segments(paragraph)
+                        if item.segment_index >= len(segments): raise ValueError("DOCX 源文结构已变化")
+                        nodes = segments[item.segment_index]
                         current = "".join(node.text or "" for node in nodes)
-                        if _source_id(item.part, item.paragraph_index, item.in_textbox, current) != item.id:
+                        if _source_id(item.part, item.paragraph_index, item.segment_index, item.in_textbox, current) != item.id:
                             raise ValueError("DOCX 源文已变化，拒绝回填")
                         if not nodes: raise ValueError("DOCX 源文结构已变化")
                         value = translations[item.id]

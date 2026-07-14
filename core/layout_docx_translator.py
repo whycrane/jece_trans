@@ -43,8 +43,20 @@ def _cancel(callback: CancelledCb) -> None:
         raise asyncio.CancelledError("DOCX 翻译已取消")
 
 
+async def _package_io(function: Any, *args: Any) -> Any:
+    """Run blocking OPC work off-loop and never leave a writer behind."""
+    task = asyncio.create_task(asyncio.to_thread(function, *args))
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        # The package functions publish only after validation. Awaiting the
+        # worker prevents staging cleanup racing a still-running thread.
+        await asyncio.shield(task)
+        raise
+
+
 def _business_id(item: DocxTextItem) -> str:
-    return f"{item.part}:p{item.paragraph_index}:textbox{int(item.in_textbox)}"
+    return f"{item.part}:p{item.paragraph_index}:s{item.segment_index}:textbox{int(item.in_textbox)}"
 
 
 def _normalise_response(value: Any) -> tuple[dict[str, str], bool]:
@@ -182,7 +194,7 @@ async def translate_layout_docx(
     retries = max(1, max_retries if max_retries is not None else settings.max_retries)
     batch_size = max(1, batch_size if batch_size is not None else settings.excel_batch_size)
     _cancel(cancelled); progress(STAGES[0], 0, 1)
-    scan = scan_docx(source_path); items = scan.items; progress(STAGES[0], 1, 1)
+    scan = await _package_io(scan_docx, source_path); items = scan.items; progress(STAGES[0], 1, 1)
     _cancel(cancelled); progress(STAGES[1], 0, 1)
     profile = await services.detect_domain(_samples(source_path, items))
     if not isinstance(profile, DomainProfile): raise ValueError("专业场景识别服务必须返回 DomainProfile")
@@ -234,18 +246,24 @@ async def translate_layout_docx(
         with tempfile.NamedTemporaryFile(prefix=f".{output_path.name}.", suffix=".docx", dir=output_path.parent, delete=False) as h: staged_output = Path(h.name)
         with tempfile.NamedTemporaryFile(prefix=f".{report_file.name}.", suffix=".json", dir=report_file.parent, delete=False) as h: staged_report = Path(h.name)
         _cancel(cancelled); progress(STAGES[5], 0, 1)
-        patch_docx(source_path, staged_output, translations)
-        after = scan_docx(staged_output).snapshot
+        await _package_io(patch_docx, source_path, staged_output, translations)
+        after = (await _package_io(scan_docx, staged_output)).snapshot
         if scan.snapshot != after: raise ValueError("DOCX 结构校验失败")
         progress(STAGES[5], 1, 1)
         _cancel(cancelled); progress(STAGES[6], 0, 1)
-        render = await async_render_smoke_check(staged_output, soffice=soffice, cancelled=cancelled)
+        if scan.snapshot.external_relationship_count:
+            render = {"status": "warning", "reason": "external_relationships"}
+        else:
+            render = await async_render_smoke_check(staged_output, soffice=soffice, cancelled=cancelled)
         _cancel(cancelled); progress(STAGES[6], 1, 1)
         report: dict[str, Any] = {
             "domain": _domain_report(profile, items),
-            "total_paragraphs": len(items) + scan.skipped_visible_paragraphs,
+            "total_visible_paragraphs": scan.total_visible_paragraphs,
+            "translatable_segments": len(items),
             "translated_paragraphs": len(succeeded_set), "failed_paragraphs": failed_count,
+            "translated_segments": len(succeeded_set), "failed_segments": failed_count,
             "skipped_paragraphs": scan.skipped_visible_paragraphs,
+            "skipped_reasons": {key: value for key, value in scan.skipped_reasons},
             "failures": failures, "english_residual_paragraphs": residual[:_MAX_REPORT_IDS],
             "english_residual_paragraph_count": len(residual),
             "low_confidence_paragraphs": low_confidence_all[:_MAX_REPORT_IDS],
