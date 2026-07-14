@@ -1,5 +1,6 @@
 import asyncio
 
+import pytest
 from fastapi.testclient import TestClient
 
 import app as app_module
@@ -74,8 +75,9 @@ def test_context_fallback_shares_translation_semaphore_but_explicit_profile_is_i
 
 
 class _CapabilityLLM:
-    def __init__(self, *, bad_stage=""):
+    def __init__(self, *, bad_stage="", missing_term_field=""):
         self.bad_stage = bad_stage
+        self.missing_term_field = missing_term_field
         self.structured_calls = 0
 
     async def structured_json(self, system, user, cfg=None, role="engineering_context_model"):
@@ -87,8 +89,10 @@ class _CapabilityLLM:
                     "subdomains": [], "confidence": 0.9, "evidence": ["control valve"], "prompt_profile": "process"}
         if self.bad_stage == "terms":
             return {"terms": [{"source": "control valve"}]}
-        return {"terms": [{"source": "control valve", "target": "调节阀", "category": "instrument",
-                            "confidence": 0.9, "protected": False, "ambiguous": False}]}
+        term = {"source": "control valve", "target": "调节阀", "category": "instrument",
+                "confidence": 0.9, "protected": False, "ambiguous": False}
+        term.pop(self.missing_term_field, None)
+        return {"terms": [term]}
 
     async def translate_engineering_batch(self, items, context_prompt="", cfg=None):
         if self.bad_stage == "ids":
@@ -141,3 +145,20 @@ def test_translation_profile_test_rejects_missing_schema_fields_and_changed_ids(
             app.dependency_overrides.clear()
         assert response.status_code == 200
         assert response.json()["ok"] is False, stage
+
+
+@pytest.mark.parametrize("missing_field", [
+    "source", "target", "category", "confidence", "protected", "ambiguous",
+])
+def test_translation_profile_test_requires_all_term_schema_keys(db_session, missing_field):
+    fake = _CapabilityLLM(missing_term_field=missing_field)
+    client, original = _profile_client(db_session, fake)
+    try:
+        response = client.post("/api/admin/profile-test/translation_model", json=_profile_body())
+    finally:
+        app_module.llm = original
+        app.dependency_overrides.clear()
+
+    assert response.status_code == 200
+    assert response.json()["ok"] is False
+    assert missing_field in response.json()["error"]

@@ -417,8 +417,17 @@ def test_term_admin_xlsx_import_export_is_bounded_safe_and_audited(db_session):
         assert exported.status_code == 200
         book = load_workbook(io.BytesIO(exported.content), read_only=True, data_only=False)
         values = list(book.active.values)
+        assert book.active.max_column == 2
         assert values[0][:2] == ("英文", "中文")
         assert ("pump", "泵") in [row[:2] for row in values[1:]]
+
+        reimported = client.post(
+            "/api/admin/term-memory/import?discipline=piping",
+            files={"file": ("exported-terms.xlsx", exported.content,
+                            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
+        )
+        assert reimported.status_code == 200
+        assert reimported.json() == {"created": 2, "conflicts": 0}
 
         formula = client.post(
             "/api/admin/term-memory/import?discipline=process",
@@ -434,7 +443,7 @@ def test_term_admin_xlsx_import_export_is_bounded_safe_and_audited(db_session):
         app.dependency_overrides.clear()
 
     actions = [event.action for event in db_session.scalars(select(AuditEvent)).all()]
-    assert actions.count("term_create") == 2
+    assert actions.count("term_create") == 4
 
 
 def test_term_export_neutralizes_spreadsheet_formulas(db_session):

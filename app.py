@@ -692,6 +692,20 @@ async def admin_test_profile(role: str, body: dict):
                 "为 control valve 制定含 source、target、category、confidence、protected、ambiguous 的 terms 数组。",
                 cfg=cfg, role="translation_model",
             )
+            required_term_fields = {
+                "source", "target", "category", "confidence", "protected", "ambiguous",
+            }
+            raw_terms = terms_raw.get("terms") if isinstance(terms_raw, dict) else None
+            if not isinstance(raw_terms, list):
+                raise RuntimeError("术语计划缺少 terms 数组")
+            for index, raw_term in enumerate(raw_terms):
+                if not isinstance(raw_term, dict):
+                    raise RuntimeError(f"术语计划第 {index + 1} 项不是 JSON 对象")
+                missing = sorted(required_term_fields - raw_term.keys())
+                if missing:
+                    raise RuntimeError(
+                        f"术语计划第 {index + 1} 项缺少必需字段：{','.join(missing)}"
+                    )
             plan = TaskTermPlan.from_dict(terms_raw)
             if not plan.terms:
                 raise RuntimeError("术语计划未返回术语")

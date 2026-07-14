@@ -837,11 +837,10 @@ async def admin_export_term_memory(db: Session = Depends(get_db)):
     book = Workbook()
     sheet = book.active
     sheet.title = "自动术语记忆"
-    sheet.append(["英文", "中文", "专业", "分类", "锁定", "使用次数", "冲突次数"])
+    sheet.append(["英文", "中文"])
     terms = db.scalars(select(TermMemory).order_by(TermMemory.source_key, TermMemory.target)).all()
     for term in terms:
-        sheet.append([_safe_sheet_text(term.source), _safe_sheet_text(term.target), term.discipline,
-                      term.category, "是" if term.locked else "否", term.usage_count, term.conflict_count])
+        sheet.append([_safe_sheet_text(term.source), _safe_sheet_text(term.target)])
     stream = io.BytesIO()
     book.save(stream)
     stream.seek(0)
