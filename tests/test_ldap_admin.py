@@ -80,11 +80,38 @@ def test_upsert_rejects_multiple_case_variant_users(db_session, monkeypatch):
     db_session.add_all([first, second])
     db_session.flush()
 
-    with pytest.raises(RuntimeError, match="多个大小写变体"):
+    with pytest.raises(auth.UsernameCollisionError, match="多个大小写变体"):
         auth._upsert_user(db_session, "wangheyao", "王鹤尧")
 
     assert len(db_session.scalars(select(User)).all()) == 2
     assert {first.username, second.username} == {"wangheyao", "WANGHEYAO"}
+
+
+def test_find_directory_user_reconciles_legacy_local_user_without_ldap(db_session, monkeypatch):
+    monkeypatch.setattr(auth, "settings", _auth_settings())
+    legacy = User(username="Employee.One", display_name="Legacy Employee")
+    db_session.add(legacy)
+    db_session.flush()
+    legacy_id = legacy.id
+
+    user = auth.find_directory_user(db_session, "  EMPLOYEE.ONE  ")
+
+    assert user is not None
+    assert user.id == legacy_id
+    assert user.username == "employee.one"
+    assert len(db_session.scalars(select(User)).all()) == 1
+
+
+def test_find_directory_user_refuses_case_variant_collision(db_session, monkeypatch):
+    monkeypatch.setattr(auth, "settings", _auth_settings())
+    db_session.add_all([
+        User(username="employee.one", display_name="First"),
+        User(username="Employee.One", display_name="Second"),
+    ])
+    db_session.flush()
+
+    with pytest.raises(auth.UsernameCollisionError, match="多个大小写变体"):
+        auth.find_directory_user(db_session, "EMPLOYEE.ONE")
 
 
 def _client_as(db_session, user):

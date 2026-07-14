@@ -25,6 +25,19 @@ class UsernameCollisionError(RuntimeError):
     """Raised when legacy case variants make an LDAP identity ambiguous."""
 
 
+def _reconcile_local_user(db: Session, username: str) -> tuple[str, User | None]:
+    normalized = normalize_username(username)
+    matches = db.scalars(select(User).where(func.lower(User.username) == normalized)).all()
+    if len(matches) > 1:
+        raise UsernameCollisionError(
+            f"LDAP用户名 {normalized} 存在多个大小写变体，请管理员合并重复用户后重试"
+        )
+    user = matches[0] if matches else None
+    if user is not None:
+        user.username = normalized
+    return normalized, user
+
+
 def _ldap_server() -> Server | None:
     raw = settings.ldap_url.strip()
     parsed = urlparse(raw if "://" in raw else f"ldap://{raw}")
@@ -50,14 +63,9 @@ def _open_ldap_connection(connection: Connection) -> bool:
 
 
 def _upsert_user(db: Session, username: str, display_name: str = "", email: str = "", admin=False) -> User:
-    username = normalize_username(username)
+    username, user = _reconcile_local_user(db, username)
     is_bootstrap_admin = username in settings.ldap_admin_users
-    matches = db.scalars(select(User).where(func.lower(User.username) == username)).all()
-    if len(matches) > 1:
-        raise UsernameCollisionError(
-            f"LDAP用户名 {username} 存在多个大小写变体，请管理员合并重复用户后重试"
-        )
-    if not matches:
+    if user is None:
         user = User(
             username=username,
             display_name=display_name or username,
@@ -66,8 +74,6 @@ def _upsert_user(db: Session, username: str, display_name: str = "", email: str 
         )
         db.add(user)
     else:
-        user = matches[0]
-        user.username = username
         user.display_name = display_name or user.display_name
         user.email = email or user.email
         if admin or is_bootstrap_admin:
@@ -121,9 +127,9 @@ def ensure_system_admin(db: Session) -> User:
 
 def find_directory_user(db: Session, username: str) -> User | None:
     """Resolve a share target with the service account; no employee password is needed."""
-    username = normalize_username(username)
-    existing = db.scalar(select(User).where(User.username == username))
+    username, existing = _reconcile_local_user(db, username)
     if existing:
+        db.flush()
         return existing
     if not settings.ldap_url or not settings.ldap_search_base:
         return None
