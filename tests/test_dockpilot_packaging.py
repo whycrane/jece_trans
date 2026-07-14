@@ -5,7 +5,7 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 BRAND = "JCEC 翻译中心"
-OLD_BRAND = "JCEC 工译"
+FORBIDDEN_USER_FACING_BRANDS = ("JCEC 工译", "ProTrans")
 RELEASE_VERSION = "1.1.0"
 APP_IMAGE = f"local/jcec-protrans:{RELEASE_VERSION}-amd64"
 
@@ -25,15 +25,21 @@ def test_dockpilot_compose_manifest_matches_entry_service():
 
 
 def test_user_facing_brand_is_consistent():
+    deployment_docs = sorted(
+        path
+        for path in (ROOT / "docs").rglob("*.md")
+        if "dockpilot" in path.name.lower()
+    )
     visible_files = [
         *sorted((ROOT / "web" / "templates").glob("*.html")),
         ROOT / "README.md",
         ROOT / "dockpilot.yml",
-        ROOT / "docs" / "DOCKPILOT_DEPLOYMENT.md",
+        *deployment_docs,
     ]
     for path in visible_files:
         text = path.read_text(encoding="utf-8")
-        assert OLD_BRAND not in text, path.relative_to(ROOT)
+        for forbidden_brand in FORBIDDEN_USER_FACING_BRANDS:
+            assert forbidden_brand not in text, path.relative_to(ROOT)
 
     for relative_path in [
         "web/templates/base.html",
@@ -57,6 +63,7 @@ def test_release_version_and_amd64_image_are_consistent():
     manifest = load_yaml("dockpilot.yml")
     compose = load_yaml("docker-compose.yml")
     build_script = (ROOT / "scripts" / "build_dockpilot_bundle.sh").read_text(encoding="utf-8")
+    assert manifest["name"] == "jcec-protrans"
     assert manifest["version"] == RELEASE_VERSION
     assert manifest["platform"] == "linux/amd64"
     assert compose["services"]["pid-translate"]["image"] == APP_IMAGE

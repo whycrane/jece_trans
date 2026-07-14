@@ -1,8 +1,8 @@
-# ProTrans DockPilot 离线生产部署设计
+# JCEC 翻译中心 DockPilot 离线生产部署设计
 
 ## 目标
 
-将 JCEC 工译打包为可上传到 DockPilot“Upload Compose”的 `linux/amd64` 离线 Compose 包。目标服务器不访问 Docker Hub、PyPI、GitHub 或其他公共网络；部署包必须携带应用、PostgreSQL、Redis 所需镜像。
+将 JCEC 翻译中心打包为可上传到 DockPilot“Upload Compose”的 `linux/amd64` 离线 Compose 包。目标服务器不访问 Docker Hub、PyPI、GitHub 或其他公共网络；部署包必须携带应用、PostgreSQL、Redis 所需镜像。
 
 ## 打包路径
 

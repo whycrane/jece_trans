@@ -2,7 +2,7 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Produce a validated `linux/amd64` DockPilot offline Compose deployment for ProTrans with durable storage, production configuration checks, migrations, readiness checks, and backup/restore tooling.
+**Goal:** Produce a validated `linux/amd64` DockPilot offline Compose deployment for JCEC 翻译中心 with durable storage, production configuration checks, migrations, readiness checks, and backup/restore tooling.
 
 **Architecture:** Package one versioned application image used by the FastAPI web and RQ worker alongside single-platform PostgreSQL and Redis images. DockPilot owns entry-port allocation; named volumes retain business files and service data. A deployment-only environment file supplies secrets, while application startup validates configuration and upgrades PostgreSQL before serving traffic.
 
