@@ -4,7 +4,6 @@ import asyncio
 import functools
 import json
 import subprocess
-import threading
 from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
@@ -28,6 +27,15 @@ def async_test(function):
         return asyncio.run(function(*args, **kwargs))
 
     return run
+
+
+def set_async_render(monkeypatch, result=None, callback=None):
+    async def render(*args, **kwargs):
+        if callback is not None:
+            return callback(*args, **kwargs)
+        return result
+
+    monkeypatch.setattr(translator, "async_render_smoke_check", render)
 
 
 @pytest.fixture
@@ -80,7 +88,8 @@ class FakeEngineeringServices:
 
     async def plan_terms(self, texts, profile, locked_terms, memory_terms):
         assert profile.document_type == "仪表数据表"
-        assert locked_terms == {"Service": "用途"}
+        expected_locked = {"Service": "用途"} if "Service" in texts else {}
+        assert locked_terms == expected_locked
         assert tuple(memory_terms) == (("Maximum flow", "最大流量"),)
         return TaskTermPlan.from_terms((
             TaskTerm("Service", "用途", "document", 1.0, protected=True),
@@ -116,7 +125,7 @@ async def test_pipeline_reports_domain_terms_and_preserves_structure(
     services = FakeEngineeringServices()
     output = tmp_path / "中文.xlsx"
     before = workbook_snapshot(engineering_book)
-    monkeypatch.setattr(translator, "render_smoke_check", lambda *_args, **_kwargs: {"status": "ok", "pages": 2})
+    set_async_render(monkeypatch, {"status": "ok", "pages": 2})
 
     result = await translator.translate_engineering_excel(
         engineering_book, output, services=services,
@@ -149,7 +158,7 @@ async def test_invalid_batch_ids_retry_then_preserve_only_failed_cells(
         return pairs + [pairs[0]]
 
     services = FakeEngineeringServices(bad)
-    monkeypatch.setattr(translator, "render_smoke_check", lambda *_args, **_kwargs: {"status": "warning"})
+    set_async_render(monkeypatch, {"status": "warning"})
     result = await translator.translate_engineering_excel(
         engineering_book, tmp_path / f"{kind}.xlsx", services=services,
         max_retries=2, batch_size=50,
@@ -175,7 +184,7 @@ async def test_batch_failure_isolated_and_good_single_cells_survive(
         return {key: translated}
 
     services = FakeEngineeringServices(partial)
-    monkeypatch.setattr(translator, "render_smoke_check", lambda *_args, **_kwargs: {"status": "warning"})
+    set_async_render(monkeypatch, {"status": "warning"})
     result = await translator.translate_engineering_excel(
         engineering_book, tmp_path / "isolated.xlsx", services=services,
         max_retries=2, batch_size=50,
@@ -195,7 +204,7 @@ async def test_failed_batch_consumes_one_per_id_and_never_exceeds_retry_budget(
             calls_by_id[item_id] = calls_by_id.get(item_id, 0) + 1
         return {}
 
-    monkeypatch.setattr(translator, "render_smoke_check", lambda *_args, **_kwargs: {"status": "warning"})
+    set_async_render(monkeypatch, {"status": "warning"})
     result = await translator.translate_engineering_excel(
         engineering_book, tmp_path / "budget.xlsx",
         services=FakeEngineeringServices(always_bad), max_retries=2, batch_size=50,
@@ -212,7 +221,7 @@ async def test_placeholder_failure_retries_and_keeps_source(
     def destroys_placeholder(_call, items):
         return {key: value.replace("{{P0001}}", "") for key, value in items.items()}
 
-    monkeypatch.setattr(translator, "render_smoke_check", lambda *_args, **_kwargs: {"status": "warning"})
+    set_async_render(monkeypatch, {"status": "warning"})
     result = await translator.translate_engineering_excel(
         engineering_book, tmp_path / "protected.xlsx",
         services=FakeEngineeringServices(destroys_placeholder), max_retries=1,
@@ -266,7 +275,7 @@ async def test_report_is_redacted_and_observations_are_only_short_terms(
     engineering_book: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
     services = FakeEngineeringServices()
-    monkeypatch.setattr(translator, "render_smoke_check", lambda *_args, **_kwargs: {"status": "warning"})
+    set_async_render(monkeypatch, {"status": "warning"})
     result = await translator.translate_engineering_excel(
         engineering_book, tmp_path / "safe.xlsx", services=services,
     )
@@ -316,10 +325,91 @@ def test_render_smoke_success_validates_pdf_pages(tmp_path: Path, monkeypatch: p
     assert translator.render_smoke_check(workbook) == {"status": "ok", "pages": 1}
 
 
+class _EmptyAsyncStream:
+    async def read(self, _size):
+        return b""
+
+
+class _FakeProcess:
+    def __init__(self, *, terminate_exits=True):
+        self.returncode = None
+        self.stdout = _EmptyAsyncStream()
+        self.stderr = _EmptyAsyncStream()
+        self.terminate_exits = terminate_exits
+        self.exit = asyncio.Event()
+        self.terminate_calls = 0
+        self.kill_calls = 0
+        self.wait_calls = 0
+
+    async def wait(self):
+        self.wait_calls += 1
+        await self.exit.wait()
+        return self.returncode
+
+    def terminate(self):
+        self.terminate_calls += 1
+        if self.terminate_exits:
+            self.returncode = -15
+            self.exit.set()
+
+    def kill(self):
+        self.kill_calls += 1
+        self.returncode = -9
+        self.exit.set()
+
+
+@async_test
+async def test_async_render_cancellation_terminates_waits_and_is_repeatable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+):
+    workbook = tmp_path / "book.xlsx"
+    workbook.write_bytes(b"x")
+    monkeypatch.setattr(translator.shutil, "which", lambda _name: "/internal/soffice")
+    processes = []
+    created = asyncio.Event()
+
+    async def create(*_args, **_kwargs):
+        process = _FakeProcess()
+        processes.append(process)
+        created.set()
+        return process
+
+    monkeypatch.setattr(translator.asyncio, "create_subprocess_exec", create)
+    for mode in ("callback", "task"):
+        state = {"cancel": False}
+        created.clear()
+        operation = asyncio.create_task(translator.async_render_smoke_check(
+            workbook, cancelled=lambda: state["cancel"], timeout=10,
+        ))
+        await created.wait()
+        await asyncio.sleep(0)
+        if mode == "callback":
+            state["cancel"] = True
+        else:
+            operation.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await operation
+    assert len(processes) == 2
+    assert all(process.terminate_calls == 1 for process in processes)
+    assert all(process.kill_calls == 0 for process in processes)
+    assert all(process.wait_calls == 1 and process.returncode == -15 for process in processes)
+
+
+@async_test
+async def test_stop_process_kills_after_terminate_grace_timeout():
+    process = _FakeProcess(terminate_exits=False)
+    wait_task = asyncio.create_task(process.wait())
+    await translator._stop_process(process, wait_task, grace=0.001)
+    assert process.terminate_calls == 1
+    assert process.kill_calls == 1
+    assert process.wait_calls == 1
+    assert wait_task.done()
+
+
 @async_test
 async def test_progress_stage_order(engineering_book: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     events = []
-    monkeypatch.setattr(translator, "render_smoke_check", lambda *_args, **_kwargs: {"status": "warning"})
+    set_async_render(monkeypatch, {"status": "warning"})
     await translator.translate_engineering_excel(
         engineering_book, tmp_path / "progress.xlsx", services=FakeEngineeringServices(),
         progress=lambda stage, done, total: events.append((stage, done, total)),
@@ -342,7 +432,7 @@ async def test_shared_string_can_receive_context_specific_translations(
     def divergent(_call, items):
         return {key: ("译文甲" if key.endswith("!B1") else "译文乙") for key in items}
 
-    monkeypatch.setattr(translator, "render_smoke_check", lambda *_args, **_kwargs: {"status": "warning"})
+    set_async_render(monkeypatch, {"status": "warning"})
     output = tmp_path / "shared-out.xlsx"
     await translator.translate_engineering_excel(
         source, output, services=FakeEngineeringServices(divergent), batch_size=50,
@@ -378,40 +468,41 @@ async def test_cancel_after_generation_keeps_old_output_and_report(
         if stage == translator.STAGES[5] and done == total == 1:
             state["cancel"] = True
 
-    monkeypatch.setattr(translator, "render_smoke_check", lambda *_args: {"status": "ok", "pages": 1})
+    set_async_render(monkeypatch, {"status": "ok", "pages": 1})
+    services = FakeEngineeringServices()
     with pytest.raises(asyncio.CancelledError):
         await translator.translate_engineering_excel(
             engineering_book, output, report_path=report,
-            services=FakeEngineeringServices(), progress=progress,
+            services=services, progress=progress,
             cancelled=lambda: state["cancel"],
         )
     assert output.read_bytes() == b"old-output"
     assert report.read_bytes() == b"old-report"
+    assert services.observed == []
 
 
 @async_test
-async def test_cancel_during_threaded_render_keeps_old_artifacts_and_event_loop_ticks(
+async def test_cancel_during_async_render_keeps_old_artifacts_and_event_loop_ticks(
     engineering_book: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ):
     output, report = _existing_artifacts(tmp_path)
-    started = threading.Event()
-    release = threading.Event()
+    started = asyncio.Event()
+    release = asyncio.Event()
     state = {"cancel": False, "ticked": False}
 
-    def render(*_args):
+    async def render(*_args, **_kwargs):
         started.set()
-        release.wait(timeout=2)
+        await release.wait()
         return {"status": "ok", "pages": 1}
 
     async def ticker():
-        while not started.is_set():
-            await asyncio.sleep(0)
+        await started.wait()
         await asyncio.sleep(0.01)
         state["ticked"] = True
         state["cancel"] = True
         release.set()
 
-    monkeypatch.setattr(translator, "render_smoke_check", render)
+    monkeypatch.setattr(translator, "async_render_smoke_check", render)
     translation = asyncio.create_task(translator.translate_engineering_excel(
         engineering_book, output, report_path=report,
         services=FakeEngineeringServices(), cancelled=lambda: state["cancel"],
@@ -426,7 +517,7 @@ async def test_cancel_during_threaded_render_keeps_old_artifacts_and_event_loop_
 
 
 @async_test
-async def test_cancel_after_render_and_during_observation_keeps_old_artifacts(
+async def test_cancel_after_render_is_precommit_but_observation_is_postcommit(
     engineering_book: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ):
     for point in ("render", "observe"):
@@ -442,19 +533,26 @@ async def test_cancel_after_render_and_during_observation_keeps_old_artifacts(
                     await asyncio.sleep(0)
                 return await super().observe_terms(discipline, observations)
 
-        def render(*_args):
+        def render(*_args, **_kwargs):
             if point == "render":
                 state["cancel"] = True
             return {"status": "ok", "pages": 1}
 
-        monkeypatch.setattr(translator, "render_smoke_check", render)
-        with pytest.raises(asyncio.CancelledError):
-            await translator.translate_engineering_excel(
-                engineering_book, output, report_path=report,
-                services=Services(), cancelled=lambda: state["cancel"],
-            )
-        assert output.read_bytes() == b"old-output"
-        assert report.read_bytes() == b"old-report"
+        set_async_render(monkeypatch, callback=render)
+        operation = translator.translate_engineering_excel(
+            engineering_book, output, report_path=report,
+            services=Services(), cancelled=lambda: state["cancel"],
+        )
+        if point == "render":
+            with pytest.raises(asyncio.CancelledError):
+                await operation
+            assert output.read_bytes() == b"old-output"
+            assert report.read_bytes() == b"old-report"
+        else:
+            result = await operation
+            assert output.read_bytes() != b"old-output"
+            assert report.read_bytes() != b"old-report"
+            assert result.report["term_memory"]["status"] == "ok"
 
 
 @async_test
@@ -462,7 +560,8 @@ async def test_publish_failure_rolls_back_report_and_preserves_output(
     engineering_book: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ):
     output, report = _existing_artifacts(tmp_path)
-    monkeypatch.setattr(translator, "render_smoke_check", lambda *_args: {"status": "ok", "pages": 1})
+    set_async_render(monkeypatch, {"status": "ok", "pages": 1})
+    services = FakeEngineeringServices()
     original_replace = translator.os.replace
 
     def fail_output(source, destination):
@@ -473,10 +572,112 @@ async def test_publish_failure_rolls_back_report_and_preserves_output(
     monkeypatch.setattr(translator.os, "replace", fail_output)
     with pytest.raises(OSError, match="publish failure"):
         await translator.translate_engineering_excel(
-            engineering_book, output, report_path=report, services=FakeEngineeringServices(),
+            engineering_book, output, report_path=report, services=services,
         )
     assert output.read_bytes() == b"old-output"
     assert report.read_bytes() == b"old-report"
+    assert services.observed == []
+
+
+@async_test
+async def test_term_observation_runs_only_after_output_commit_and_failure_is_best_effort(
+    engineering_book: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+):
+    set_async_render(monkeypatch, {"status": "ok", "pages": 1})
+    for should_fail in (False, True):
+        output = tmp_path / f"committed-{should_fail}.xlsx"
+        report = tmp_path / f"committed-{should_fail}.json"
+        events = []
+
+        class Services(FakeEngineeringServices):
+            async def observe_terms(self, discipline, observations):
+                assert output.is_file() and report.is_file()
+                events.append("observed-after-commit")
+                if should_fail:
+                    raise RuntimeError("database secret must not escape")
+                return await super().observe_terms(discipline, observations)
+
+        result = await translator.translate_engineering_excel(
+            engineering_book, output, report_path=report, services=Services(),
+        )
+        assert events == ["observed-after-commit"]
+        assert output.is_file() and report.is_file()
+        assert result.report["term_memory"]["status"] == ("warning" if should_fail else "ok")
+        persisted = json.loads(report.read_text(encoding="utf-8"))
+        assert persisted["term_memory"]["status"] == "pending"
+
+
+@async_test
+async def test_repository_observation_is_absent_on_publish_failure_then_written_after_success(
+    engineering_book: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+):
+    engine = create_engine(
+        "sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool,
+    )
+    Base.metadata.create_all(engine)
+    factory = sessionmaker(engine, expire_on_commit=False)
+    repository = translator.DefaultEngineeringServices(
+        session_factory=factory, cfg={"use_mock": True}
+    )
+
+    class Services(FakeEngineeringServices):
+        memory_enabled = True
+        memory_write_enabled = True
+
+        async def observe_terms(self, discipline, observations):
+            return await repository.observe_terms(discipline, observations)
+
+    set_async_render(monkeypatch, {"status": "ok", "pages": 1})
+    original_replace = translator.os.replace
+    failed_output = tmp_path / "failed-publish.xlsx"
+
+    def fail_once(source, destination):
+        if Path(destination) == failed_output:
+            raise OSError("publish failed")
+        return original_replace(source, destination)
+
+    monkeypatch.setattr(translator.os, "replace", fail_once)
+    with pytest.raises(OSError):
+        await translator.translate_engineering_excel(
+            engineering_book, failed_output, services=Services(),
+        )
+    with factory.begin() as session:
+        assert lookup_terms(session, ["Maximum flow"], "仪表与自控") == []
+
+    monkeypatch.setattr(translator.os, "replace", original_replace)
+    await translator.translate_engineering_excel(
+        engineering_book, tmp_path / "successful-publish.xlsx", services=Services(),
+    )
+    with factory.begin() as session:
+        assert lookup_terms(session, ["Maximum flow"], "仪表与自控")[0].target == "最大流量"
+    engine.dispose()
+
+
+@async_test
+async def test_task_cancellation_after_commit_does_not_revoke_delivered_result(
+    engineering_book: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+):
+    output = tmp_path / "committed-before-cancel.xlsx"
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    class Services(FakeEngineeringServices):
+        async def observe_terms(self, discipline, observations):
+            assert output.is_file()
+            started.set()
+            await release.wait()
+            return await super().observe_terms(discipline, observations)
+
+    set_async_render(monkeypatch, {"status": "ok", "pages": 1})
+    operation = asyncio.create_task(translator.translate_engineering_excel(
+        engineering_book, output, services=Services(),
+    ))
+    await started.wait()
+    operation.cancel()
+    release.set()
+    result = await operation
+    assert output.is_file()
+    assert result.report["term_memory"]["status"] == "ok"
 
 
 @async_test
@@ -641,7 +842,7 @@ async def test_pipeline_reports_memory_disabled_for_default_service_without_db(
     monkeypatch.setattr(services, "plan_terms", terms)
     monkeypatch.setattr(services, "translate_batch", translated)
     monkeypatch.setattr(services, "locked_terms", lambda: {})
-    monkeypatch.setattr(translator, "render_smoke_check", lambda *_args, **_kwargs: {"status": "warning"})
+    set_async_render(monkeypatch, {"status": "warning"})
     result = await translator.translate_engineering_excel(
         engineering_book, tmp_path / "disabled.xlsx", services=services, max_retries=1,
     )
@@ -704,7 +905,8 @@ async def test_failure_detail_truncation_keeps_full_counts():
     profile = DomainProfile("化工工程", ("仪表与自控",), "仪表数据表", (), 0.9, (), "仪表")
     result = await translator._translate_items(
         items, FailedServices(), profile, TaskTermPlan.from_terms(()),
-        {}, lambda *_: None, lambda: False, batch_size=50, retries=1,
+        {}, {item.id: translator.protect_engineering_text(item.text) for item in items},
+        lambda *_: None, lambda: False, batch_size=50, retries=1,
     )
     _translations, failure_details, failure_count, translated_ids = result
     assert len(failure_details) == 2000
@@ -731,6 +933,49 @@ def test_engineering_term_matcher_uses_unicode_token_boundaries_and_symbols():
     assert found == {"IN", "fail closed", "P&ID"}
 
 
+def test_locked_terms_are_selected_by_protected_workbook_hits_before_limit():
+    item = translator.ExcelTextItem(
+        id="Sheet!A1#inline#source=x", sheet_name="Sheet", cell_ref="A1",
+        text="zzzz critical", shared_string_id=None, row_context=(), column_context=(),
+    )
+    def letters(index):
+        return chr(97 + index // 26) + chr(97 + index % 26)
+
+    locked = {f"alpha term {letters(index)}": f"译文{letters(index)}" for index in range(250)}
+    locked["zzzz critical"] = "关键译法"
+    protected = {item.id: translator.protect_engineering_text(item.text)}
+    assert translator._matched_locked_terms(locked, (item,), protected) == {
+        "zzzz critical": "关键译法"
+    }
+
+    overloaded = dict(locked, **{"omega overflow": "溢出"})
+    all_text = " ".join(overloaded)
+    all_item = replace(item, text=all_text)
+    with pytest.raises(ValueError, match="超过 250"):
+        translator._matched_locked_terms(
+            overloaded, (all_item,), {all_item.id: translator.protect_engineering_text(all_text)}
+        )
+
+
+def test_protected_hit_index_does_not_match_locked_fc_inside_engineering_tag():
+    term = TaskTerm("FC", "故障关闭", "control", 1.0, protected=True)
+    matcher = translator._TermMatcher((term,))
+    tagged = translator.ExcelTextItem(
+        id="Sheet!A1#inline#source=x", sheet_name="Sheet", cell_ref="A1",
+        text="Valve FC-101", shared_string_id=None, row_context=(), column_context=(),
+    )
+    protected = {tagged.id: translator.protect_engineering_text(tagged.text)}
+    assert matcher.index((tagged,), protected)[tagged.id] == ()
+
+    # If a caller deliberately marks standalone FC as translatable, the token
+    # matcher still handles it as an independent token rather than a substring.
+    standalone = replace(tagged, id="Sheet!A2#inline#source=y", cell_ref="A2", text="FC")
+    unprotected = {
+        standalone.id: translator.ProtectedText(original="FC", text="FC", tokens=())
+    }
+    assert matcher.index((standalone,), unprotected)[standalone.id] == (term,)
+
+
 def test_term_limits_are_deterministic_and_matcher_scans_once_per_cell():
     terms = tuple(
         TaskTerm(f"term {index}", f"术语{index}", "other", 0.9)
@@ -753,9 +998,6 @@ def test_term_limits_are_deterministic_and_matcher_scans_once_per_cell():
     assert matcher.scan_count == len(items)
 
     locked = {f"locked {index}": f"锁定{index}" for index in reversed(range(400))}
-    bounded = translator._bounded_locked_terms(locked)
-    assert len(bounded) == 250
-    assert list(bounded) == sorted(bounded, key=translator._normalise_phrase)
 
 
 def test_term_observation_reuses_inverted_hit_index_instead_of_rescanning_all_cells():
@@ -802,6 +1044,14 @@ def test_memory_candidate_sampling_includes_representative_tail_text():
     assert len(candidates) <= 500
     assert "RearUniqueTerm" in candidates
 
+    five_word_cells = [f"common words fill cell {letters}" for letters in (
+        chr(97 + index // 26) + chr(97 + index % 26) for index in range(99)
+    )]
+    five_word_cells.append("tail cell has Maximum flow")
+    phrase_candidates = translator._memory_lookup_candidates(five_word_cells)
+    assert len(phrase_candidates) <= 500
+    assert "Maximum flow" in phrase_candidates
+
 
 def test_low_confidence_details_are_truncated_but_count_is_complete():
     term = TaskTerm("Description", "说明", "other", 0.4, ambiguous=True)
@@ -846,7 +1096,7 @@ async def test_report_does_not_echo_model_controlled_cells_evidence_or_conflicts
                 TaskTerm(secret_cell, "恶意候选译文乙", "document", 0.8),
             ))
 
-    monkeypatch.setattr(translator, "render_smoke_check", lambda *_args: {"status": "ok", "pages": 1})
+    set_async_render(monkeypatch, {"status": "ok", "pages": 1})
     result = await translator.translate_engineering_excel(
         engineering_book, tmp_path / "safe-report.xlsx", services=MaliciousServices(),
     )

@@ -255,35 +255,32 @@ def _memory_lookup_candidates(texts: Iterable[str]) -> tuple[str, ...]:
             all_texts[(index * (len(all_texts) - 1)) // (_MAX_MEMORY_TEXTS - 1)]
             for index in range(_MAX_MEMORY_TEXTS)
         ]
-    per_text: list[list[str]] = []
+    tokenised: list[list[str]] = []
     for text in all_texts:
-        words = _WORD.findall(text)[:40]
-        local: list[str] = []
-        for width in range(1, min(_MAX_TERM_WORDS, len(words)) + 1):
-            for offset in range(0, len(words) - width + 1):
-                phrase = " ".join(words[offset:offset + width])
-                if phrase and len(phrase) <= _MAX_TERM_SOURCE:
-                    local.append(phrase)
-        per_text.append(local)
+        tokenised.append(_WORD.findall(text)[:40])
 
     candidates: list[str] = []
     seen: set[str] = set()
-    depth = 0
-    while len(candidates) < 500:
-        found = False
-        for local in per_text:
-            if depth < len(local):
-                found = True
-                phrase = local[depth]
-                key = _normalise_phrase(phrase)
-                if key not in seen:
-                    seen.add(key)
-                    candidates.append(phrase)
-                    if len(candidates) >= 500:
-                        return tuple(candidates)
-        if not found:
-            break
-        depth += 1
+    priority_widths = (2, 3, 4, 1, 5, 6, 7, 8)
+    for width in priority_widths:
+        offset = 0
+        while len(candidates) < 500:
+            found = False
+            for words in tokenised:
+                if width <= len(words) and offset + width <= len(words):
+                    found = True
+                    phrase = " ".join(words[offset:offset + width])
+                    if len(phrase) > _MAX_TERM_SOURCE:
+                        continue
+                    key = _normalise_phrase(phrase)
+                    if key not in seen:
+                        seen.add(key)
+                        candidates.append(phrase)
+                        if len(candidates) >= 500:
+                            return tuple(candidates)
+            if not found:
+                break
+            offset += 1
     return tuple(candidates)
 
 
@@ -398,22 +395,38 @@ class _TermMatcher:
                 end += 1
         return tuple(found)
 
-    def index(self, items: Iterable[ExcelTextItem]) -> dict[str, tuple[TaskTerm, ...]]:
-        return {item.id: self.find(item.text) for item in items}
+    def index(
+        self,
+        items: Iterable[ExcelTextItem],
+        protected_texts: Mapping[str, ProtectedText] | None = None,
+    ) -> dict[str, tuple[TaskTerm, ...]]:
+        return {
+            item.id: self.find(
+                protected_texts[item.id].text if protected_texts is not None else item.text
+            )
+            for item in items
+        }
 
 
-def _bounded_locked_terms(locked: Mapping[str, str]) -> dict[str, str]:
+def _matched_locked_terms(
+    locked: Mapping[str, str],
+    items: tuple[ExcelTextItem, ...],
+    protected_texts: Mapping[str, ProtectedText],
+) -> dict[str, str]:
     entries = sorted(
         ((str(source).strip(), str(target).strip()) for source, target in locked.items()),
         key=lambda item: (_normalise_phrase(item[0]), item[1]),
     )
-    return {
-        source: target for source, target in entries
-        if source and target
-    } if len(entries) <= _MAX_LOCKED_TERMS else {
-        source: target for source, target in entries[:_MAX_LOCKED_TERMS]
-        if source and target
-    }
+    terms = tuple(
+        TaskTerm(source, target, "locked", 1.0, protected=True)
+        for source, target in entries if source and target
+    )
+    matcher = _TermMatcher(terms)
+    hits = matcher.index(items, protected_texts)
+    matched = tuple(dict.fromkeys(term for values in hits.values() for term in values))
+    if len(matched) > _MAX_LOCKED_TERMS:
+        raise ValueError(f"当前工作簿命中锁定术语超过 {_MAX_LOCKED_TERMS} 条，无法安全翻译")
+    return {term.source: term.target for term in matched}
 
 
 def _contexts(items: Iterable[ExcelTextItem]) -> dict[str, dict[str, Any]]:
@@ -480,6 +493,7 @@ async def _translate_items(
     profile: DomainProfile,
     plan: TaskTermPlan,
     hit_index: Mapping[str, tuple[TaskTerm, ...]],
+    protected: Mapping[str, ProtectedText],
     progress: ProgressCb,
     cancelled: CancelledCb,
     *,
@@ -487,7 +501,6 @@ async def _translate_items(
     retries: int,
 ) -> tuple[dict[str, str], list[dict[str, str]], int, list[str]]:
     translations = {item.id: item.text for item in items}
-    protected = {item.id: protect_engineering_text(item.text) for item in items}
     candidates = [item for item in items if _ENGLISH.search(protected[item.id].text)]
     failures: dict[str, str] = {}
     translated_ids: list[str] = []
@@ -759,6 +772,28 @@ def _publish_artifacts(
         raise
 
 
+async def _observe_after_commit(
+    services: EngineeringServices,
+    discipline: str,
+    observations: list[dict[str, Any]],
+) -> str:
+    """Best-effort post-commit observation; cancellation no longer revokes delivery."""
+    task = asyncio.create_task(services.observe_terms(discipline, observations))
+    try:
+        await asyncio.shield(task)
+    except asyncio.CancelledError:
+        current = asyncio.current_task()
+        if current is not None and hasattr(current, "uncancel"):
+            current.uncancel()
+        try:
+            await asyncio.shield(task)
+        except BaseException:
+            return "warning"
+    except Exception:
+        return "warning"
+    return "ok"
+
+
 def render_smoke_check(path: Path, soffice: str = "soffice", timeout: int = 180) -> dict:
     """Render with an isolated LibreOffice profile; every render failure is a warning."""
     binary = shutil.which(soffice)
@@ -788,6 +823,119 @@ def render_smoke_check(path: Path, soffice: str = "soffice", timeout: int = 180)
             return {"status": "warning", "reason": "LibreOffice渲染超时或无法启动"}
         pdf = output / f"{path.stem}.pdf"
         if completed.returncode != 0 or not pdf.is_file() or pdf.stat().st_size == 0:
+            return {"status": "warning", "reason": "LibreOffice无法导出文件"}
+        try:
+            import fitz
+
+            with fitz.open(pdf) as rendered:
+                pages = rendered.page_count
+        except Exception:
+            return {"status": "warning", "reason": "LibreOffice导出的PDF无法验证"}
+        return {"status": "ok", "pages": pages} if pages else {
+            "status": "warning", "reason": "LibreOffice导出的PDF页数为零", "pages": 0,
+        }
+
+
+async def _read_bounded_stream(stream: Any, limit: int = 64 * 1024) -> bytes:
+    if stream is None:
+        return b""
+    kept = bytearray()
+    while True:
+        chunk = await stream.read(8192)
+        if not chunk:
+            break
+        if len(kept) < limit:
+            kept.extend(chunk[: limit - len(kept)])
+    return bytes(kept)
+
+
+async def _stop_process(process: Any, wait_task: asyncio.Task, grace: float = 2.0) -> None:
+    if process.returncode is not None:
+        await asyncio.shield(wait_task)
+        return
+    try:
+        process.terminate()
+    except ProcessLookupError:
+        pass
+    try:
+        await asyncio.wait_for(asyncio.shield(wait_task), timeout=grace)
+        return
+    except asyncio.TimeoutError:
+        pass
+    if process.returncode is None:
+        try:
+            process.kill()
+        except ProcessLookupError:
+            pass
+    await asyncio.shield(wait_task)
+
+
+async def async_render_smoke_check(
+    path: Path,
+    soffice: str = "soffice",
+    timeout: float = 180,
+    cancelled: CancelledCb | None = None,
+) -> dict:
+    """Cancellable LibreOffice render used by the async translation pipeline."""
+    cancelled = cancelled or (lambda: False)
+    binary = shutil.which(soffice)
+    if binary is None:
+        return {"status": "warning", "reason": "服务器未安装LibreOffice"}
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        profile = root / "profile"
+        output = root / "output"
+        profile.mkdir()
+        output.mkdir()
+        command = [
+            binary,
+            "--headless",
+            f"-env:UserInstallation={profile.as_uri()}",
+            "--convert-to",
+            "pdf",
+            "--outdir",
+            str(output),
+            str(path),
+        ]
+        try:
+            process = await asyncio.create_subprocess_exec(
+                *command,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+        except OSError:
+            return {"status": "warning", "reason": "LibreOffice无法启动"}
+
+        wait_task = asyncio.create_task(process.wait())
+        stdout_task = asyncio.create_task(_read_bounded_stream(process.stdout))
+        stderr_task = asyncio.create_task(_read_bounded_stream(process.stderr))
+        deadline = asyncio.get_running_loop().time() + max(0.01, timeout)
+        timed_out = False
+        try:
+            while not wait_task.done():
+                if cancelled():
+                    raise asyncio.CancelledError("LibreOffice版式检查已取消")
+                remaining = deadline - asyncio.get_running_loop().time()
+                if remaining <= 0:
+                    timed_out = True
+                    break
+                try:
+                    await asyncio.wait_for(asyncio.shield(wait_task), min(0.1, remaining))
+                except asyncio.TimeoutError:
+                    continue
+            if timed_out:
+                await _stop_process(process, wait_task)
+                return {"status": "warning", "reason": "LibreOffice渲染超时"}
+        except asyncio.CancelledError:
+            await _stop_process(process, wait_task)
+            raise
+        finally:
+            if wait_task.done():
+                await asyncio.gather(stdout_task, stderr_task, return_exceptions=True)
+
+        await asyncio.gather(stdout_task, stderr_task, return_exceptions=True)
+        pdf = output / f"{path.stem}.pdf"
+        if process.returncode != 0 or not pdf.is_file() or pdf.stat().st_size == 0:
             return {"status": "warning", "reason": "LibreOffice无法导出文件"}
         try:
             import fitz
@@ -844,19 +992,20 @@ async def translate_engineering_excel(
     _cancel(cancelled)
     _progress(progress, STAGES[2], 0, 1)
     texts = tuple(dict.fromkeys(item.text for item in items))
-    locked = _bounded_locked_terms(dict(services.locked_terms()))
+    protected_texts = {item.id: protect_engineering_text(item.text) for item in items}
+    locked = _matched_locked_terms(dict(services.locked_terms()), items, protected_texts)
     memories = tuple(services.memory_terms(profile, texts))
     plan = await services.plan_terms(texts, profile, locked, memories)
     if not isinstance(plan, TaskTermPlan):
         raise ValueError("术语规划服务必须返回 TaskTermPlan")
     active_terms = _select_active_terms(plan)
     matcher = _TermMatcher(active_terms)
-    hit_index = matcher.index(items)
+    hit_index = matcher.index(items, protected_texts)
     _progress(progress, STAGES[2], 1, 1)
 
     _cancel(cancelled)
     translations, failures, failed_count, translated_ids = await _translate_items(
-        items, services, profile, plan, hit_index, progress, cancelled,
+        items, services, profile, plan, hit_index, protected_texts, progress, cancelled,
         batch_size=batch_size, retries=retries,
     )
 
@@ -894,7 +1043,9 @@ async def translate_engineering_excel(
 
         _cancel(cancelled)
         _progress(progress, STAGES[6], 0, 1)
-        render = await asyncio.to_thread(render_smoke_check, staging_path, soffice)
+        render = await async_render_smoke_check(
+            staging_path, soffice=soffice, cancelled=cancelled
+        )
         _cancel(cancelled)
         _progress(progress, STAGES[6], 1, 1)
 
@@ -910,16 +1061,7 @@ async def translate_engineering_excel(
         elif not memory_write_enabled:
             memory_status = "readonly"
         elif observations:
-            discipline = profile.disciplines[0]
-            try:
-                await services.observe_terms(discipline, observations)
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                memory_status = "warning"
-            else:
-                memory_status = "ok"
-            _cancel(cancelled)
+            memory_status = "pending"
         else:
             memory_status = "skipped"
 
@@ -962,6 +1104,13 @@ async def translate_engineering_excel(
         )
         staging_report = None
         staging_path = None
+        # The output replacement above is the commit point. From here onward a
+        # cancellation request cannot turn a successfully delivered task into a
+        # failure. Term memory is strictly best-effort and only sees committed work.
+        if observations and memory_write_enabled:
+            report["term_memory"]["status"] = await _observe_after_commit(
+                services, profile.disciplines[0], observations
+            )
         return EngineeringExcelResult(output_path, report_file, report)
     finally:
         _best_effort_unlink(staging_path)
@@ -974,6 +1123,7 @@ __all__ = [
     "EngineeringExcelResult",
     "EngineeringServices",
     "STAGES",
+    "async_render_smoke_check",
     "render_smoke_check",
     "translate_engineering_excel",
 ]
