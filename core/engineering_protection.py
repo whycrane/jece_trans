@@ -1,0 +1,169 @@
+"""Deterministic protection for non-translatable engineering text fragments."""
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+from typing import Iterable
+
+
+Token = tuple[str, str]
+_PLACEHOLDER_RE = re.compile(r"\{\{P\d{4,}\}\}")
+
+
+@dataclass(frozen=True)
+class ProtectedText:
+    """Source text and its ordered, immutable placeholder mapping."""
+
+    original: str
+    text: str
+    tokens: tuple[Token, ...]
+
+
+@dataclass(frozen=True)
+class _Candidate:
+    start: int
+    end: int
+    priority: int
+
+
+_URL = re.compile(r"(?i)\b(?:https?://|www\.)[^\s<>\"{}]+")
+_STANDARD = re.compile(
+    r"(?<!\w)(?:"
+    r"(?:ASME|ASTM)\s+[A-Z]?\d+(?:\.\d+)*(?:\s+(?:GR\.?\s*)?[A-Z][A-Z0-9.-]*)?"
+    r"|API\s+\d+[A-Z]?(?:\s+[A-Z]\d+)?"
+    r"|(?:ISO|IEC)\s+\d+(?::\d{4})?"
+    r"|(?:GB|HG|SH)(?:/T)?\s+\d+(?:\.\d+)*(?:-\d{4})?"
+    r")(?=$|[^\w])"
+)
+_PID_NUMBER = re.compile(
+    r"(?<!\w)P&ID(?:\s+(?:NO\.?\s*)?[A-Z0-9][A-Z0-9._/-]*)?",
+)
+_DOCUMENT_NUMBER = re.compile(
+    r"(?<![A-Za-z0-9])(?=[A-Z0-9.-]*\d)(?:[A-Z][A-Z0-9]*-){2,}"
+    r"[A-Z0-9](?:[A-Z0-9.-]*[A-Z0-9])?(?![A-Za-z0-9])"
+)
+_TAG = re.compile(
+    r"(?<![A-Za-z0-9])(?:[A-Z]{1,5}(?:/[A-Z]{1,5})*)-\d{1,6}[A-Z]?(?:/[A-Z])?(?![A-Za-z0-9])"
+)
+
+_UNIT = (
+    r"(?:kgf/cm(?:2|²)G?|(?:N?m(?:3|³)|kg|g|t)/(?:h|min|s)|"
+    r"MPaG|MPa|kPaG|kPa|PaG|Pa|bar(?:g|a)?|barg|bara|"
+    r"degC|°C|°F|K|mm|cm|km|m|kg|g|t|L/min|rpm|Hz|kW|MW)"
+)
+_NUMBER = r"[-+]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?"
+_VALUE_WITH_UNIT = re.compile(
+    rf"(?<![\w.]){_NUMBER}(?:\s*(?:-|–|—|~|to)\s*{_NUMBER})?\s*{_UNIT}(?!\w)"
+)
+_UNIT_ONLY = re.compile(rf"(?<!\w){_UNIT}(?!\w)")
+_DATE = re.compile(
+    r"(?<![\w.])(?:\d{4}[-/.]\d{1,2}[-/.]\d{1,2}|\d{1,2}[-/.]\d{1,2}[-/.]\d{2,4})(?![\w.])"
+)
+_NUMERIC_VALUE = re.compile(
+    rf"(?<![\w.]){_NUMBER}(?:\s*(?:-|–|—|~|to)\s*{_NUMBER})?%?(?![\w.])"
+)
+_MATERIAL = re.compile(
+    r"(?<!\w)(?:SS\d{3,4}[A-Z]?|A\d{3}[A-Z]?|316L|304L|CS|SS|PVC|PTFE|FRP|HDPE)(?!\w)"
+)
+_CHEMICAL = re.compile(
+    r"(?<![A-Za-z0-9])(?:O2|N2|H2|Cl2|"
+    r"(?=[A-Za-z0-9]*[a-z0-9])(?:[A-Z][a-z]?\d*){2,})(?![A-Za-z0-9])"
+)
+_ABBREVIATION = re.compile(
+    r"(?<!\w)(?:DCS|SIS|ESD|PLC|HMI|TSO|FC|FO|NO|NC|LO|LC)(?!\w)"
+)
+
+# Earlier entries are higher priority. Length breaks ties within a class.
+_PATTERNS: tuple[tuple[int, re.Pattern[str]], ...] = (
+    (120, _PLACEHOLDER_RE),
+    (115, _URL),
+    (110, _STANDARD),
+    (108, _PID_NUMBER),
+    (105, _DOCUMENT_NUMBER),
+    (100, _TAG),
+    (90, _VALUE_WITH_UNIT),
+    (85, _DATE),
+    (80, _MATERIAL),
+    (78, _CHEMICAL),
+    (75, _UNIT_ONLY),
+    (70, _NUMERIC_VALUE),
+    (60, _ABBREVIATION),
+)
+
+
+def _candidate_spans(text: str) -> list[_Candidate]:
+    candidates: list[_Candidate] = []
+    for priority, pattern in _PATTERNS:
+        for match in pattern.finditer(text):
+            end = match.end()
+            if pattern is _URL:
+                # Sentence punctuation is not part of a URL in engineering prose.
+                while end > match.start() and text[end - 1] in ".,;:!?)]":
+                    end -= 1
+            if end > match.start():
+                candidates.append(_Candidate(match.start(), end, priority))
+    return candidates
+
+
+def _select_spans(text: str) -> list[_Candidate]:
+    selected: list[_Candidate] = []
+    for candidate in sorted(
+        _candidate_spans(text),
+        key=lambda item: (-item.priority, -(item.end - item.start), item.start),
+    ):
+        if all(
+            candidate.end <= existing.start or candidate.start >= existing.end
+            for existing in selected
+        ):
+            selected.append(candidate)
+    return sorted(selected, key=lambda item: item.start)
+
+
+def protect_engineering_text(text: str) -> ProtectedText:
+    """Replace engineering identifiers with stable placeholders in source order."""
+
+    original = text or ""
+    spans = _select_spans(original)
+    if not spans:
+        return ProtectedText(original=original, text=original, tokens=())
+
+    chunks: list[str] = []
+    tokens: list[Token] = []
+    cursor = 0
+    for index, span in enumerate(spans, start=1):
+        placeholder = f"{{{{P{index:04d}}}}}"
+        value = original[span.start : span.end]
+        chunks.extend((original[cursor : span.start], placeholder))
+        tokens.append((placeholder, value))
+        cursor = span.end
+    chunks.append(original[cursor:])
+    return ProtectedText(original=original, text="".join(chunks), tokens=tuple(tokens))
+
+
+def _placeholder_sequence(text: str) -> tuple[str, ...]:
+    return tuple(_PLACEHOLDER_RE.findall(text or ""))
+
+
+def _expected_placeholders(tokens: Iterable[Token]) -> tuple[str, ...]:
+    return tuple(placeholder for placeholder, _ in tokens)
+
+
+def validate_placeholders(protected: ProtectedText, translated: str) -> bool:
+    """Return whether placeholders are unchanged in set, count, and order."""
+
+    return _placeholder_sequence(translated) == _expected_placeholders(protected.tokens)
+
+
+def restore_engineering_text(translated: str, tokens: tuple[Token, ...]) -> str:
+    """Restore protected spans, rejecting any altered placeholder sequence."""
+
+    expected = _expected_placeholders(tokens)
+    actual = _placeholder_sequence(translated)
+    if actual != expected:
+        raise ValueError(
+            "Invalid engineering placeholder sequence: "
+            f"expected {expected!r}, received {actual!r}"
+        )
+
+    replacements = dict(tokens)
+    return _PLACEHOLDER_RE.sub(lambda match: replacements[match.group(0)], translated or "")
