@@ -44,12 +44,15 @@ def _cancel(callback: CancelledCb) -> None:
         raise asyncio.CancelledError("DOCX 翻译已取消")
 
 
-async def _package_io(function: Any, *args: Any, **kwargs: Any) -> Any:
+async def _package_io(function: Any, *args: Any, business_cancelled: CancelledCb | None = None, **kwargs: Any) -> Any:
     """Run blocking OPC work off-loop and never leave a writer behind."""
     stop = threading.Event()
-    task = asyncio.create_task(asyncio.to_thread(function, *args, cancelled=stop.is_set, **kwargs))
+    combined = lambda: stop.is_set() or bool(business_cancelled and business_cancelled())
+    task = asyncio.create_task(asyncio.to_thread(function, *args, cancelled=combined, **kwargs))
     try:
         return await asyncio.shield(task)
+    except InterruptedError:
+        raise asyncio.CancelledError("DOCX 包处理已取消")
     except asyncio.CancelledError:
         # The package functions publish only after validation. Awaiting the
         # worker prevents staging cleanup racing a still-running thread.
@@ -198,7 +201,7 @@ async def translate_layout_docx(
     retries = max(1, max_retries if max_retries is not None else settings.max_retries)
     batch_size = max(1, batch_size if batch_size is not None else settings.excel_batch_size)
     _cancel(cancelled); progress(STAGES[0], 0, 1)
-    scan = await _package_io(scan_docx, source_path); items = scan.items; progress(STAGES[0], 1, 1)
+    scan = await _package_io(scan_docx, source_path, business_cancelled=cancelled); items = scan.items; progress(STAGES[0], 1, 1)
     _cancel(cancelled); progress(STAGES[1], 0, 1)
     profile = await services.detect_domain(_samples(source_path, items))
     if not isinstance(profile, DomainProfile): raise ValueError("专业场景识别服务必须返回 DomainProfile")
@@ -252,6 +255,7 @@ async def translate_layout_docx(
         _cancel(cancelled); progress(STAGES[5], 0, 1)
         after = await _package_io(
             patch_docx, source_path, staged_output, translations, scan=scan
+            , business_cancelled=cancelled
         )
         if scan.snapshot != after: raise ValueError("DOCX 结构校验失败")
         progress(STAGES[5], 1, 1)
@@ -261,13 +265,22 @@ async def translate_layout_docx(
         else:
             render = await async_render_smoke_check(staged_output, soffice=soffice, cancelled=cancelled)
         _cancel(cancelled); progress(STAGES[6], 1, 1)
+        success_paragraphs = {(item.part, item.paragraph_index) for item in items if item.id in succeeded_set}
+        failed_paragraphs = {(item.part, item.paragraph_index) for item in items if item.id not in succeeded_set}
+        skipped_paragraphs = set(scan.skipped_paragraph_keys)
+        all_keys = success_paragraphs | failed_paragraphs | skipped_paragraphs
+        partial_keys = {key for key in all_keys if sum(key in group for group in (success_paragraphs, failed_paragraphs, skipped_paragraphs)) > 1}
+        translated_only = success_paragraphs - partial_keys
+        failed_only = failed_paragraphs - partial_keys
+        skipped_only = skipped_paragraphs - partial_keys
         report: dict[str, Any] = {
             "domain": _domain_report(profile, items),
             "total_visible_paragraphs": scan.total_visible_paragraphs,
             "translatable_segments": len(items),
-            "translated_paragraphs": len(succeeded_set), "failed_paragraphs": failed_count,
+            "translated_paragraphs": len(translated_only), "failed_paragraphs": len(failed_only),
             "translated_segments": len(succeeded_set), "failed_segments": failed_count,
-            "skipped_paragraphs": scan.skipped_visible_paragraphs,
+            "skipped_paragraphs": len(skipped_only),
+            "paragraph_outcomes": {"translated_only": len(translated_only), "partial": len(partial_keys), "failed_only": len(failed_only), "skipped_only": len(skipped_only)},
             "skipped_reasons": {key: value for key, value in scan.skipped_reasons},
             "failures": failures, "english_residual_paragraphs": residual[:_MAX_REPORT_IDS],
             "english_residual_paragraph_count": len(residual),

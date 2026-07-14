@@ -139,6 +139,10 @@ def test_scan_notes_and_skips_fields_hidden_and_deleted(layout_docx: Path, tmp_p
     hidden = ET.Element(f"{{{W}}}p"); run = ET.SubElement(hidden, f"{{{W}}}r"); rpr = ET.SubElement(run, f"{{{W}}}rPr"); ET.SubElement(rpr, f"{{{W}}}vanish"); ET.SubElement(run, f"{{{W}}}t").text = "Hidden English"
     deleted = ET.Element(f"{{{W}}}p"); deletion = ET.SubElement(deleted, f"{{{W}}}del"); run = ET.SubElement(deletion, f"{{{W}}}r"); ET.SubElement(run, f"{{{W}}}t").text = "Deleted English"
     for paragraph in (field, hidden, deleted): body.insert(len(body) - 1, paragraph)
+    refs = ET.Element(f"{{{W}}}p"); ref_run = ET.SubElement(refs, f"{{{W}}}r")
+    ET.SubElement(ref_run, f"{{{W}}}footnoteReference").set(f"{{{W}}}id", "1")
+    ET.SubElement(ref_run, f"{{{W}}}endnoteReference").set(f"{{{W}}}id", "1")
+    body.insert(len(body) - 1, refs)
     patched_entries = []
     for info, data in entries:
         if info.filename == "word/document.xml":

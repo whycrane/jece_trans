@@ -82,6 +82,7 @@ class DocxScan:
     skipped_visible_paragraphs: int
     total_visible_paragraphs: int = 0
     skipped_reasons: tuple[tuple[str, int], ...] = ()
+    skipped_paragraph_keys: tuple[tuple[str, int], ...] = ()
 
 
 def _lname(tag: object) -> str:
@@ -308,21 +309,33 @@ def _is_translatable(text: str) -> bool:
 def _paragraph_segments(paragraph: ET._Element) -> tuple[tuple[ET._Element, ...], ...]:
     groups: list[list[ET._Element]] = []
     last_owner: object = object()
+    ordered = list(paragraph.iter())
+    positions = {id(node): index for index, node in enumerate(ordered)}
+    previous: ET._Element | None = None
+    boundaries = {"tab", "br", "cr", "drawing", "pict", "object", "sym", "fldChar", "instrText"}
     for node in _text_nodes(paragraph):
         owner: object = "normal"
         for parent in node.iterancestors():
             if parent is paragraph: break
-            if _lname(parent.tag) in {"hyperlink", "ins", "sdtContent"}:
+            if _lname(parent.tag) in {"hyperlink", "ins", "moveTo", "sdtContent"}:
                 owner = parent; break
-        if owner is not last_owner:
+        separated = False
+        if previous is not None:
+            between = ordered[positions[id(previous)] + 1:positions[id(node)]]
+            separated = any(_lname(value.tag) in boundaries or (_lname(value.tag) == "t" and _is_bound_sdt(value, paragraph)) for value in between)
+        if owner is not last_owner or separated:
             groups.append([]); last_owner = owner
         groups[-1].append(node)
+        previous = node
     return tuple(tuple(group) for group in groups)
 
 
-def _story_items(part: str, root: ET._Element) -> tuple[DocxTextItem, ...]:
+def _story_items(part: str, root: ET._Element, allowed_note_ids: set[str] | None = None) -> tuple[DocxTextItem, ...]:
     raw: list[tuple[int, int, str, bool, int]] = []
     for index, paragraph in enumerate(root.iter(f"{{{W}}}p")):
+        if allowed_note_ids is not None:
+            note = next((parent for parent in paragraph.iterancestors() if _lname(parent.tag) in {"footnote", "endnote"}), None)
+            if note is None or note.get(f"{{{W}}}id", "") not in allowed_note_ids: continue
         for segment, nodes in enumerate(_paragraph_segments(paragraph)):
             text = "".join(node.text or "" for node in nodes)
             if _is_translatable(text):
@@ -368,6 +381,8 @@ def _snapshot(
             # by their current language. Hidden/deleted/field-result text is
             # absent from ``_text_nodes`` and remains fingerprinted below.
             mutable.update(nodes)
+        for alternate in (node for node in root.iter() if _lname(node.tag) == "AlternateContent"):
+            mutable.update(alternate.iter(f"{{{W}}}t"))
         values = tuple(
             (node.text or "", node.get(XML_SPACE, ""))
             for node in root.iter(f"{{{W}}}t") if node not in mutable
@@ -444,28 +459,45 @@ def scan_docx(path: str | os.PathLike[str], *, cancelled: CancelledCb | None = N
         if not valid_main_content_type:
             raise ValueError("DOCX 主文档内容类型无效")
         allowed = {"word/document.xml"}
+        document_root = roots["word/document.xml"]
+        story_rel_ids = {
+            node.get(f"{{{R}}}id") for node in document_root.iter()
+            if _lname(node.tag) in {"headerReference", "footerReference"}
+        }
+        footnote_ids = {node.get(f"{{{W}}}id", "") for node in document_root.iter(f"{{{W}}}footnoteReference")}
+        endnote_ids = {node.get(f"{{{W}}}id", "") for node in document_root.iter(f"{{{W}}}endnoteReference")}
         document_rels = relationship_roots.get("word/_rels/document.xml.rels")
         if document_rels is not None:
             for rel in document_rels:
                 if rel.get("TargetMode", "").casefold() == "external": continue
                 kind = rel.get("Type", "").rstrip("/").rsplit("/", 1)[-1]
-                if kind in {"header", "footer", "footnotes", "endnotes"}:
+                referenced = (
+                    kind in {"header", "footer"} and rel.get("Id") in story_rel_ids
+                    or kind == "footnotes" and bool(footnote_ids)
+                    or kind == "endnotes" and bool(endnote_ids)
+                )
+                if referenced:
                     target = posixpath.normpath(posixpath.join("word", rel.get("Target", "")))
                     if target in roots: allowed.add(target)
         roots = {name: root for name, root in roots.items() if name in allowed}
         reasons: dict[str, int] = {}
+        skipped_keys: set[tuple[str, int]] = set()
         total_visible = 0
         for name, root in roots.items():
-            items.extend(_story_items(name, root))
+            note_ids = footnote_ids if name.endswith("footnotes.xml") else endnote_ids if name.endswith("endnotes.xml") else None
+            items.extend(_story_items(name, root, note_ids))
+            item_paragraph_keys = {(item.part, item.paragraph_index) for item in items}
             for paragraph_index, paragraph in enumerate(root.iter(f"{{{W}}}p")):
+                _cancelled(cancelled)
                 visible = [node for node in paragraph.iter(f"{{{W}}}t") if _nearest_paragraph(node) is paragraph and not _is_hidden_or_deleted(node, paragraph)]
                 if not visible: continue
                 total_visible += 1
                 if any(_is_bound_sdt(node, paragraph) for node in visible):
-                    skipped_visible += 1; reasons["data_binding"] = reasons.get("data_binding", 0) + 1
-                elif not any(item.part == name and item.paragraph_index == paragraph_index for item in items):
-                    skipped_visible += 1; reasons["non_translatable_or_field"] = reasons.get("non_translatable_or_field", 0) + 1
-        return DocxScan(tuple(items), _snapshot(tuple(info.filename for info in infos), digests, roots, relationship_roots), skipped_visible, total_visible, tuple(sorted(reasons.items())))
+                    skipped_keys.add((name, paragraph_index)); reasons["data_binding"] = reasons.get("data_binding", 0) + 1
+                elif (name, paragraph_index) not in item_paragraph_keys:
+                    skipped_keys.add((name, paragraph_index)); reasons["non_translatable_or_field"] = reasons.get("non_translatable_or_field", 0) + 1
+        skipped_visible = len(skipped_keys)
+        return DocxScan(tuple(items), _snapshot(tuple(info.filename for info in infos), digests, roots, relationship_roots), skipped_visible, total_visible, tuple(sorted(reasons.items())), tuple(sorted(skipped_keys)))
     finally:
         archive.close()
 
@@ -477,6 +509,19 @@ def docx_snapshot(path: str | os.PathLike[str]) -> DocxSnapshot:
 def _serialize(root: ET._Element) -> bytes:
     info = root.getroottree().docinfo
     return ET.tostring(root, encoding=info.encoding or "UTF-8", xml_declaration=True, standalone=info.standalone if info.standalone in (True, False) else None)
+
+
+def _sync_alternate_equivalent(node: ET._Element, source: str, value: str) -> None:
+    branch = next((parent for parent in node.iterancestors() if _lname(parent.tag) in {"Choice", "Fallback"}), None)
+    if branch is None or branch.getparent() is None or _lname(branch.getparent().tag) != "AlternateContent": return
+    for sibling in branch.getparent():
+        if sibling is branch: continue
+        nodes = list(sibling.iter(f"{{{W}}}t"))
+        if nodes and "".join(item.text or "" for item in nodes) == source:
+            nodes[0].text = value
+            if value[:1].isspace() or value[-1:].isspace(): nodes[0].set(XML_SPACE, "preserve")
+            else: nodes[0].attrib.pop(XML_SPACE, None)
+            for extra in nodes[1:]: extra.text = None; extra.attrib.pop(XML_SPACE, None)
 
 
 def patch_docx(source: str | os.PathLike[str], output: str | os.PathLike[str], translations: Mapping[str, str], *, scan: DocxScan | None = None, cancelled: CancelledCb | None = None) -> DocxSnapshot:
@@ -492,6 +537,12 @@ def patch_docx(source: str | os.PathLike[str], output: str | os.PathLike[str], t
     output_path.parent.mkdir(parents=True, exist_ok=True)
     temp: Path | None = None
     archive, infos = _open_checked(source_path)
+    xml_total = 0
+    for info in infos:
+        if info.filename.endswith((".xml", ".rels")):
+            if info.file_size > _MAX_XML: archive.close(); raise ValueError("DOCX XML 部件超过安全上限")
+            xml_total += info.file_size
+            if xml_total > _MAX_XML_TOTAL: archive.close(); raise ValueError("DOCX XML 总大小超过安全上限")
     by_part: dict[str, list[DocxTextItem]] = {}
     for item in scan.items: by_part.setdefault(item.part, []).append(item)
     try:
@@ -502,10 +553,11 @@ def patch_docx(source: str | os.PathLike[str], output: str | os.PathLike[str], t
             for info in infos:
                 _cancelled(cancelled)
                 if info.filename in by_part:
-                    data, _ = _read_member(archive, info, cancelled=cancelled)
+                    data, _ = _read_member(archive, info, limit=_MAX_XML, cancelled=cancelled)
                     root = _parse(data, info.filename)
                     paragraphs = list(root.iter(f"{{{W}}}p"))
                     for item in by_part[info.filename]:
+                        _cancelled(cancelled)
                         if item.paragraph_index >= len(paragraphs): raise ValueError("DOCX 源文结构已变化")
                         paragraph = paragraphs[item.paragraph_index]
                         segments = _paragraph_segments(paragraph)
@@ -516,6 +568,7 @@ def patch_docx(source: str | os.PathLike[str], output: str | os.PathLike[str], t
                             raise ValueError("DOCX 源文已变化，拒绝回填")
                         if not nodes: raise ValueError("DOCX 源文结构已变化")
                         value = translations[item.id]
+                        _sync_alternate_equivalent(nodes[0], current, value)
                         nodes[0].text = value
                         if value[:1].isspace() or value[-1:].isspace(): nodes[0].set(XML_SPACE, "preserve")
                         else: nodes[0].attrib.pop(XML_SPACE, None)
