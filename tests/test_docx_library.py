@@ -156,6 +156,49 @@ def test_docx_upload_worker_owner_download_and_no_ir(db_session, library_env, mo
     assert db_session.scalar(select(AuditEvent).where(AuditEvent.action == "translation_download")).actor_id == library_env.alice.id
 
 
+def test_worker_recovers_when_success_commit_raises_after_commit(
+    db_session, library_env, monkeypatch,
+):
+    client = _client(db_session, library_env.alice)
+    document_id = _upload(client).json()["document_id"]
+    created = client.post(f"/api/documents/{document_id}/translations").json()
+    monkeypatch.setattr(worker, "translate_layout_docx", _fake_translate)
+
+    raised = False
+
+    def committed_then_raised(session):
+        nonlocal raised
+        completed = any(
+            isinstance(item, TaskRecord) and item.id == created["task_id"]
+            and item.status == "done"
+            for item in session.identity_map.values()
+        )
+        if completed and not raised:
+            raised = True
+            raise RuntimeError("connection lost after commit")
+
+    event.listen(Session, "after_commit", committed_then_raised)
+    try:
+        asyncio.run(worker.run_document_task_async(created["task_id"]))
+    finally:
+        event.remove(Session, "after_commit", committed_then_raised)
+
+    assert raised
+    with library_env.factory() as verification:
+        version = verification.get(TranslationVersion, created["version"]["id"])
+        task = verification.get(TaskRecord, created["task_id"])
+        output = Path(version.output_path)
+        assert output.is_file()
+        assert version.status == task.status == "done"
+        assert task.result["output_path"] == str(output)
+        references = verification.scalars(select(StorageReference).where(
+            StorageReference.owner_id.in_([version.id, task.id])
+        )).all()
+        assert {(item.owner_type, item.role) for item in references} >= {
+            ("version", "output_path"), ("task", "output_path"),
+        }
+
+
 def test_docx_share_download_revoke_and_guessed_ids_are_404(db_session, library_env):
     owner = _client(db_session, library_env.alice)
     document_id = _upload(owner).json()["document_id"]
@@ -549,6 +592,61 @@ def test_pdf_error_is_redacted_and_done_version_repairs_running_task(db_session,
     asyncio.run(worker.run_document_task_async(task.id)); db_session.expire_all()
     repaired = db_session.get(TaskRecord, task.id)
     assert repaired.status == "done" and repaired.stage == "完成" and not repaired.error
+
+
+@pytest.mark.parametrize("rq_state", ["finished", "missing"])
+def test_reconcile_repairs_task_from_done_version_before_rq_state(
+    db_session, library_env, monkeypatch, rq_state,
+):
+    client = _client(db_session, library_env.alice)
+    document_id = _upload(client).json()["document_id"]
+    document = db_session.get(UserDocument, document_id)
+    output = library_env.outputs / "documents" / document.asset_id / "reconciled" / "translated.docx"
+    output.parent.mkdir(parents=True)
+    output.write_bytes(_docx_bytes("中文"))
+    version = TranslationVersion(
+        id=f"version-{rq_state}", asset_id=document.asset_id,
+        created_by_id=library_env.alice.id, signature=("8" if rq_state == "finished" else "9") * 64,
+        status="done", output_path=str(output), stats={"translated_segments": 1},
+    )
+    task = TaskRecord(
+        id=f"task-{rq_state}", kind="document_translation",
+        user_id=library_env.alice.id, document_id=document_id,
+        version_id=version.id, status="running", stage="处理中", result={},
+    )
+    db_session.add_all((version, task)); db_session.commit()
+
+    class FakeJob:
+        def get_status(self, refresh=True):
+            assert refresh is True
+            return rq_state
+
+    def fetch(*_args, **_kwargs):
+        if rq_state == "missing":
+            raise RuntimeError("missing")
+        return FakeJob()
+
+    import redis
+    from rq.job import Job
+    monkeypatch.setattr(task_queue, "settings", SimpleNamespace(
+        use_inline_tasks=False, redis_url="redis://unused", task_queue="translations",
+    ))
+    monkeypatch.setattr(redis.Redis, "from_url", lambda *_args, **_kwargs: object())
+    monkeypatch.setattr(Job, "fetch", fetch)
+
+    assert task_queue.reconcile_rq_tasks() == 1
+    db_session.expire_all()
+    repaired = db_session.get(TaskRecord, task.id)
+    assert repaired.status == "done" and repaired.stage == "完成"
+    assert repaired.done == repaired.total == 1 and not repaired.error
+    assert repaired.result == {
+        "document_id": document_id,
+        "version_id": version.id,
+        "download_url": f"/api/documents/{document_id}/translations/{version.id}/download",
+        "output_path": str(output),
+    }
+    assert "output_path" not in task_queue.public_task(repaired)["result"]
+    assert task_queue.reconcile_rq_tasks() == 0
 
 
 def test_enqueue_failure_is_redacted_everywhere(db_session, library_env, monkeypatch, caplog):

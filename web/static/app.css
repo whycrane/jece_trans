@@ -237,6 +237,14 @@ input[type=file] { display: none; }
   box-shadow: 0 0 0 1px var(--g2);
 }
 .modes label:has(input:checked) .mt small { color: var(--muted); }
+.modes[hidden] { display: none; }
+.mode-note {
+  margin: 18px 0 4px; padding: 13px 15px; border: 1px solid var(--g2);
+  border-radius: 10px; background: rgba(99, 102, 241, .1);
+  display: flex; flex-direction: column; gap: 4px;
+}
+.mode-note[hidden] { display: none; }
+.mode-note small { color: var(--muted); }
 
 /* 按钮 */
 .btn {

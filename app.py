@@ -239,7 +239,14 @@ async def api_document(file: UploadFile = File(...), mode: list[str] = Form(["re
             jobs.mark_cancelled(job_id)
             raise
         except Exception as err:  # noqa: BLE001
-            jobs.fail(job_id, str(err))
+            logging.getLogger("uvicorn.error").warning(
+                "遗留文档翻译失败 job_id=%s type=%s", job_id, type(err).__name__
+            )
+            public_error = (
+                "Word 文档翻译失败，请检查文件或模型配置后重试"
+                if ext == ".docx" else "文档翻译失败，请检查文件或模型配置后重试"
+            )
+            jobs.fail(job_id, public_error)
 
     _spawn(run(), job_id)
     return {"job_id": job_id}

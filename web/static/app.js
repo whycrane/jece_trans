@@ -20,6 +20,9 @@
   const upIc   = drop.querySelector(".up-ic");
   const dropText = drop.querySelector(".drop-text");
   const DROP_DEFAULT = dropText.textContent;
+  const pdfModes = card.querySelector("[data-pdf-modes]");
+  const docxModeNote = card.querySelector("[data-docx-mode-note]");
+  let isDocx = false;
 
   const prog   = card.querySelector(".progress");
   const ringBar = prog.querySelector(".ring-bar");
@@ -40,6 +43,9 @@
   // ---- 选择 / 拖拽 ----
   function reflectFile() {
     const f = input.files[0];
+    isDocx = kind === "document" && !!f && f.name.toLowerCase().endsWith(".docx");
+    if (pdfModes) pdfModes.hidden = isDocx;
+    if (docxModeNote) docxModeNote.hidden = !isDocx;
     drop.classList.toggle("has-file", !!f);
     upIc.textContent = f ? "✓" : "⬆";
     dropText.textContent = f ? f.name : DROP_DEFAULT;
@@ -76,9 +82,13 @@
     let url = "/api/excel";
     if (kind === "document") {
       url = "/api/document";
-      const picked = card.querySelectorAll("input[name=mode]:checked");
-      if (!picked.length) { return fail("请至少勾选一种产出方式"); }
-      picked.forEach(c => fd.append("mode", c.value));
+      if (isDocx) {
+        fd.append("mode", "reader");
+      } else {
+        const picked = card.querySelectorAll("input[name=mode]:checked");
+        if (!picked.length) { return fail("请至少勾选一种产出方式"); }
+        picked.forEach(c => fd.append("mode", c.value));
+      }
     }
     let res;
     try { res = await fetch(url, { method: "POST", body: fd }); }

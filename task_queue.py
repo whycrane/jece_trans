@@ -105,6 +105,23 @@ def reconcile_rq_tasks() -> int:
             tasks = db.query(TaskRecord).filter(TaskRecord.status.in_(["queued", "running"])).all()
             changed = 0
             for task in tasks:
+                version = db.get(TranslationVersion, task.version_id) if task.version_id else None
+                if version and version.status == "done":
+                    result = {
+                        "document_id": task.document_id,
+                        "version_id": version.id,
+                    }
+                    if task.document_id and (version.output_path or version.pdf_path):
+                        result["download_url"] = (
+                            f"/api/documents/{task.document_id}/translations/{version.id}/download"
+                        )
+                    if version.output_path:
+                        result["output_path"] = version.output_path
+                    task.status, task.stage, task.done, task.total = "done", "完成", 1, 1
+                    task.error, task.cancel_requested = "", False
+                    set_task_result(db, task, result)
+                    changed += 1
+                    continue
                 try:
                     status = Job.fetch(task.id, connection=connection).get_status(refresh=True)
                 except Exception:
@@ -112,7 +129,6 @@ def reconcile_rq_tasks() -> int:
                 if status in {"failed", "stopped", "canceled", "missing"}:
                     task.status, task.stage = "error", "任务中断，可安全重试"
                     task.error = "worker重启或队列任务丢失；原始文档和已缓存解析结果仍保留。"
-                    version = db.get(TranslationVersion, task.version_id) if task.version_id else None
                     if version and version.status in {"queued", "running"}:
                         version.status, version.error = "error", task.error
                     changed += 1

@@ -170,6 +170,53 @@ def _finish_document_success(
         task.error, task.cancel_requested, task.result = "", False, result
 
 
+def _published_document_success(task_id: str, version_id: str) -> bool | None:
+    """Verify an uncertain commit; False alone means it is confirmed uncommitted."""
+    try:
+        with SessionLocal() as db:
+            version = db.get(TranslationVersion, version_id)
+            task = db.get(TaskRecord, task_id)
+            if not version or not task or version.status != "done" or task.status != "done":
+                return False
+            result = task.result if isinstance(task.result, dict) else {}
+            if result.get("version_id") != version_id or result.get("document_id") != task.document_id:
+                return None
+            published_paths = [
+                Path(value) for value in (
+                    version.ir_path, version.translated_ir_path,
+                    version.pdf_path, version.output_path,
+                ) if value
+            ]
+            if not published_paths or not all(path.is_file() for path in published_paths):
+                return None
+            return True
+    except Exception as verify_err:
+        logging.getLogger("uvicorn.error").warning(
+            "文档翻译完成状态核验失败 task_id=%s type=%s",
+            task_id, type(verify_err).__name__,
+        )
+        return None
+
+
+def _finish_document_success_resilient(
+    task_id: str, version_id: str, *, version_values: dict, result: dict,
+    stage: str = "完成",
+) -> None:
+    """Keep published files when the success commit has an unknown outcome."""
+    try:
+        _finish_document_success(
+            task_id, version_id, version_values=version_values, result=result, stage=stage,
+        )
+    except Exception as finish_err:
+        published = _published_document_success(task_id, version_id)
+        if published is False:
+            raise
+        message = "文档翻译完成提交已由独立会话确认" if published else "文档翻译完成提交结果待核验"
+        logging.getLogger("uvicorn.error").warning(
+            "%s task_id=%s type=%s", message, task_id, type(finish_err).__name__,
+        )
+
+
 def _finish_document_terminal(
     task_id: str, version_id: str, *, status: str, stage: str, error: str = "",
 ) -> None:
@@ -232,7 +279,7 @@ async def run_document_task_async(task_id: str) -> None:
             summary = _docx_report_summary(result.report)
             render_summary_path = out_dir / "render-summary.json"
             _atomic_json(render_summary_path, summary.get("render_check", {}))
-            _finish_document_success(
+            _finish_document_success_resilient(
                 task_id, version_id,
                 version_values={
                     "parser_version": DOCX_PIPELINE_VERSION, "ir_path": "",
@@ -284,7 +331,7 @@ async def run_document_task_async(task_id: str) -> None:
             )
             stats["export_error"] = True
         stage = "完成（PDF导出失败，仍可网页阅读）" if stats.get("export_error") else "完成"
-        _finish_document_success(
+        _finish_document_success_resilient(
             task_id, version_id, stage=stage,
             version_values={
                 "parser_version": f"{ir.parser_name}:{ir.parser_version}",
