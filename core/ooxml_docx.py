@@ -375,7 +375,15 @@ def _snapshot(
         preserved.append((name, hashlib.sha256(repr(values).encode("utf-8")).hexdigest()))
     paragraphs = sum(len(root.findall(f".//{{{W}}}p")) for root in roots.values())
     runs = sum(len(root.findall(f".//{{{W}}}r")) for root in roots.values())
-    textboxes = sum(len(root.findall(f".//{{{W}}}txbxContent")) for root in roots.values())
+    textboxes = 0
+    for root in roots.values():
+        for textbox in root.findall(f".//{{{W}}}txbxContent"):
+            active = False
+            for paragraph in textbox.iter(f"{{{W}}}p"):
+                if any(_nearest_paragraph(node) is paragraph and not _is_hidden_or_deleted(node, paragraph)
+                       for node in paragraph.iter(f"{{{W}}}t")):
+                    active = True; break
+            textboxes += int(active)
     sections = sum(len(root.findall(f".//{{{W}}}sectPr")) for root in roots.values())
     page_breaks = sum(1 for root in roots.values() for br in root.findall(f".//{{{W}}}br") if br.get(f"{{{W}}}type") == "page")
     non_text = sum(1 for root in roots.values() for node in root.iter() if _lname(node.tag) != "t")
