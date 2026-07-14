@@ -4,6 +4,7 @@ import asyncio
 import functools
 import json
 import subprocess
+import threading
 from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
@@ -892,7 +893,7 @@ async def test_sqlalchemy_memory_adapter_uses_separate_short_transactions(monkey
     )
     profile = DomainProfile("化工工程", ("仪表与自控",), "仪表数据表", (), 0.9, (), "仪表")
 
-    candidates = tuple(services.memory_terms(profile, ["Maximum flow FI-120"]))
+    candidates = tuple(await services.memory_terms(profile, ["Maximum flow FI-120"]))
     assert candidates[0]["source"] == "Maximum flow"
     assert services.memory_enabled is True
     assert events == ["open", "closed"]
@@ -915,6 +916,93 @@ async def test_sqlalchemy_memory_adapter_uses_separate_short_transactions(monkey
     with factory.begin() as session:
         assert lookup_terms(session, ["meter factor"], "仪表与自控")[0].target == "仪表系数"
     engine.dispose()
+
+
+@async_test
+async def test_default_database_lookup_runs_entire_session_off_event_loop(monkeypatch):
+    main_thread = threading.get_ident()
+    entered = threading.Event()
+    release = threading.Event()
+    session_threads = []
+
+    class BlockingFactory:
+        @contextmanager
+        def begin(self):
+            session_threads.append(("open", threading.get_ident()))
+            entered.set()
+            release.wait(timeout=1)
+            try:
+                yield object()
+            finally:
+                session_threads.append(("closed", threading.get_ident()))
+
+    monkeypatch.setattr(translator, "lookup_memory_terms", lambda *_args, **_kwargs: ())
+    services = translator.DefaultEngineeringServices(
+        session_factory=BlockingFactory(), cfg={"use_mock": True}
+    )
+    profile = DomainProfile(
+        "化工工程", ("仪表与自控",), "仪表数据表", (), 0.9, (), "仪表"
+    )
+    lookup = asyncio.create_task(services.memory_terms(profile, ["Maximum flow"]))
+    while not entered.is_set():
+        await asyncio.sleep(0)
+    ticker_advanced = False
+    await asyncio.sleep(0)
+    ticker_advanced = True
+    release.set()
+
+    assert await lookup == ()
+    assert ticker_advanced is True
+    assert session_threads[0][1] != main_thread
+    assert session_threads == [
+        ("open", session_threads[0][1]), ("closed", session_threads[0][1])
+    ]
+
+
+@async_test
+async def test_postcommit_database_observer_timeout_does_not_block_event_loop(monkeypatch):
+    entered = threading.Event()
+    release = threading.Event()
+    session_threads = []
+
+    class BlockingFactory:
+        @contextmanager
+        def begin(self):
+            session_threads.append(threading.get_ident())
+            entered.set()
+            release.wait(timeout=1)
+            yield object()
+
+    class Row:
+        id = 1
+
+    monkeypatch.setattr(
+        translator, "persist_term_observations", lambda *_args, **_kwargs: (Row(),)
+    )
+    monkeypatch.setattr(translator, "TERM_OBSERVE_TIMEOUT_SECONDS", 0.01)
+    services = translator.DefaultEngineeringServices(
+        session_factory=BlockingFactory(), cfg={"use_mock": True}
+    )
+    ticked = asyncio.Event()
+
+    async def ticker():
+        await asyncio.sleep(0.001)
+        ticked.set()
+
+    tick = asyncio.create_task(ticker())
+    started_at = asyncio.get_running_loop().time()
+    status = await translator._observe_after_commit(
+        services, "仪表与自控", [{"source": "flow", "target": "流量"}]
+    )
+    elapsed = asyncio.get_running_loop().time() - started_at
+    assert entered.is_set()
+    assert status == "warning"
+    assert ticked.is_set()
+    assert elapsed < 0.2
+    release.set()
+    await tick
+    await asyncio.sleep(0.01)
+    assert session_threads and session_threads[0] != threading.get_ident()
 
 
 def test_default_service_without_database_explicitly_disables_memory():
@@ -1152,6 +1240,27 @@ def test_memory_candidate_sampling_includes_representative_tail_text():
     assert len(phrase_candidates) <= 500
     assert "Maximum flow" in phrase_candidates
     assert "Pressure" in phrase_candidates
+
+
+def test_memory_candidate_sampling_is_fair_for_all_one_to_eight_gram_widths():
+    texts = [
+        f"alpha beta gamma delta epsilon zeta cell{index} end{index}"
+        for index in range(99)
+    ]
+    texts.append("Pressure control valve has specified limit Maximum flow")
+    candidates = translator._memory_lookup_candidates(texts)
+    widths = {width: 0 for width in range(1, 9)}
+    for phrase in candidates:
+        widths[len(phrase.split())] += 1
+
+    assert len(candidates) == 500
+    assert all(count >= 62 for count in widths.values())
+    assert "Pressure" in candidates
+    assert "Maximum flow" in candidates
+    assert "has specified limit Maximum flow" in candidates
+    assert "valve has specified limit Maximum flow" in candidates
+    assert "control valve has specified limit Maximum flow" in candidates
+    assert "Pressure control valve has specified limit Maximum flow" in candidates
 
 
 def test_low_confidence_details_are_truncated_but_count_is_complete():

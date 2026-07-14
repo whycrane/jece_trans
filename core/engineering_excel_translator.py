@@ -75,7 +75,7 @@ _MAX_LOCKED_TERMS = 250
 _MAX_TASK_TERMS = 500
 _MAX_MEMORY_TEXTS = 100
 _MAX_MEMORY_CANDIDATES = 500
-_GUARANTEED_MEMORY_WIDTHS = (1, 2, 3, 4)
+_GUARANTEED_MEMORY_WIDTHS = tuple(range(1, _MAX_TERM_WORDS + 1))
 TERM_OBSERVE_TIMEOUT_SECONDS = 3.0
 _PROCESS_TERMINATE_GRACE_SECONDS = 2.0
 
@@ -113,7 +113,7 @@ class EngineeringServices(Protocol):
 
     def locked_terms(self) -> Mapping[str, str]: ...
 
-    def memory_terms(self, profile: DomainProfile, texts: Iterable[str]) -> Iterable[Any]: ...
+    def memory_terms(self, profile: DomainProfile, texts: Iterable[str]) -> Any: ...
 
 
 class DefaultEngineeringServices:
@@ -148,19 +148,14 @@ class DefaultEngineeringServices:
     def locked_terms(self) -> Mapping[str, str]:
         return load_glossary()
 
-    def memory_terms(self, profile: DomainProfile, texts: Iterable[str]) -> Iterable[Any]:
-        if self._memory_loader:
-            return self._memory_loader(profile, texts)
-        if self._session_factory is None:
-            return ()
-        candidates = _memory_lookup_candidates(texts)
-        if not candidates:
-            return ()
+    def _memory_terms_from_db(
+        self, discipline: str, candidates: tuple[str, ...]
+    ) -> tuple[dict[str, Any], ...]:
+        """Synchronous repository boundary; only call through ``to_thread``."""
         with self._session_factory.begin() as db:
             rows = lookup_memory_terms(
-                db, candidates, profile.disciplines[0], limit=min(500, len(candidates))
+                db, candidates, discipline, limit=min(_MAX_MEMORY_CANDIDATES, len(candidates))
             )
-            # Detach plain immutable values before closing the transaction.
             return tuple({
                 "source": row.source,
                 "target": row.target,
@@ -169,6 +164,26 @@ class DefaultEngineeringServices:
                 "protected": row.locked,
                 "ambiguous": row.conflict_count > 0,
             } for row in rows)
+
+    async def memory_terms(
+        self, profile: DomainProfile, texts: Iterable[str]
+    ) -> Iterable[Any]:
+        texts = tuple(texts)
+        if self._memory_loader:
+            result = await asyncio.to_thread(self._memory_loader, profile, texts)
+            return await result if inspect.isawaitable(result) else result
+        if self._session_factory is None:
+            return ()
+        candidates = _memory_lookup_candidates(texts)
+        if not candidates:
+            return ()
+        # The Session is created, consumed and closed entirely inside one worker
+        # thread. Deployments should additionally configure database-side
+        # statement_timeout/lock_timeout; thread offloading protects the event
+        # loop but cannot abort a database driver blocked below Python.
+        return await asyncio.to_thread(
+            self._memory_terms_from_db, profile.disciplines[0], candidates
+        )
 
     async def detect_domain(self, samples: Iterable[Mapping[str, Any]]) -> DomainProfile:
         return await detect_domain(samples, llm, self._cfg())
@@ -207,10 +222,19 @@ class DefaultEngineeringServices:
     async def observe_terms(self, discipline: str, observations: Iterable[Mapping[str, Any]]) -> Any:
         observations = tuple(observations)
         if self._term_observer is not None:
-            result = self._term_observer(discipline, observations)
+            result = await asyncio.to_thread(self._term_observer, discipline, observations)
             return await result if inspect.isawaitable(result) else result
         if self._session_factory is None:
             return None
+
+        return await asyncio.to_thread(
+            self._observe_terms_in_db, discipline, observations
+        )
+
+    def _observe_terms_in_db(
+        self, discipline: str, observations: tuple[Mapping[str, Any], ...]
+    ) -> tuple[Any, ...]:
+        """Synchronous repository boundary; Session never crosses threads."""
         with self._session_factory.begin() as db:
             rows = persist_term_observations(db, discipline, observations)
             return tuple(row.id for row in rows)
@@ -278,16 +302,34 @@ def _memory_width_candidates(tokenised: list[list[str]], width: int) -> tuple[st
     ]
     cell_order = _fair_index_order(len(tokenised))
     phrases: list[str] = []
+    emitted: set[tuple[int, int]] = set()
+
+    def add(cell_index: int, depth: int) -> None:
+        offsets = offset_orders[cell_index]
+        if depth >= len(offsets):
+            return
+        offset = offsets[depth]
+        position = (cell_index, offset)
+        if position in emitted:
+            return
+        emitted.add(position)
+        phrase = " ".join(tokenised[cell_index][offset:offset + width])
+        if len(phrase) <= _MAX_TERM_SOURCE:
+            phrases.append(phrase)
+
+    # Preserve both ends of the first and last representative cells. This keeps
+    # terms at either end of a late worksheet cell visible even with a 62-item
+    # per-width budget, while the next layer still covers cells across the sheet.
+    for cell_index in cell_order[:2]:
+        add(cell_index, 0)
+        add(cell_index, 1)
+    for cell_index in cell_order:
+        add(cell_index, 0)
+
     max_depth = max((len(offsets) for offsets in offset_orders), default=0)
-    for depth in range(max_depth):
+    for depth in range(1, max_depth):
         for cell_index in cell_order:
-            offsets = offset_orders[cell_index]
-            if depth >= len(offsets):
-                continue
-            offset = offsets[depth]
-            phrase = " ".join(tokenised[cell_index][offset:offset + width])
-            if len(phrase) <= _MAX_TERM_SOURCE:
-                phrases.append(phrase)
+            add(cell_index, depth)
     return tuple(phrases)
 
 
@@ -1142,7 +1184,10 @@ async def translate_engineering_excel(
     texts = tuple(dict.fromkeys(item.text for item in items))
     protected_texts = {item.id: protect_engineering_text(item.text) for item in items}
     locked = _matched_locked_terms(dict(services.locked_terms()), items, protected_texts)
-    memories = tuple(services.memory_terms(profile, texts))
+    memory_result = services.memory_terms(profile, texts)
+    if inspect.isawaitable(memory_result):
+        memory_result = await memory_result
+    memories = tuple(memory_result)
     plan = await services.plan_terms(texts, profile, locked, memories)
     if not isinstance(plan, TaskTermPlan):
         raise ValueError("术语规划服务必须返回 TaskTermPlan")
