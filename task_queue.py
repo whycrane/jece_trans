@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from datetime import timezone
+from pathlib import Path
 
 from sqlalchemy.orm import Session
 
@@ -102,33 +103,71 @@ def reconcile_rq_tasks() -> int:
         from rq.job import Job
         connection = Redis.from_url(settings.redis_url)
         with SessionLocal.begin() as db:
-            tasks = db.query(TaskRecord).filter(TaskRecord.status.in_(["queued", "running"])).all()
+            tasks = db.query(TaskRecord).filter(
+                TaskRecord.status.in_(["queued", "running", "done"])
+            ).all()
             changed = 0
             for task in tasks:
                 version = db.get(TranslationVersion, task.version_id) if task.version_id else None
-                if version and version.status == "done":
-                    result = {
-                        "document_id": task.document_id,
-                        "version_id": version.id,
-                    }
-                    if task.document_id and (version.output_path or version.pdf_path):
-                        result["download_url"] = (
-                            f"/api/documents/{task.document_id}/translations/{version.id}/download"
+                if task.kind == "document_translation" and version and version.status == "done":
+                    published_paths = [
+                        Path(value) for value in (
+                            version.ir_path, version.translated_ir_path,
+                            version.pdf_path, version.output_path,
+                        ) if value
+                    ]
+                    if published_paths and all(path.is_file() for path in published_paths):
+                        result = {
+                            "document_id": task.document_id,
+                            "version_id": version.id,
+                        }
+                        if task.document_id and (version.output_path or version.pdf_path):
+                            result["download_url"] = (
+                                f"/api/documents/{task.document_id}/translations/{version.id}/download"
+                            )
+                        if version.output_path:
+                            result["output_path"] = version.output_path
+                        current = task.result if isinstance(task.result, dict) else {}
+                        result_matches = (
+                            current.get("document_id") == task.document_id
+                            and current.get("version_id") == version.id
+                            and (
+                                not version.output_path
+                                or current.get("output_path") == version.output_path
+                            )
                         )
-                    if version.output_path:
-                        result["output_path"] = version.output_path
-                    task.status, task.stage, task.done, task.total = "done", "完成", 1, 1
-                    task.error, task.cancel_requested = "", False
-                    set_task_result(db, task, result)
-                    changed += 1
+                        if task.status != "done" or not result_matches:
+                            task.status, task.stage, task.done, task.total = "done", "完成", 1, 1
+                            task.error, task.cancel_requested = "", False
+                            set_task_result(db, task, result)
+                            changed += 1
+                    else:
+                        public_error = "翻译结果发布校验失败，请重试"
+                        for field in ("ir_path", "translated_ir_path", "pdf_path", "output_path"):
+                            value = getattr(version, field, "")
+                            if value and not Path(value).is_file():
+                                setattr(version, field, "")
+                        version.status, version.error = "error", public_error
+                        task.status, task.stage, task.error = "error", "失败", public_error
+                        task.done, task.total, task.cancel_requested = 0, 0, False
+                        set_task_result(db, task, {
+                            "document_id": task.document_id, "version_id": version.id,
+                        })
+                        changed += 1
+                    continue
+                if task.status == "done":
                     continue
                 try:
                     status = Job.fetch(task.id, connection=connection).get_status(refresh=True)
                 except Exception:
                     status = "missing"
-                if status in {"failed", "stopped", "canceled", "missing"}:
+                if status in {"finished", "failed", "stopped", "canceled", "missing"}:
                     task.status, task.stage = "error", "任务中断，可安全重试"
-                    task.error = "worker重启或队列任务丢失；原始文档和已缓存解析结果仍保留。"
+                    task.error = (
+                        "worker已结束但翻译结果未完成；原始文档和中间产物仍保留，可安全重试。"
+                        if status == "finished"
+                        else "worker重启或队列任务丢失；原始文档和已缓存解析结果仍保留。"
+                    )
                     if version and version.status in {"queued", "running"}:
                         version.status, version.error = "error", task.error
                     changed += 1

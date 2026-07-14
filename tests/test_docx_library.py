@@ -199,6 +199,88 @@ def test_worker_recovers_when_success_commit_raises_after_commit(
         }
 
 
+def test_worker_preserves_outputs_and_retries_when_completion_cannot_be_verified(
+    db_session, library_env, monkeypatch,
+):
+    client = _client(db_session, library_env.alice)
+    document_id = _upload(client).json()["document_id"]
+    created = client.post(f"/api/documents/{document_id}/translations").json()
+    asset_id = db_session.get(TranslationVersion, created["version"]["id"]).asset_id
+    monkeypatch.setattr(worker, "translate_layout_docx", _fake_translate)
+    monkeypatch.setattr(
+        worker, "_finish_document_success",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError("commit outcome unknown")),
+    )
+    monkeypatch.setattr(
+        worker, "_published_document_success",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError("verification unavailable")),
+    )
+
+    with pytest.raises(RuntimeError, match="完成状态暂时无法核验"):
+        asyncio.run(worker.run_document_task_async(created["task_id"]))
+
+    out_dir = (
+        library_env.outputs / "documents" / asset_id
+        / created["version"]["id"]
+    )
+    assert (out_dir / "translated.docx").is_file()
+    db_session.expire_all()
+    assert db_session.get(TaskRecord, created["task_id"]).status == "running"
+    assert db_session.get(TranslationVersion, created["version"]["id"]).status == "running"
+
+    import redis
+    from rq.job import Job
+    monkeypatch.setattr(task_queue, "settings", SimpleNamespace(
+        use_inline_tasks=False, redis_url="redis://unused", task_queue="translations",
+    ))
+    monkeypatch.setattr(redis.Redis, "from_url", lambda *_args, **_kwargs: object())
+    monkeypatch.setattr(
+        Job, "fetch", lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError("failed job")),
+    )
+    assert task_queue.reconcile_rq_tasks() == 1
+    db_session.expire_all()
+    assert db_session.get(TaskRecord, created["task_id"]).status == "error"
+    assert db_session.get(TranslationVersion, created["version"]["id"]).status == "error"
+    assert (out_dir / "translated.docx").is_file()
+
+
+def test_worker_marks_committed_completion_error_when_published_file_is_missing(
+    db_session, library_env, monkeypatch,
+):
+    client = _client(db_session, library_env.alice)
+    document_id = _upload(client).json()["document_id"]
+    created = client.post(f"/api/documents/{document_id}/translations").json()
+    monkeypatch.setattr(worker, "translate_layout_docx", _fake_translate)
+    raised = False
+
+    def remove_published_file_then_raise(session):
+        nonlocal raised
+        completed = next((
+            item for item in session.identity_map.values()
+            if isinstance(item, TranslationVersion)
+            and item.id == created["version"]["id"] and item.status == "done"
+        ), None)
+        if completed is not None and not raised:
+            raised = True
+            Path(completed.output_path).unlink()
+            raise RuntimeError("connection lost after commit")
+
+    event.listen(Session, "after_commit", remove_published_file_then_raise)
+    try:
+        asyncio.run(worker.run_document_task_async(created["task_id"]))
+    finally:
+        event.remove(Session, "after_commit", remove_published_file_then_raise)
+
+    assert raised
+    db_session.expire_all()
+    task = db_session.get(TaskRecord, created["task_id"])
+    version = db_session.get(TranslationVersion, created["version"]["id"])
+    assert task.status == version.status == "error"
+    assert task.done == task.total == 0
+    assert task.error == version.error == "翻译结果发布校验失败，请重试"
+    assert "connection" not in task.error
+
+
 def test_docx_share_download_revoke_and_guessed_ids_are_404(db_session, library_env):
     owner = _client(db_session, library_env.alice)
     document_id = _upload(owner).json()["document_id"]
@@ -647,6 +729,41 @@ def test_reconcile_repairs_task_from_done_version_before_rq_state(
     }
     assert "output_path" not in task_queue.public_task(repaired)["result"]
     assert task_queue.reconcile_rq_tasks() == 0
+
+
+def test_reconcile_finishes_rq_finished_without_durable_completion_as_error(
+    db_session, library_env, monkeypatch,
+):
+    client = _client(db_session, library_env.alice)
+    document_id = _upload(client).json()["document_id"]
+    document = db_session.get(UserDocument, document_id)
+    version = TranslationVersion(
+        id="version-finished-running", asset_id=document.asset_id,
+        created_by_id=library_env.alice.id, signature="a" * 64, status="running",
+    )
+    task = TaskRecord(
+        id="task-finished-running", kind="document_translation",
+        user_id=library_env.alice.id, document_id=document_id,
+        version_id=version.id, status="running", stage="处理中",
+    )
+    db_session.add_all((version, task)); db_session.commit()
+
+    class FinishedJob:
+        def get_status(self, refresh=True):
+            return "finished"
+
+    import redis
+    from rq.job import Job
+    monkeypatch.setattr(task_queue, "settings", SimpleNamespace(
+        use_inline_tasks=False, redis_url="redis://unused", task_queue="translations",
+    ))
+    monkeypatch.setattr(redis.Redis, "from_url", lambda *_args, **_kwargs: object())
+    monkeypatch.setattr(Job, "fetch", lambda *_args, **_kwargs: FinishedJob())
+
+    assert task_queue.reconcile_rq_tasks() == 1
+    db_session.expire_all()
+    assert db_session.get(TaskRecord, task.id).status == "error"
+    assert db_session.get(TranslationVersion, version.id).status == "error"
 
 
 def test_enqueue_failure_is_redacted_everywhere(db_session, library_env, monkeypatch, caplog):

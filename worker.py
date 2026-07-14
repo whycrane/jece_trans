@@ -11,6 +11,7 @@ import fcntl
 import os
 import tempfile
 import time
+from enum import Enum
 from pathlib import Path
 
 from sqlalchemy import update
@@ -34,6 +35,21 @@ from task_queue import is_cancelled, update_task
 
 
 class _DocumentConfigChanged(RuntimeError):
+    pass
+
+
+class _CompletionOutcome(Enum):
+    COMMITTED_VALID = "committed_valid"
+    CONFIRMED_UNCOMMITTED = "confirmed_uncommitted"
+    COMMITTED_INVALID = "committed_invalid"
+    VERIFICATION_UNAVAILABLE = "verification_unavailable"
+
+
+class _DocumentCompletionVerificationUnavailable(RuntimeError):
+    pass
+
+
+class _DocumentCommittedInvalid(RuntimeError):
     pass
 
 
@@ -170,17 +186,23 @@ def _finish_document_success(
         task.error, task.cancel_requested, task.result = "", False, result
 
 
-def _published_document_success(task_id: str, version_id: str) -> bool | None:
-    """Verify an uncertain commit; False alone means it is confirmed uncommitted."""
+def _published_document_success(task_id: str, version_id: str) -> _CompletionOutcome:
+    """Classify an uncertain completion using a new independent session."""
     try:
         with SessionLocal() as db:
             version = db.get(TranslationVersion, version_id)
             task = db.get(TaskRecord, task_id)
-            if not version or not task or version.status != "done" or task.status != "done":
-                return False
+            if not version or not task:
+                return _CompletionOutcome.CONFIRMED_UNCOMMITTED
+            if version.status != "done" and task.status != "done":
+                return _CompletionOutcome.CONFIRMED_UNCOMMITTED
+            if version.status != "done" or task.status != "done":
+                return _CompletionOutcome.COMMITTED_INVALID
             result = task.result if isinstance(task.result, dict) else {}
             if result.get("version_id") != version_id or result.get("document_id") != task.document_id:
-                return None
+                return _CompletionOutcome.COMMITTED_INVALID
+            if version.output_path and result.get("output_path") != version.output_path:
+                return _CompletionOutcome.COMMITTED_INVALID
             published_paths = [
                 Path(value) for value in (
                     version.ir_path, version.translated_ir_path,
@@ -188,14 +210,31 @@ def _published_document_success(task_id: str, version_id: str) -> bool | None:
                 ) if value
             ]
             if not published_paths or not all(path.is_file() for path in published_paths):
-                return None
-            return True
+                return _CompletionOutcome.COMMITTED_INVALID
+            return _CompletionOutcome.COMMITTED_VALID
     except Exception as verify_err:
         logging.getLogger("uvicorn.error").warning(
             "文档翻译完成状态核验失败 task_id=%s type=%s",
             task_id, type(verify_err).__name__,
         )
-        return None
+        return _CompletionOutcome.VERIFICATION_UNAVAILABLE
+
+
+def _mark_document_completion_invalid(task_id: str, version_id: str) -> None:
+    public_error = "翻译结果发布校验失败，请重试"
+    with SessionLocal.begin() as db:
+        version = db.get(TranslationVersion, version_id)
+        task = db.get(TaskRecord, task_id)
+        if version:
+            for field in ("ir_path", "translated_ir_path", "pdf_path", "output_path"):
+                value = getattr(version, field, "")
+                if value and not Path(value).is_file():
+                    setattr(version, field, "")
+            version.status, version.error = "error", public_error
+        if task:
+            task.status, task.stage, task.error = "error", "失败", public_error
+            task.done, task.total, task.cancel_requested = 0, 0, False
+            task.result = {"document_id": task.document_id, "version_id": version_id}
 
 
 def _finish_document_success_resilient(
@@ -208,13 +247,37 @@ def _finish_document_success_resilient(
             task_id, version_id, version_values=version_values, result=result, stage=stage,
         )
     except Exception as finish_err:
-        published = _published_document_success(task_id, version_id)
-        if published is False:
+        try:
+            outcome = _published_document_success(task_id, version_id)
+        except Exception as verify_err:
+            logging.getLogger("uvicorn.error").warning(
+                "文档翻译完成状态核验失败 task_id=%s type=%s",
+                task_id, type(verify_err).__name__,
+            )
+            outcome = _CompletionOutcome.VERIFICATION_UNAVAILABLE
+        if outcome is _CompletionOutcome.CONFIRMED_UNCOMMITTED:
             raise
-        message = "文档翻译完成提交已由独立会话确认" if published else "文档翻译完成提交结果待核验"
-        logging.getLogger("uvicorn.error").warning(
-            "%s task_id=%s type=%s", message, task_id, type(finish_err).__name__,
-        )
+        if outcome is _CompletionOutcome.COMMITTED_VALID:
+            logging.getLogger("uvicorn.error").warning(
+                "文档翻译完成提交已由独立会话确认 task_id=%s type=%s",
+                task_id, type(finish_err).__name__,
+            )
+            return
+        if outcome is _CompletionOutcome.COMMITTED_INVALID:
+            try:
+                _mark_document_completion_invalid(task_id, version_id)
+            except Exception as invalid_err:
+                logging.getLogger("uvicorn.error").warning(
+                    "文档翻译无效完成状态修复失败 task_id=%s type=%s",
+                    task_id, type(invalid_err).__name__,
+                )
+                raise _DocumentCompletionVerificationUnavailable(
+                    "文档完成状态暂时无法核验，请重试"
+                ) from None
+            raise _DocumentCommittedInvalid("翻译结果发布校验失败，请重试") from None
+        raise _DocumentCompletionVerificationUnavailable(
+            "文档完成状态暂时无法核验，请重试"
+        ) from None
 
 
 def _finish_document_terminal(
@@ -339,6 +402,16 @@ async def run_document_task_async(task_id: str) -> None:
                 "pdf_path": pdf_path, "output_path": "", "stats": stats,
             },
             result={"document_id": document_id, "version_id": version_id},
+        )
+    except _DocumentCompletionVerificationUnavailable:
+        logging.getLogger("uvicorn.error").warning(
+            "文档翻译完成状态待重试 task_id=%s type=%s",
+            task_id, _DocumentCompletionVerificationUnavailable.__name__,
+        )
+        raise
+    except _DocumentCommittedInvalid as err:
+        logging.getLogger("uvicorn.error").warning(
+            "文档翻译发布校验失败 task_id=%s type=%s", task_id, type(err).__name__
         )
     except asyncio.CancelledError:
         if out_dir is not None:
