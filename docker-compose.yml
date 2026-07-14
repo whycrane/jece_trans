@@ -27,7 +27,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-    image: local/jcec-protrans:1.0.0-amd64
+    image: local/jcec-protrans:1.1.0-amd64
     env_file: [.env.dockpilot]
     expose: ["8000"]
     volumes:
@@ -43,7 +43,7 @@ services:
     restart: unless-stopped
 
   worker:
-    image: local/jcec-protrans:1.0.0-amd64
+    image: local/jcec-protrans:1.1.0-amd64
     command: ["worker"]
     env_file: [.env.dockpilot]
     volumes:

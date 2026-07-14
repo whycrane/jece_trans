@@ -1,4 +1,6 @@
-# DockPilot 完全离线部署
+# JCEC 翻译中心 DockPilot 完全离线部署
+
+JCEC 翻译中心以四服务 Compose 离线包部署，目标平台固定为 `linux/amd64`。部署服务器处于纯内网环境，无需访问公网，也不会在运行时拉取镜像或安装软件。当前开发阶段尚未生成最终 `.dpcompose.tar.gz`；应在全部功能和容器验收完成后再执行最终打包。
 
 ## 1. 生成部署密钥
 
@@ -23,14 +25,14 @@ scripts/build_dockpilot_bundle.sh
 脚本会交叉构建 `linux/amd64` 应用镜像，拉取 amd64 PostgreSQL/Redis，逐一验证 `uname -m` 为 `x86_64`，再生成：
 
 ```text
-dist/dockpilot/jcec-protrans-1.0.0.dpcompose.tar.gz
+dist/dockpilot/jcec-protrans-1.1.0.dpcompose.tar.gz
 ```
 
 如果提示缺少 DockPilot CLI，amd64 镜像和 `dist/dockpilot-stage` 已准备完成；取得 CLI 后执行脚本提示的命令。
 
 ## 3. 上传到服务器
 
-在 DockPilot Web 管理页选择“Upload Compose”，上传 `.dpcompose.tar.gz`。这是 Compose 离线包，不要上传到“Upload offline package”。服务器无需连接公网，也不会现场构建或拉取镜像。
+在 DockPilot Web 管理页选择“Upload Compose”，上传最终 `.dpcompose.tar.gz`。这是 Compose 离线包，不要上传到“Upload offline package”。服务器无需连接公网，也不会现场构建或拉取镜像。
 
 启动后使用 DockPilot 分配的宿主机端口访问根地址。先检查：
 

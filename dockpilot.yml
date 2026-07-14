@@ -1,7 +1,7 @@
 name: jcec-protrans
-group: JCEC 工具
+group: JCEC 翻译中心
 type: compose
-version: 1.0.0
+version: 1.1.0
 platform: linux/amd64
 compose_file: docker-compose.yml
 entry_service: pid-translate
@@ -9,21 +9,21 @@ entry_container_port: 8000
 healthcheck: /health
 access:
   endpoints:
-    - name: 域账号登录
+    - name: JCEC 翻译中心登录
       path: /login
       kind: login
       auth: required
       username_hint: 使用LDAP域账号
       password_source: 企业LDAP账号密码
-    - name: 文档库
+    - name: JCEC 翻译中心文档库
       path: /documents
       kind: home
       auth: required
-    - name: Excel图纸表格翻译
+    - name: JCEC 翻译中心 Excel 图纸表格
       path: /excel
       kind: home
       auth: required
-    - name: 管理后台
+    - name: JCEC 翻译中心管理后台
       path: /admin
       kind: login
       auth: required

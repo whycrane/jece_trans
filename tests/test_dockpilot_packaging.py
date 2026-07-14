@@ -4,6 +4,10 @@ import yaml
 
 
 ROOT = Path(__file__).resolve().parents[1]
+BRAND = "JCEC 翻译中心"
+OLD_BRAND = "JCEC 工译"
+RELEASE_VERSION = "1.1.0"
+APP_IMAGE = f"local/jcec-protrans:{RELEASE_VERSION}-amd64"
 
 
 def load_yaml(name):
@@ -20,11 +24,55 @@ def test_dockpilot_compose_manifest_matches_entry_service():
     assert manifest["entry_service"] in compose["services"]
 
 
+def test_user_facing_brand_is_consistent():
+    visible_files = [
+        *sorted((ROOT / "web" / "templates").glob("*.html")),
+        ROOT / "README.md",
+        ROOT / "dockpilot.yml",
+        ROOT / "docs" / "DOCKPILOT_DEPLOYMENT.md",
+    ]
+    for path in visible_files:
+        text = path.read_text(encoding="utf-8")
+        assert OLD_BRAND not in text, path.relative_to(ROOT)
+
+    for relative_path in [
+        "web/templates/base.html",
+        "web/templates/admin.html",
+        "web/templates/document.html",
+        "web/templates/excel.html",
+        "web/templates/engineering_excel.html",
+        "web/templates/library.html",
+        "web/templates/library_reader.html",
+        "web/templates/login.html",
+        "web/templates/reader.html",
+        "web/templates/viewer.html",
+        "README.md",
+        "dockpilot.yml",
+        "docs/DOCKPILOT_DEPLOYMENT.md",
+    ]:
+        assert BRAND in (ROOT / relative_path).read_text(encoding="utf-8"), relative_path
+
+
+def test_release_version_and_amd64_image_are_consistent():
+    manifest = load_yaml("dockpilot.yml")
+    compose = load_yaml("docker-compose.yml")
+    build_script = (ROOT / "scripts" / "build_dockpilot_bundle.sh").read_text(encoding="utf-8")
+    assert manifest["version"] == RELEASE_VERSION
+    assert manifest["platform"] == "linux/amd64"
+    assert compose["services"]["pid-translate"]["image"] == APP_IMAGE
+    assert compose["services"]["worker"]["image"] == APP_IMAGE
+    assert f"APP_IMAGE={APP_IMAGE}" in build_script
+    for service in compose["services"].values():
+        assert service["image"].endswith("-amd64")
+
+
 def test_every_service_has_explicit_image_and_no_host_port():
     compose = load_yaml("docker-compose.yml")
     for name, service in compose["services"].items():
         assert service.get("image"), name
         assert "ports" not in service, name
+        assert "privileged" not in service, name
+        assert "/var/run/docker.sock" not in str(service), name
 
 
 def test_compose_uses_only_named_volumes():
@@ -43,6 +91,34 @@ def test_manifest_contains_no_secret_values():
     assert "LDAP_BIND_PASSWORD" not in text
     assert "SESSION_SECRET=" not in text
     assert "password_source" in text
+    manifest = load_yaml("dockpilot.yml")
+    assert manifest["group"] == BRAND
+    for endpoint in manifest["access"]["endpoints"]:
+        assert endpoint["name"].startswith(BRAND)
+        assert "password" not in endpoint
+
+
+def test_dockerfile_installs_office_runtime_for_non_root_user():
+    text = (ROOT / "Dockerfile").read_text(encoding="utf-8")
+    for package in [
+        "libreoffice-calc",
+        "libreoffice-writer",
+        "libreoffice-core",
+        "fonts-noto-cjk",
+    ]:
+        assert package in text
+    assert "https://deb.debian.org" in text
+    assert "Acquire::Retries=5" in text
+    assert "rm -rf /var/lib/apt/lists/*" in text
+    assert "USER appuser" in text
+    assert "ENV HOME=/home/appuser" in text
+    assert "TMPDIR=/tmp/libreoffice" in text
+    assert "mkdir -p /app/data /tmp/libreoffice" in text
+    assert "chown -R appuser:appuser /app /tmp/libreoffice" in text
+    assert "./data" not in text
+    entrypoint = (ROOT / "docker-entrypoint.sh").read_text(encoding="utf-8")
+    assert "apt-get" not in entrypoint
+    assert "pip install" not in entrypoint
 
 
 def test_deployment_env_is_ignored():

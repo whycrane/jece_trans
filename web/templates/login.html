@@ -1,10 +1,10 @@
 {% extends "base.html" %}
-{% block title %}登录 · JCEC 工译{% endblock %}
+{% block title %}登录 · JCEC 翻译中心{% endblock %}
 {% block content %}
 <div class="auth-shell">
   <section class="card auth-card">
     <div class="auth-mark">文A</div>
-    <h1>登录 JCEC 工译</h1>
+    <h1>登录 JCEC 翻译中心</h1>
     <p>使用院内 LDAP 账号登录。系统不会保存您的密码。</p>
     <form method="post" action="/api/auth/login">
       <label>用户名</label><input name="username" autocomplete="username" required autofocus>

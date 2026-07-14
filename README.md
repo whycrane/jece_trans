@@ -1,4 +1,4 @@
-# JCEC 工译（ProTrans）
+# JCEC 翻译中心（ProTrans）
 
 院内私有化的工程文档英译中平台，包含：
 
@@ -30,9 +30,9 @@ cp .env.example .env
 docker compose up -d --build
 ```
 
-### DockPilot 完全离线部署
+### DockPilot 纯内网离线部署
 
-本项目采用四服务 Compose 离线包（Web、RQ worker、PostgreSQL、Redis），目标平台固定为 `linux/amd64`。先轮换LDAP服务账号密码，再生成部署环境并打包：
+JCEC 翻译中心采用四服务 Compose 离线包（Web、RQ worker、PostgreSQL、Redis），目标平台固定为 `linux/amd64`。部署服务器无需访问公网，也不会在运行时安装依赖。先轮换 LDAP 服务账号密码，再生成部署环境；待开发验收完成后再执行最终打包：
 
 ```bash
 .venv/bin/python scripts/prepare_dockpilot_env.py --start-tls
@@ -40,9 +40,9 @@ docker compose up -d --build
 DOCKPILOT_BIN=/path/to/dockpilot scripts/build_dockpilot_bundle.sh
 ```
 
-将 `dist/dockpilot/jcec-protrans-1.0.0.dpcompose.tar.gz` 上传到 DockPilot 的“Upload Compose”。完整说明见 [docs/DOCKPILOT_DEPLOYMENT.md](docs/DOCKPILOT_DEPLOYMENT.md)。
+最终产物将是 `dist/dockpilot/jcec-protrans-1.1.0.dpcompose.tar.gz`，上传到 DockPilot 的“Upload Compose”。当前仓库尚未生成该最终包；完整说明见 [docs/DOCKPILOT_DEPLOYMENT.md](docs/DOCKPILOT_DEPLOYMENT.md)。
 
-Compose 会启动 Web、RQ worker、PostgreSQL 和 Redis。业务文件在 `./data`，数据库和队列分别使用命名卷。反向代理启用 HTTPS 后将 `SESSION_HTTPS_ONLY=true`。
+Compose 会启动 Web、RQ worker、PostgreSQL 和 Redis。业务文件、数据库和队列分别使用 `app-data`、`postgres-data` 和 `redis-data` 命名卷，不依赖项目目录的 bind mount。反向代理启用 HTTPS 后将 `SESSION_HTTPS_ONLY=true`。
 
 本地开发默认可用 SQLite、内联任务和本地管理员登录：
 
