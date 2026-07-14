@@ -2,12 +2,15 @@
 from __future__ import annotations
 
 import asyncio
+import fcntl
 import hashlib
 import os
 import tempfile
 import shutil
+from dataclasses import dataclass
 from datetime import timedelta
 from pathlib import Path
+from typing import BinaryIO
 
 from fastapi import HTTPException, UploadFile
 from sqlalchemy import select, text
@@ -15,6 +18,24 @@ from sqlalchemy.orm import Session
 
 from config import CONTENT_DIR, OUTPUT_DIR, PARSE_DIR, settings
 from models import Asset, AuditEvent, DocumentGrant, TranslationVersion, User, UserDocument, utcnow
+
+
+@dataclass
+class StoredDocumentUpload:
+    sha256: str
+    size: int
+    path: Path
+    suffix: str
+    created_blob: bool
+    _lock: BinaryIO
+
+    def release(self) -> None:
+        if self._lock.closed:
+            return
+        try:
+            fcntl.flock(self._lock.fileno(), fcntl.LOCK_UN)
+        finally:
+            self._lock.close()
 
 
 async def store_upload(upload: UploadFile) -> tuple[str, int, Path]:
@@ -47,7 +68,7 @@ async def store_upload(upload: UploadFile) -> tuple[str, int, Path]:
         raise
 
 
-async def store_document_upload(upload: UploadFile) -> tuple[str, int, Path, str]:
+async def store_document_upload(upload: UploadFile) -> StoredDocumentUpload:
     """Validate the actual document container before publishing its content blob.
 
     The client filename and content type are hints only.  A staged upload is
@@ -59,6 +80,7 @@ async def store_document_upload(upload: UploadFile) -> tuple[str, int, Path, str
     limit = settings.max_upload_mb * 1024 * 1024
     fd, temp_name = tempfile.mkstemp(prefix="document-upload-", suffix=".staged", dir=CONTENT_DIR)
     staged = Path(temp_name)
+    lock_handle: BinaryIO | None = None
     try:
         with os.fdopen(fd, "wb") as out:
             while chunk := await upload.read(1024 * 1024):
@@ -95,15 +117,27 @@ async def store_document_upload(upload: UploadFile) -> tuple[str, int, Path, str
         else:
             raise HTTPException(400, "仅支持未加密的 PDF 或 DOCX 文件。")
         sha = digest.hexdigest()
+        lock_dir = CONTENT_DIR / ".locks"
+        lock_dir.mkdir(parents=True, exist_ok=True)
+        lock_handle = (lock_dir / f"{sha}.lock").open("a+b")
+        await asyncio.to_thread(fcntl.flock, lock_handle.fileno(), fcntl.LOCK_EX)
         dst = CONTENT_DIR / sha[:2] / f"{sha}{suffix}"
         dst.parent.mkdir(parents=True, exist_ok=True)
+        created_blob = not dst.exists()
         if dst.exists():
             staged.unlink(missing_ok=True)
         else:
             os.replace(staged, dst)
-        return sha, size, dst, suffix
+        result = StoredDocumentUpload(sha, size, dst, suffix, created_blob, lock_handle)
+        lock_handle = None
+        return result
     finally:
         staged.unlink(missing_ok=True)
+        if lock_handle is not None:
+            try:
+                fcntl.flock(lock_handle.fileno(), fcntl.LOCK_UN)
+            finally:
+                lock_handle.close()
 
 
 def register_document(

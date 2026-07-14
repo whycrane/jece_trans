@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import hashlib
 import json
 import logging
@@ -18,14 +19,22 @@ import config_store
 from config import CONTENT_DIR, DATA_DIR, OUTPUT_DIR, PARSE_DIR
 from core.engineering_context import DOMAIN_OVERRIDE_PROFILES
 from core.engineering_excel_translator import DefaultEngineeringServices, translate_engineering_excel
+from core.glossary import load_glossary
 from core.document_export import export_pdf
 from core.document_ir import DocumentIR
 from core.document_pipeline import build_document_ir
 from core.layout_docx_translator import translate_layout_docx
-from core.versioned_translation import translate_ir
+from core.versioned_translation import (
+    DOCX_PIPELINE_VERSION, DOCX_PROMPT_VERSION, docx_model_fingerprint,
+    glossary_fingerprint, translate_ir,
+)
 from database import SessionLocal
 from models import Asset, AuditEvent, TaskRecord, TranslationVersion, utcnow
 from task_queue import is_cancelled, update_task
+
+
+class _DocumentConfigChanged(RuntimeError):
+    pass
 
 
 def _claim_document_task(task_id: str) -> dict | None:
@@ -60,9 +69,14 @@ def _claim_document_task(task_id: str) -> dict | None:
         if claimed != 1:
             return None
         version.status, version.error = "running", ""
+        task_seed = dict(task.result or {})
         return {
             **result, "asset_id": asset.id, "source_hash": asset.sha256,
             "source_path": asset.storage_path, "suffix": asset.suffix,
+            "expected_model_fingerprint": version.model_fingerprint,
+            "expected_glossary_fingerprint": version.glossary_version,
+            "expected_pipeline_version": task_seed.get("pipeline_version", version.parser_version),
+            "expected_prompt_version": task_seed.get("prompt_version", ""),
         }
 
 
@@ -148,22 +162,32 @@ async def run_document_task_async(task_id: str) -> None:
     suffix = seed["suffix"]
     source_hash = seed["source_hash"]
     cancel = _throttled_cancel(task_id)
-    cfg = config_store.get()
+    # Freeze an isolated config copy for every model stage in this task.
+    cfg = copy.deepcopy(config_store.get())
+    glossary_snapshot = load_glossary() if suffix == ".docx" else None
     parse_key = _parse_fingerprint(cfg)
     parse_dir = PARSE_DIR / asset_id / f"parse-{parse_key[:16]}"
     out_dir = (OUTPUT_DIR / "documents" / asset_id / version_id) if suffix == ".docx" else (PARSE_DIR / asset_id / "versions" / version_id)
-    out_dir.mkdir(parents=True, exist_ok=True)
 
     def progress(stage, done, total):
         update_task(task_id, status="running", stage=stage, done=done, total=total)
 
     try:
+        if suffix == ".docx" and (
+            docx_model_fingerprint(cfg) != seed["expected_model_fingerprint"]
+            or glossary_fingerprint(glossary_snapshot) != seed["expected_glossary_fingerprint"]
+            or seed["expected_pipeline_version"] != DOCX_PIPELINE_VERSION
+            or seed["expected_prompt_version"] != DOCX_PROMPT_VERSION
+        ):
+            raise _DocumentConfigChanged
+        out_dir.mkdir(parents=True, exist_ok=True)
         src = _document_source_path(seed["source_path"], suffix)
         if suffix == ".docx":
             update_task(task_id, status="running", stage="准备 DOCX 翻译…")
             output = out_dir / "translated.docx"
             report_path = out_dir / "quality-report.json"
-            services = DefaultEngineeringServices(session_factory=SessionLocal)
+            services = DefaultEngineeringServices(cfg=cfg, session_factory=SessionLocal)
+            services.locked_terms = lambda: dict(glossary_snapshot or {})
             result = await translate_layout_docx(
                 src, output, report_path=report_path, services=services,
                 progress=progress, cancelled=cancel,
@@ -176,7 +200,7 @@ async def run_document_task_async(task_id: str) -> None:
                 if not version or version.status != "running":
                     raise RuntimeError("翻译版本状态已变更")
                 version.status = "done"
-                version.parser_version = "layout_docx:1"
+                version.parser_version = DOCX_PIPELINE_VERSION
                 version.ir_path = ""
                 version.translated_ir_path = ""
                 version.pdf_path = ""
@@ -250,7 +274,10 @@ async def run_document_task_async(task_id: str) -> None:
         logging.getLogger("uvicorn.error").warning(
             "文档翻译任务失败 task_id=%s type=%s", task_id, type(err).__name__
         )
-        public_error = "DOCX 翻译失败，请检查文件或模型配置后重试" if suffix == ".docx" else str(err)
+        if isinstance(err, _DocumentConfigChanged):
+            public_error = "配置已变化，请新建翻译版本"
+        else:
+            public_error = "DOCX 翻译失败，请检查文件或模型配置后重试" if suffix == ".docx" else str(err)
         with SessionLocal.begin() as db:
             version = db.get(TranslationVersion, version_id)
             if version:

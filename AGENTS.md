@@ -25,6 +25,7 @@ data/                 # 运行时数据（单卷持久化），不进版本库�
   config.json           # 管理员配置的大模型参数
   terms.json            # 专家词库 {"英文":"中文"}，初始 {}
   uploads/              # 上传
+  content/.locks/       # 文档内容哈希发布/数据库提交的跨进程互斥锁（不含业务正文）
   outputs/{job}/        # 产出：reader/ | viewer/ | 工程Excel的 translated.xlsx、quality-report.json、render-check/ | *.pdf
   outputs/documents/{asset}/{version}/ # 长期文档库 DOCX 版本：translated.docx、quality-report.json、render-summary.json
   trash/{operation}/    # 工程Excel删除/过期的同文件系统事务暂存；提交后清理，不对外提供下载

@@ -65,7 +65,10 @@ def public_task(task: TaskRecord) -> dict:
     if task.kind in {"engineering_excel", "document_translation"}:
         # Storage locations are server implementation details.  Clients use the
         # authenticated download/report routes and never receive filesystem paths.
-        for key in ("upload_path", "output_path", "report_path", "render_check_path", "render_summary_path"):
+        for key in (
+            "upload_path", "output_path", "report_path", "render_check_path",
+            "render_summary_path", "config_fingerprint",
+        ):
             result.pop(key, None)
     created_at = task.created_at
     if created_at is not None and created_at.tzinfo is None:

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import stat
 import shutil
@@ -18,9 +19,12 @@ import config_store
 from config import OUTPUT_DIR, PARSE_DIR, settings
 from auth import authenticate, current_admin, current_user, find_directory_user, normalize_username
 from core.document_ir import DocumentIR
-from core.versioned_translation import PROMPT_VERSION, glossary_fingerprint, model_fingerprint
-from database import get_db
-from document_store import register_document, require_document, soft_delete_document, store_document_upload
+from core.versioned_translation import (
+    DOCX_PIPELINE_VERSION, DOCX_PROMPT_VERSION, PROMPT_VERSION,
+    docx_model_fingerprint, glossary_fingerprint, model_fingerprint,
+)
+from database import SessionLocal, get_db
+from document_store import StoredDocumentUpload, register_document, require_document, soft_delete_document, store_document_upload
 from models import Asset, AuditEvent, DocumentGrant, ReadingState, TaskRecord, TranslationVersion, User, UserDocument, new_id
 from task_queue import create_task, enqueue, public_task, request_cancel
 from worker import run_document_task_async
@@ -66,14 +70,44 @@ async def library_page(request: Request, user: User = Depends(current_user)):
 async def upload_document(
     file: UploadFile = File(...), db: Session = Depends(get_db), user: User = Depends(current_user)
 ):
-    sha, size, path, suffix = await store_document_upload(file)
-    original = Path(file.filename or f"document{suffix}").name
-    filename = f"{Path(original).stem or 'document'}{suffix}"
-    doc, reused = register_document(db, user, filename, sha, size, path)
+    upload = await store_document_upload(file)
+    original = Path(file.filename or f"document{upload.suffix}").name
+    filename = f"{Path(original).stem or 'document'}{upload.suffix}"
+    try:
+        doc, reused = register_document(
+            db, user, filename, upload.sha256, upload.size, upload.path
+        )
+        # The blob lock spans the database commit.  This makes compensation
+        # safe even when another process uploads the same hash concurrently.
+        db.commit()
+    except Exception as err:
+        db.rollback()
+        _compensate_failed_upload(upload)
+        logging.getLogger("uvicorn.error").warning(
+            "文档上传登记失败 type=%s", type(err).__name__
+        )
+        raise HTTPException(500, "文档上传登记失败，请稍后重试") from None
+    finally:
+        upload.release()
     versions = db.scalars(select(TranslationVersion).where(
         TranslationVersion.asset_id == doc.asset_id, TranslationVersion.deleted_at.is_(None)
     ).order_by(TranslationVersion.created_at.desc())).all()
     return {"document_id": doc.id, "reused": reused, "versions": [_version(v) for v in versions]}
+
+
+def _compensate_failed_upload(upload: StoredDocumentUpload) -> None:
+    """Remove only a blob this request created and no committed Asset owns."""
+    if not upload.created_blob:
+        return
+    try:
+        with SessionLocal() as verification:
+            referenced = verification.scalar(select(Asset.id).where(Asset.sha256 == upload.sha256))
+    except Exception:
+        # Commit outcome is uncertain while the database is unavailable.  A
+        # retained blob is safer than deleting a potentially committed asset.
+        return
+    if not referenced:
+        upload.path.unlink(missing_ok=True)
 
 
 @router.get("/api/documents")
@@ -113,29 +147,11 @@ async def document_detail(document_id: str, db: Session = Depends(get_db), user:
             "can_manage": user.is_admin or doc.user_id == user.id, "versions": [_version(v) for v in versions]}
 
 
-DOCX_PIPELINE_VERSION = "layout_docx:1"
-DOCX_PROMPT_VERSION = "layout-docx-v1"
-
-
-def _docx_model_fingerprint(cfg: dict) -> str:
-    profiles = cfg.get("model_profiles") if isinstance(cfg.get("model_profiles"), dict) else {}
-    selected = {}
-    for role in ("translation_model", "engineering_context_model"):
-        profile = profiles.get(role) if isinstance(profiles.get(role), dict) else {}
-        selected[role] = {key: value for key, value in profile.items() if key != "api_key"}
-    selected["runtime"] = {
-        "base_url": cfg.get("base_url"), "model": cfg.get("model"),
-        "temperature": cfg.get("temperature"), "json_mode": cfg.get("json_mode"),
-        "use_mock": cfg.get("use_mock"),
-    }
-    return hashlib.sha256(json.dumps(selected, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
-
-
 def _provisional_signature(asset: Asset) -> tuple[str, str, str]:
     cfg = config_store.get()
     glossary = glossary_fingerprint()
     if asset.suffix == ".docx":
-        model = _docx_model_fingerprint(cfg)
+        model = docx_model_fingerprint(cfg)
         raw = "|".join([asset.sha256, DOCX_PIPELINE_VERSION, model, glossary, DOCX_PROMPT_VERSION])
     else:
         model = model_fingerprint(cfg)
@@ -164,10 +180,17 @@ async def create_translation(
     version = TranslationVersion(
         asset_id=asset.id, created_by_id=user.id, signature=signature, status="queued",
         model_fingerprint=model_fp, glossary_version=glossary_fp,
+        parser_version=DOCX_PIPELINE_VERSION if asset.suffix == ".docx" else "",
     )
     db.add(version)
     db.flush()
     task = create_task(db, kind="document_translation", user_id=user.id, document_id=doc.id, version_id=version.id)
+    if asset.suffix == ".docx":
+        task.result = {
+            "pipeline_version": DOCX_PIPELINE_VERSION,
+            "prompt_version": DOCX_PROMPT_VERSION,
+            "config_fingerprint": model_fp,
+        }
     db.add(AuditEvent(actor_id=user.id, action="translation_create", asset_id=asset.id,
                       metadata_json={"version_id": version.id}))
     # The RQ worker may start immediately in another process; persist before enqueueing.
@@ -175,10 +198,14 @@ async def create_translation(
     try:
         mode = enqueue(task.id, "worker.run_document_task")
     except Exception as err:
-        task.status, task.stage, task.error = "error", "入队失败", str(err)
-        version.status, version.error = "error", str(err)
+        public_error = "任务队列暂时不可用，请稍后重试"
+        task.status, task.stage, task.error = "error", "入队失败", public_error
+        version.status, version.error = "error", public_error
         db.commit()
-        raise HTTPException(503, "任务队列不可用，请稍后重试") from err
+        logging.getLogger("uvicorn.error").warning(
+            "文档翻译任务入队失败 task_id=%s type=%s", task.id, type(err).__name__
+        )
+        raise HTTPException(503, public_error) from None
     if mode == "inline":
         background.add_task(run_document_task_async, task.id)
     return {"reused": False, "task_id": task.id, "version": _version(version)}
@@ -370,30 +397,38 @@ def _download_response(descriptor: int, size: int, filename: str, media_type: st
     })
 
 
+def _resolve_version_download(
+    doc: UserDocument, version: TranslationVersion | None, asset: Asset | None,
+) -> tuple[int, int, str, str]:
+    if (
+        not version or not asset or version.asset_id != doc.asset_id
+        or asset.id != doc.asset_id or version.deleted_at is not None
+    ):
+        raise HTTPException(404, "翻译版本不存在")
+    if version.status != "done":
+        raise HTTPException(409, "翻译尚未完成")
+    if asset.suffix == ".docx":
+        root = OUTPUT_DIR / "documents" / asset.id / version.id
+        descriptor, size = _open_controlled_version_file(version.output_path, root)
+        return descriptor, size, f"{Path(doc.filename).stem}_中文.docx", (
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        )
+    if asset.suffix == ".pdf":
+        # Never accept another version's artifact merely because it is under
+        # the same asset.  Older non-versioned paths are intentionally rejected.
+        root = PARSE_DIR / asset.id / "versions" / version.id
+        descriptor, size = _open_controlled_version_file(version.pdf_path, root)
+        return descriptor, size, f"{Path(doc.filename).stem}_中文.pdf", "application/pdf"
+    raise HTTPException(409, "该文档类型暂不支持下载译文")
+
+
 @router.get("/api/documents/{document_id}/translations/{version_id}/download")
 async def download_translation(document_id: str, version_id: str,
                                db: Session = Depends(get_db), user: User = Depends(current_user)):
     doc = require_document(db, user, document_id)
     version = db.get(TranslationVersion, version_id)
-    if not version or version.asset_id != doc.asset_id or version.deleted_at is not None:
-        raise HTTPException(404, "翻译版本不存在")
-    if version.status != "done":
-        raise HTTPException(409, "翻译尚未完成")
     asset = db.get(Asset, doc.asset_id)
-    if not asset:
-        raise HTTPException(404, "翻译版本不存在")
-    if asset.suffix == ".docx":
-        root = OUTPUT_DIR / "documents" / asset.id / version.id
-        descriptor, size = _open_controlled_version_file(version.output_path, root)
-        filename = f"{Path(doc.filename).stem}_中文.docx"
-        media = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
-    elif asset.suffix == ".pdf":
-        root = PARSE_DIR / asset.id
-        descriptor, size = _open_controlled_version_file(version.pdf_path, root)
-        filename = f"{Path(doc.filename).stem}_中文.pdf"
-        media = "application/pdf"
-    else:
-        raise HTTPException(409, "该文档类型暂不支持下载译文")
+    descriptor, size, filename, media = _resolve_version_download(doc, version, asset)
     db.add(AuditEvent(actor_id=user.id, action="translation_download", asset_id=doc.asset_id,
                       metadata_json={"version_id": version.id}))
     return _download_response(descriptor, size, filename, media)
@@ -420,11 +455,10 @@ async def download_pdf(document_id: str, version_id: str, db: Session = Depends(
     if asset and asset.suffix == ".docx":
         raise HTTPException(409, "DOCX 版本请下载 Word 译文。")
     version = db.get(TranslationVersion, version_id)
-    if not version or version.asset_id != doc.asset_id or not version.pdf_path or not Path(version.pdf_path).is_file():
-        raise HTTPException(404, "PDF尚未生成")
+    descriptor, size, filename, media = _resolve_version_download(doc, version, asset)
     db.add(AuditEvent(actor_id=user.id, action="download_pdf", asset_id=doc.asset_id,
                       metadata_json={"version_id": version.id}))
-    return FileResponse(version.pdf_path, filename=f"{Path(doc.filename).stem}_中文.pdf")
+    return _download_response(descriptor, size, filename, media)
 
 
 @router.post("/api/documents/{document_id}/exports")

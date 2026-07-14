@@ -18,6 +18,8 @@ from core.translation_quality import validate_translation
 
 
 PROMPT_VERSION = "document-ir-v1"
+DOCX_PIPELINE_VERSION = "layout_docx:1"
+DOCX_PROMPT_VERSION = "layout-docx-v1"
 
 
 def glossary_fingerprint(glossary: dict | None = None) -> str:
@@ -32,6 +34,21 @@ def model_fingerprint(cfg: dict | None = None) -> str:
     if not safe:
         safe = {"legacy": {"base_url": cfg.get("base_url"), "model": cfg.get("model")}}
     return hashlib.sha256(json.dumps(safe, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+
+
+def docx_model_fingerprint(cfg: dict) -> str:
+    """Hash only non-secret settings that affect layout-DOCX translation."""
+    profiles = cfg.get("model_profiles") if isinstance(cfg.get("model_profiles"), dict) else {}
+    selected = {}
+    for role in ("translation_model", "engineering_context_model"):
+        profile = profiles.get(role) if isinstance(profiles.get(role), dict) else {}
+        selected[role] = {key: value for key, value in profile.items() if key != "api_key"}
+    selected["runtime"] = {
+        "base_url": cfg.get("base_url"), "model": cfg.get("model"),
+        "temperature": cfg.get("temperature"), "json_mode": cfg.get("json_mode"),
+        "use_mock": cfg.get("use_mock"),
+    }
+    return hashlib.sha256(json.dumps(selected, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
 
 
 def version_signature(ir: DocumentIR, cfg: dict | None = None, glossary: dict | None = None) -> str:

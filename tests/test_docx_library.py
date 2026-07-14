@@ -67,6 +67,7 @@ def library_env(tmp_path, monkeypatch, db_session):
     monkeypatch.setattr(worker, "OUTPUT_DIR", outputs)
     monkeypatch.setattr(worker, "SessionLocal", factory)
     monkeypatch.setattr(task_queue, "SessionLocal", factory)
+    monkeypatch.setattr(document_api, "SessionLocal", factory)
     monkeypatch.setattr(document_api, "enqueue", lambda *_args: "rq")
     cfg = {
         "base_url": "http://internal/v1", "model": "translate-a", "temperature": 0.2,
@@ -247,6 +248,131 @@ def test_pdf_upload_and_unsupported_docx_reader_are_explicit(db_session, library
     db_session.add(version); db_session.commit()
     assert client.get(f"/api/documents/{docx_id}/read/{version.id}").status_code == 409
     assert client.post(f"/api/documents/{docx_id}/exports", json={"version_id": version.id}).status_code == 409
+
+
+def test_pdf_download_isolated_per_version_and_old_route_uses_same_guard(db_session, library_env):
+    client = _client(db_session, library_env.alice)
+    response = client.post("/api/documents", files={"file": ("source.pdf", _pdf_bytes())})
+    document = db_session.get(UserDocument, response.json()["document_id"])
+    first = TranslationVersion(id="pdf-v1", asset_id=document.asset_id, created_by_id=library_env.alice.id,
+                               signature="1" * 64, status="done")
+    second = TranslationVersion(id="pdf-v2", asset_id=document.asset_id, created_by_id=library_env.alice.id,
+                                signature="2" * 64, status="done")
+    second_root = library_env.parsed / document.asset_id / "versions" / second.id
+    second_root.mkdir(parents=True); second_file = second_root / "translated.pdf"; second_file.write_bytes(_pdf_bytes())
+    first.pdf_path = str(second_file); second.pdf_path = str(second_file)
+    db_session.add_all((first, second)); db_session.commit()
+    unified = f"/api/documents/{document.id}/translations/{first.id}/download"
+    legacy = f"/api/documents/{document.id}/exports/{first.id}/pdf"
+    assert client.get(unified).status_code == client.get(legacy).status_code == 404
+
+    first_root = library_env.parsed / document.asset_id / "versions" / first.id
+    first_root.mkdir(parents=True); first_file = first_root / "translated.pdf"; first_file.write_bytes(_pdf_bytes())
+    first.pdf_path = str(first_file); db_session.commit()
+    assert client.get(unified).status_code == client.get(legacy).status_code == 200
+    first.status = "queued"; db_session.commit()
+    assert client.get(unified).status_code == client.get(legacy).status_code == 409
+    first.status = "done"
+    from models import utcnow
+    first.deleted_at = utcnow(); db_session.commit()
+    assert client.get(unified).status_code == client.get(legacy).status_code == 404
+    first.deleted_at = None
+    first_file.unlink(); outside = library_env.parsed / "outside.pdf"; outside.write_bytes(_pdf_bytes())
+    first_file.symlink_to(outside); first.pdf_path = str(first_file); db_session.commit()
+    assert client.get(unified).status_code == client.get(legacy).status_code == 404
+
+
+@pytest.mark.parametrize("failure_point", ["register", "commit"])
+def test_failed_upload_registration_compensates_new_blob(db_session, library_env, monkeypatch, failure_point):
+    if failure_point == "register":
+        original_register = document_api.register_document
+        def flushed_then_failed(*args, **kwargs):
+            original_register(*args, **kwargs)
+            raise RuntimeError("flush failed")
+        monkeypatch.setattr(document_api, "register_document", flushed_then_failed)
+    else:
+        monkeypatch.setattr(db_session, "commit", lambda: (_ for _ in ()).throw(RuntimeError("precommit failed")))
+    response = _client(db_session, library_env.alice).post(
+        "/api/documents", files={"file": ("new.docx", _docx_bytes("Unique precommit text"))}
+    )
+    assert response.status_code == 500
+    assert not list(library_env.content.glob("*/*.docx"))
+    with library_env.factory() as verification:
+        assert verification.scalar(select(Asset)) is None
+
+
+def test_uncertain_commit_and_existing_blob_are_never_deleted(db_session, library_env, monkeypatch):
+    client = _client(db_session, library_env.alice)
+    original_commit = db_session.commit
+    def committed_then_raised():
+        original_commit()
+        raise RuntimeError("socket closed after commit")
+    monkeypatch.setattr(db_session, "commit", committed_then_raised)
+    payload = _docx_bytes("Committed document")
+    response = client.post("/api/documents", files={"file": ("committed.docx", payload)})
+    assert response.status_code == 500
+    blobs = list(library_env.content.glob("*/*.docx"))
+    assert len(blobs) == 1 and blobs[0].read_bytes() == payload
+    with library_env.factory() as verification:
+        assert verification.scalar(select(Asset)) is not None
+
+    monkeypatch.setattr(db_session, "commit", original_commit)
+    monkeypatch.setattr(document_api, "register_document", lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError("concurrent failure")))
+    again = client.post("/api/documents", files={"file": ("same.docx", payload)})
+    assert again.status_code == 500 and blobs[0].is_file()
+
+
+def test_queued_docx_rejects_changed_config_without_output(db_session, library_env, monkeypatch):
+    client = _client(db_session, library_env.alice)
+    document_id = _upload(client).json()["document_id"]
+    created = client.post(f"/api/documents/{document_id}/translations").json()
+    called = False
+    async def must_not_run(*_args, **_kwargs):
+        nonlocal called
+        called = True
+        raise AssertionError
+    monkeypatch.setattr(worker, "translate_layout_docx", must_not_run)
+    library_env.cfg["model_profiles"]["translation_model"]["model"] = "changed-after-queue"
+    asyncio.run(worker.run_document_task_async(created["task_id"]))
+    db_session.expire_all()
+    task = db_session.get(TaskRecord, created["task_id"])
+    version = db_session.get(TranslationVersion, created["version"]["id"])
+    assert not called and task.status == version.status == "error"
+    assert task.error == version.error == "配置已变化，请新建翻译版本"
+    assert not (library_env.outputs / "documents" / version.asset_id / version.id).exists()
+
+
+def test_running_docx_uses_one_frozen_config_snapshot(db_session, library_env, monkeypatch):
+    client = _client(db_session, library_env.alice)
+    document_id = _upload(client).json()["document_id"]
+    created = client.post(f"/api/documents/{document_id}/translations").json()
+    observed = []
+    async def inspect_config(*args, services, **kwargs):
+        observed.append(services.cfg["model_profiles"]["translation_model"]["model"])
+        library_env.cfg["model_profiles"]["translation_model"]["model"] = "mutated-during-run"
+        await asyncio.sleep(0)
+        observed.append(services.cfg["model_profiles"]["translation_model"]["model"])
+        return await _fake_translate(*args, services=services, **kwargs)
+    monkeypatch.setattr(worker, "translate_layout_docx", inspect_config)
+    asyncio.run(worker.run_document_task_async(created["task_id"]))
+    assert observed == ["translate-a", "translate-a"]
+
+
+def test_enqueue_failure_is_redacted_everywhere(db_session, library_env, monkeypatch, caplog):
+    client = _client(db_session, library_env.alice)
+    document_id = _upload(client).json()["document_id"]
+    monkeypatch.setattr(document_api, "enqueue", lambda *_args: (_ for _ in ()).throw(
+        RuntimeError("postgres://secret api_key=top-secret")
+    ))
+    with caplog.at_level("WARNING"):
+        response = client.post(f"/api/documents/{document_id}/translations")
+    assert response.status_code == 503
+    assert "secret" not in response.text and "postgres" not in response.text
+    version = db_session.scalar(select(TranslationVersion).order_by(TranslationVersion.created_at.desc()))
+    task = db_session.scalar(select(TaskRecord).where(TaskRecord.version_id == version.id))
+    assert task.error == version.error == "任务队列暂时不可用，请稍后重试"
+    assert "secret" not in caplog.text and "postgres" not in caplog.text
+    assert all("secret" not in json.dumps(event.metadata_json) for event in db_session.scalars(select(AuditEvent)).all())
 
 
 def test_worker_duplicate_delivery_cancel_and_error_are_safe(db_session, library_env, monkeypatch):
