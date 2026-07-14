@@ -18,7 +18,7 @@ import zipfile
 import zlib
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from typing import Mapping
+from typing import Callable, Mapping
 
 from lxml import etree as ET
 
@@ -39,6 +39,12 @@ _MAX_RATIO = 1_000
 _MAX_XML = 32 * 1024 * 1024
 _MAX_XML_TOTAL = 128 * 1024 * 1024
 _READ_ERRORS = (zipfile.BadZipFile, RuntimeError, EOFError, zlib.error)
+CancelledCb = Callable[[], bool]
+
+
+def _cancelled(callback: CancelledCb | None) -> None:
+    if callback is not None and callback():
+        raise InterruptedError("DOCX 包处理已取消")
 
 
 @dataclass(frozen=True)
@@ -170,13 +176,14 @@ def _open_checked(path: Path) -> tuple[zipfile.ZipFile, tuple[zipfile.ZipInfo, .
     return archive, infos
 
 
-def _read_member(archive: zipfile.ZipFile, info: zipfile.ZipInfo, *, limit: int | None = None) -> tuple[bytes, str]:
+def _read_member(archive: zipfile.ZipFile, info: zipfile.ZipInfo, *, limit: int | None = None, cancelled: CancelledCb | None = None) -> tuple[bytes, str]:
     digest = hashlib.sha256()
     chunks: list[bytes] = []
     size = 0
     try:
         with archive.open(info) as stream:
             while chunk := stream.read(65536):
+                _cancelled(cancelled)
                 size += len(chunk)
                 if limit is not None and size > limit:
                     raise ValueError(f"DOCX XML 部件超过安全上限：{info.filename}")
@@ -189,12 +196,13 @@ def _read_member(archive: zipfile.ZipFile, info: zipfile.ZipInfo, *, limit: int 
     return data, digest.hexdigest()
 
 
-def _hash_member(archive: zipfile.ZipFile, info: zipfile.ZipInfo) -> str:
+def _hash_member(archive: zipfile.ZipFile, info: zipfile.ZipInfo, cancelled: CancelledCb | None = None) -> str:
     digest = hashlib.sha256()
     size = 0
     try:
         with archive.open(info) as stream:
             while chunk := stream.read(65536):
+                _cancelled(cancelled)
                 size += len(chunk); digest.update(chunk)
     except _READ_ERRORS as exc:
         raise ValueError(f"DOCX 成员校验失败：{info.filename}") from exc
@@ -203,11 +211,12 @@ def _hash_member(archive: zipfile.ZipFile, info: zipfile.ZipInfo) -> str:
     return digest.hexdigest()
 
 
-def _copy_member(archive: zipfile.ZipFile, target: zipfile.ZipFile, info: zipfile.ZipInfo) -> None:
+def _copy_member(archive: zipfile.ZipFile, target: zipfile.ZipFile, info: zipfile.ZipInfo, cancelled: CancelledCb | None = None) -> None:
     size = 0
     try:
         with archive.open(info) as source, target.open(copy.copy(info), "w") as destination:
             while chunk := source.read(65536):
+                _cancelled(cancelled)
                 size += len(chunk); destination.write(chunk)
     except _READ_ERRORS as exc:
         raise ValueError(f"DOCX 成员校验失败：{info.filename}") from exc
@@ -380,7 +389,7 @@ def _snapshot(
     return DocxSnapshot(tuple(parts), opaque, structure, tuple(preserved), textboxes, tuple(sorted(images)), sections, page_breaks, non_text, paragraphs, runs, external_relationships)
 
 
-def scan_docx(path: str | os.PathLike[str]) -> DocxScan:
+def scan_docx(path: str | os.PathLike[str], *, cancelled: CancelledCb | None = None) -> DocxScan:
     source = Path(path)
     archive, infos = _open_checked(source)
     roots: dict[str, ET._Element] = {}
@@ -392,15 +401,16 @@ def scan_docx(path: str | os.PathLike[str]) -> DocxScan:
     valid_main_content_type = False
     try:
         for info in infos:
+            _cancelled(cancelled)
             is_xml = info.filename.endswith((".xml", ".rels"))
             if is_xml:
                 if info.file_size > _MAX_XML: raise ValueError("DOCX XML 部件超过安全上限")
                 xml_total += info.file_size
                 if xml_total > _MAX_XML_TOTAL: raise ValueError("DOCX XML 总大小超过安全上限")
-                data, digest = _read_member(archive, info, limit=_MAX_XML)
+                data, digest = _read_member(archive, info, limit=_MAX_XML, cancelled=cancelled)
             else:
                 data = b""
-                digest = _hash_member(archive, info)
+                digest = _hash_member(archive, info, cancelled)
             digests[info.filename] = digest
             if is_xml:
                 root = _parse(data, info.filename)
@@ -461,13 +471,13 @@ def _serialize(root: ET._Element) -> bytes:
     return ET.tostring(root, encoding=info.encoding or "UTF-8", xml_declaration=True, standalone=info.standalone if info.standalone in (True, False) else None)
 
 
-def patch_docx(source: str | os.PathLike[str], output: str | os.PathLike[str], translations: Mapping[str, str]) -> None:
+def patch_docx(source: str | os.PathLike[str], output: str | os.PathLike[str], translations: Mapping[str, str], *, scan: DocxScan | None = None, cancelled: CancelledCb | None = None) -> DocxSnapshot:
     source_path, output_path = Path(source), Path(output)
     if source_path.resolve() == output_path.resolve():
         raise ValueError("DOCX 输出不能覆盖源文件")
     if not isinstance(translations, Mapping) or any(not isinstance(k, str) or not isinstance(v, str) for k, v in translations.items()):
         raise ValueError("DOCX 翻译必须是 ID 到字符串的映射")
-    scan = scan_docx(source_path)
+    scan = scan or scan_docx(source_path, cancelled=cancelled)
     expected = {item.id for item in scan.items}
     if set(translations) != expected or len(translations) != len(expected):
         raise ValueError("DOCX 翻译 ID 集与扫描结果不一致")
@@ -482,8 +492,9 @@ def patch_docx(source: str | os.PathLike[str], output: str | os.PathLike[str], t
         with zipfile.ZipFile(temp, "w") as target:
             target.comment = archive.comment
             for info in infos:
+                _cancelled(cancelled)
                 if info.filename in by_part:
-                    data, _ = _read_member(archive, info)
+                    data, _ = _read_member(archive, info, cancelled=cancelled)
                     root = _parse(data, info.filename)
                     paragraphs = list(root.iter(f"{{{W}}}p"))
                     for item in by_part[info.filename]:
@@ -505,12 +516,14 @@ def patch_docx(source: str | os.PathLike[str], output: str | os.PathLike[str], t
                     data = _serialize(root)
                     target.writestr(copy.copy(info), data)
                 else:
-                    _copy_member(archive, target, info)
-        after = docx_snapshot(temp)
+                    _copy_member(archive, target, info, cancelled)
+        after = scan_docx(temp, cancelled=cancelled).snapshot
         if scan.snapshot != after:
             changed = [field for field in scan.snapshot.__dataclass_fields__ if getattr(scan.snapshot, field) != getattr(after, field)]
             raise ValueError("DOCX 结构校验失败：" + ", ".join(changed))
+        _cancelled(cancelled)
         os.replace(temp, output_path); temp = None
+        return after
     except _READ_ERRORS as exc:
         raise ValueError("DOCX 文件损坏或已加密") from exc
     finally:

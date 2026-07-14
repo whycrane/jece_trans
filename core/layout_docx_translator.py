@@ -8,6 +8,7 @@ import os
 import re
 import shutil
 import tempfile
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping
@@ -43,15 +44,18 @@ def _cancel(callback: CancelledCb) -> None:
         raise asyncio.CancelledError("DOCX 翻译已取消")
 
 
-async def _package_io(function: Any, *args: Any) -> Any:
+async def _package_io(function: Any, *args: Any, **kwargs: Any) -> Any:
     """Run blocking OPC work off-loop and never leave a writer behind."""
-    task = asyncio.create_task(asyncio.to_thread(function, *args))
+    stop = threading.Event()
+    task = asyncio.create_task(asyncio.to_thread(function, *args, cancelled=stop.is_set, **kwargs))
     try:
         return await asyncio.shield(task)
     except asyncio.CancelledError:
         # The package functions publish only after validation. Awaiting the
         # worker prevents staging cleanup racing a still-running thread.
-        await asyncio.shield(task)
+        stop.set()
+        try: await asyncio.shield(task)
+        except InterruptedError: pass
         raise
 
 
@@ -246,8 +250,9 @@ async def translate_layout_docx(
         with tempfile.NamedTemporaryFile(prefix=f".{output_path.name}.", suffix=".docx", dir=output_path.parent, delete=False) as h: staged_output = Path(h.name)
         with tempfile.NamedTemporaryFile(prefix=f".{report_file.name}.", suffix=".json", dir=report_file.parent, delete=False) as h: staged_report = Path(h.name)
         _cancel(cancelled); progress(STAGES[5], 0, 1)
-        await _package_io(patch_docx, source_path, staged_output, translations)
-        after = (await _package_io(scan_docx, staged_output)).snapshot
+        after = await _package_io(
+            patch_docx, source_path, staged_output, translations, scan=scan
+        )
         if scan.snapshot != after: raise ValueError("DOCX 结构校验失败")
         progress(STAGES[5], 1, 1)
         _cancel(cancelled); progress(STAGES[6], 0, 1)
