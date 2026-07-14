@@ -20,8 +20,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Protocol
 
-from sqlalchemy.orm import Session
-
 import config_store
 from config import settings
 from core.engineering_context import (
@@ -73,6 +71,9 @@ _MAX_CONTEXT_VALUE_CHARS = 60
 _MAX_CONTEXT_VALUES = 3
 _MAX_CONTEXT_PROMPT_CHARS = 30_000
 _TERM_CATEGORIES = {"equipment", "process", "instrument", "control", "material", "document", "other"}
+_MAX_LOCKED_TERMS = 250
+_MAX_TASK_TERMS = 500
+_MAX_MEMORY_TEXTS = 100
 
 
 @dataclass(frozen=True)
@@ -114,25 +115,28 @@ class EngineeringServices(Protocol):
 class DefaultEngineeringServices:
     """Internal-model defaults; database term memory remains explicitly injected.
 
-    ``memory_loader`` and ``term_observer`` are intentionally callbacks rather
-    than hidden sessions.  A worker owns its transaction lifetime and may pass
-    adapters around :mod:`core.term_memory`.
+    ``session_factory`` must expose SQLAlchemy's ``begin()`` context manager.
+    Lookup and observation each receive a fresh short transaction; no session is
+    retained across model or rendering waits. Callback adapters remain available
+    when the worker owns an equivalent short-transaction repository boundary.
     """
 
     def __init__(
         self,
         *,
         cfg: dict | None = None,
-        db: Session | None = None,
+        session_factory: Any | None = None,
         memory_loader: Callable[[DomainProfile, Iterable[str]], Iterable[Any]] | None = None,
         term_observer: Callable[[str, Iterable[Mapping[str, Any]]], Any] | None = None,
     ) -> None:
         self.cfg = cfg
-        self.db = db
+        self._session_factory = session_factory
         self._memory_loader = memory_loader
         self._term_observer = term_observer
-        self.memory_enabled = bool(db is not None or memory_loader is not None or term_observer is not None)
-        self.memory_write_enabled = bool(db is not None or term_observer is not None)
+        self.memory_enabled = bool(
+            session_factory is not None or memory_loader is not None or term_observer is not None
+        )
+        self.memory_write_enabled = bool(session_factory is not None or term_observer is not None)
 
     def _cfg(self) -> dict:
         return self.cfg if self.cfg is not None else config_store.get()
@@ -143,22 +147,24 @@ class DefaultEngineeringServices:
     def memory_terms(self, profile: DomainProfile, texts: Iterable[str]) -> Iterable[Any]:
         if self._memory_loader:
             return self._memory_loader(profile, texts)
-        if self.db is None:
+        if self._session_factory is None:
             return ()
         candidates = _memory_lookup_candidates(texts)
         if not candidates:
             return ()
-        rows = lookup_memory_terms(
-            self.db, candidates, profile.disciplines[0], limit=min(500, len(candidates))
-        )
-        return tuple({
-            "source": row.source,
-            "target": row.target,
-            "category": row.category,
-            "confidence": row.confidence,
-            "protected": row.locked,
-            "ambiguous": row.conflict_count > 0,
-        } for row in rows)
+        with self._session_factory.begin() as db:
+            rows = lookup_memory_terms(
+                db, candidates, profile.disciplines[0], limit=min(500, len(candidates))
+            )
+            # Detach plain immutable values before closing the transaction.
+            return tuple({
+                "source": row.source,
+                "target": row.target,
+                "category": row.category,
+                "confidence": row.confidence,
+                "protected": row.locked,
+                "ambiguous": row.conflict_count > 0,
+            } for row in rows)
 
     async def detect_domain(self, samples: Iterable[Mapping[str, Any]]) -> DomainProfile:
         return await detect_domain(samples, llm, self._cfg())
@@ -199,9 +205,11 @@ class DefaultEngineeringServices:
         if self._term_observer is not None:
             result = self._term_observer(discipline, observations)
             return await result if inspect.isawaitable(result) else result
-        if self.db is None:
+        if self._session_factory is None:
             return None
-        return persist_term_observations(self.db, discipline, observations)
+        with self._session_factory.begin() as db:
+            rows = persist_term_observations(db, discipline, observations)
+            return tuple(row.id for row in rows)
 
 
 def _bounded_context_text(value: Any) -> str:
@@ -241,19 +249,41 @@ def _bounded_model_context(
 
 
 def _memory_lookup_candidates(texts: Iterable[str]) -> tuple[str, ...]:
-    candidates: list[str] = []
-    seen: set[str] = set()
-    for text in texts:
+    all_texts = list(texts)
+    if len(all_texts) > _MAX_MEMORY_TEXTS:
+        all_texts = [
+            all_texts[(index * (len(all_texts) - 1)) // (_MAX_MEMORY_TEXTS - 1)]
+            for index in range(_MAX_MEMORY_TEXTS)
+        ]
+    per_text: list[list[str]] = []
+    for text in all_texts:
         words = _WORD.findall(text)[:40]
+        local: list[str] = []
         for width in range(1, min(_MAX_TERM_WORDS, len(words)) + 1):
             for offset in range(0, len(words) - width + 1):
                 phrase = " ".join(words[offset:offset + width])
+                if phrase and len(phrase) <= _MAX_TERM_SOURCE:
+                    local.append(phrase)
+        per_text.append(local)
+
+    candidates: list[str] = []
+    seen: set[str] = set()
+    depth = 0
+    while len(candidates) < 500:
+        found = False
+        for local in per_text:
+            if depth < len(local):
+                found = True
+                phrase = local[depth]
                 key = _normalise_phrase(phrase)
-                if phrase and len(phrase) <= _MAX_TERM_SOURCE and key not in seen:
+                if key not in seen:
                     seen.add(key)
                     candidates.append(phrase)
                     if len(candidates) >= 500:
                         return tuple(candidates)
+        if not found:
+            break
+        depth += 1
     return tuple(candidates)
 
 
@@ -311,9 +341,79 @@ def _normalise_response(response: Any) -> tuple[dict[str, str], bool]:
     return result, duplicate
 
 
-def _hits(text: str, terms: Iterable[TaskTerm]) -> tuple[TaskTerm, ...]:
-    folded = text.casefold()
-    return tuple(term for term in terms if term.source.casefold() in folded)
+def _term_tokens(value: str) -> tuple[str, ...]:
+    normalised = unicodedata.normalize("NFKC", value).casefold()
+    return tuple(
+        token for token in re.findall(r"\w+|[^\w\s]", normalised, re.UNICODE)
+        if token not in {"-", "‐", "‑", "–", "—"}
+    )
+
+
+def _select_active_terms(plan: TaskTermPlan) -> tuple[TaskTerm, ...]:
+    conflicts = {source.casefold() for source in plan.conflicts}
+    ranked = sorted(
+        plan.terms,
+        key=lambda term: (
+            not term.protected,
+            term.ambiguous or term.source.casefold() in conflicts,
+            -term.confidence,
+            -len(term.source),
+            _normalise_phrase(term.source),
+        ),
+    )
+    return tuple(ranked[:_MAX_TASK_TERMS])
+
+
+class _TermMatcher:
+    """One Unicode tokenization plus a bounded trie walk per text."""
+
+    def __init__(self, terms: tuple[TaskTerm, ...]) -> None:
+        self.terms = terms
+        self._trie: dict[str, Any] = {}
+        for index, term in enumerate(terms):
+            node = self._trie
+            for token in _term_tokens(term.source):
+                node = node.setdefault(token, {})
+            node.setdefault(None, []).append(index)
+        self.scan_count = 0
+
+    def find(self, text: str) -> tuple[TaskTerm, ...]:
+        self.scan_count += 1
+        tokens = _term_tokens(text)
+        found: list[TaskTerm] = []
+        seen: set[int] = set()
+        for start in range(len(tokens)):
+            node = self._trie
+            end = start
+            while end < len(tokens):
+                token = tokens[end]
+                child = node.get(token)
+                if child is None:
+                    break
+                node = child
+                for index in node.get(None, ()):
+                    if index not in seen:
+                        seen.add(index)
+                        found.append(self.terms[index])
+                end += 1
+        return tuple(found)
+
+    def index(self, items: Iterable[ExcelTextItem]) -> dict[str, tuple[TaskTerm, ...]]:
+        return {item.id: self.find(item.text) for item in items}
+
+
+def _bounded_locked_terms(locked: Mapping[str, str]) -> dict[str, str]:
+    entries = sorted(
+        ((str(source).strip(), str(target).strip()) for source, target in locked.items()),
+        key=lambda item: (_normalise_phrase(item[0]), item[1]),
+    )
+    return {
+        source: target for source, target in entries
+        if source and target
+    } if len(entries) <= _MAX_LOCKED_TERMS else {
+        source: target for source, target in entries[:_MAX_LOCKED_TERMS]
+        if source and target
+    }
 
 
 def _contexts(items: Iterable[ExcelTextItem]) -> dict[str, dict[str, Any]]:
@@ -335,6 +435,7 @@ async def _request_exact(
     protected: Mapping[str, ProtectedText],
     profile: DomainProfile,
     plan: TaskTermPlan,
+    hit_index: Mapping[str, tuple[TaskTerm, ...]],
     cancelled: CancelledCb,
 ) -> tuple[dict[str, str], str | None]:
     payload = {_business_id(item): protected[item.id].text for item in batch}
@@ -343,7 +444,7 @@ async def _request_exact(
     batch_terms = tuple(dict.fromkeys(
         term
         for item in batch
-        for term in _hits(item.text, plan.terms)
+        for term in hit_index.get(item.id, ())
         if term.protected or (
             not term.ambiguous
             and term.confidence >= _MEMORY_CONFIDENCE
@@ -367,7 +468,7 @@ async def _request_exact(
         return {}, "工程占位符校验失败"
     for item in batch:
         translated = values[_business_id(item)]
-        for term in _hits(item.text, plan.terms):
+        for term in hit_index.get(item.id, ()):
             if term.protected and term.target not in translated:
                 return {}, "锁定术语校验失败"
     return values, None
@@ -378,6 +479,7 @@ async def _translate_items(
     services: EngineeringServices,
     profile: DomainProfile,
     plan: TaskTermPlan,
+    hit_index: Mapping[str, tuple[TaskTerm, ...]],
     progress: ProgressCb,
     cancelled: CancelledCb,
     *,
@@ -396,7 +498,7 @@ async def _translate_items(
         _cancel(cancelled)
         batch = candidates[offset : offset + effective_batch]
         values, reason = await _request_exact(
-            services, batch, protected, profile, plan, cancelled
+            services, batch, protected, profile, plan, hit_index, cancelled
         )
         if reason is not None:
             # The first whole-batch attempt consumes one retry unit for every ID.
@@ -407,7 +509,7 @@ async def _translate_items(
                 single_reason = reason
                 for _ in range(max(0, retries - 1)):
                     single, single_reason = await _request_exact(
-                        services, [item], protected, profile, plan, cancelled
+                        services, [item], protected, profile, plan, hit_index, cancelled
                     )
                     if single_reason is None:
                         values.update(single)
@@ -439,7 +541,8 @@ def _quality_findings(
     translations: Mapping[str, str],
     translated_ids: Iterable[str],
     plan: TaskTermPlan,
-) -> tuple[list[str], list[dict[str, str]], list[str]]:
+    hit_index: Mapping[str, tuple[TaskTerm, ...]],
+) -> tuple[list[str], list[dict[str, str]], list[str], int]:
     translated_set = set(translated_ids)
     residual: list[str] = []
     term_issues: list[dict[str, str]] = []
@@ -452,16 +555,18 @@ def _quality_findings(
         remainder = protect_engineering_text(translated).text
         if _ENGLISH.search(remainder):
             residual.append(_business_id(item))
-        for term in _hits(item.text, plan.terms):
+        for term in hit_index.get(item.id, ()):
             if term.ambiguous or term.source.casefold() in conflict_keys or term.confidence < _MEMORY_CONFIDENCE:
                 low_confidence.append(_business_id(item))
                 continue
             if term.target not in translated:
-                term_issues.append({"id": _business_id(item), "term": term.source})
+                term_issues.append({"id": _business_id(item), "reason": "术语未采用"})
+    unique_low_confidence = list(dict.fromkeys(low_confidence))
     return (
         list(dict.fromkeys(residual))[:_MAX_REPORT_IDS],
         term_issues[:_MAX_REPORT_IDS],
-        list(dict.fromkeys(low_confidence))[:_MAX_REPORT_IDS],
+        unique_low_confidence[:_MAX_REPORT_IDS],
+        len(unique_low_confidence),
     )
 
 
@@ -470,6 +575,7 @@ def _memory_observations(
     translations: Mapping[str, str],
     translated_ids: Iterable[str],
     plan: TaskTermPlan,
+    hit_index: Mapping[str, tuple[TaskTerm, ...]],
 ) -> list[dict[str, Any]]:
     translated_set = set(translated_ids)
     full_cells = {
@@ -489,7 +595,11 @@ def _memory_observations(
                     )
     conflicts = {source.casefold() for source in plan.conflicts}
     observations = []
-    for term in plan.terms:
+    cells_by_term: dict[TaskTerm, list[str]] = {}
+    for item_id, terms in hit_index.items():
+        for term in terms:
+            cells_by_term.setdefault(term, []).append(item_id)
+    for term, matching_ids in cells_by_term.items():
         source = term.source.strip()
         target = term.target.strip()
         if (
@@ -510,10 +620,8 @@ def _memory_observations(
         ):
             continue
         used = any(
-            item.id in translated_set
-            and source.casefold() in item.text.casefold()
-            and target in translations[item.id]
-            for item in items
+            item_id in translated_set and target in translations[item_id]
+            for item_id in matching_ids
         )
         if used:
             observations.append({
@@ -558,6 +666,34 @@ def _cell_statistics(total: int, translated: int, failed: int) -> dict[str, int]
     }
 
 
+def _safe_report_label(value: str, source_values: set[str], limit: int = 40) -> str:
+    cleaned = " ".join(value.split())[:limit]
+    normalised = _normalise_phrase(cleaned)
+    if not cleaned or protect_engineering_text(cleaned).tokens:
+        return ""
+    for source in source_values:
+        if normalised == source or normalised in source or source in normalised:
+            return ""
+    return cleaned
+
+
+def _report_domain(profile: DomainProfile, items: tuple[ExcelTextItem, ...]) -> dict[str, Any]:
+    source_values = {_normalise_phrase(item.text) for item in items if item.text.strip()}
+
+    def label(value: str, fallback: str = "未公开") -> str:
+        return _safe_report_label(value, source_values) or fallback
+
+    return {
+        "industry": label(profile.industry),
+        "disciplines": [label(value) for value in profile.disciplines[:8]],
+        "document_type": label(profile.document_type),
+        "subdomains": [label(value) for value in profile.subdomains[:8]],
+        "confidence": profile.confidence,
+        "evidence_count": len(profile.evidence),
+        "prompt_profile": label(profile.prompt_profile),
+    }
+
+
 def _atomic_json(path: Path, payload: Mapping[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temp_name: str | None = None
@@ -576,6 +712,51 @@ def _atomic_json(path: Path, payload: Mapping[str, Any]) -> None:
     finally:
         if temp_name:
             Path(temp_name).unlink(missing_ok=True)
+
+
+def _best_effort_unlink(path: Path | None) -> None:
+    if path is None:
+        return
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def _prepare_report_backup(report_path: Path) -> tuple[Path | None, bool]:
+    if not report_path.exists():
+        return None, False
+    with tempfile.NamedTemporaryFile(
+        prefix=f".{report_path.name}.", suffix=".backup", dir=report_path.parent, delete=False
+    ) as handle:
+        backup = Path(handle.name)
+    shutil.copy2(report_path, backup)
+    return backup, True
+
+
+def _publish_artifacts(
+    staged_report: Path,
+    report_path: Path,
+    staged_output: Path,
+    output_path: Path,
+    report_backup: Path | None,
+    report_existed: bool,
+) -> None:
+    """Publish report first and output as the final commit marker.
+
+    No call after the output ``os.replace`` may fail. If output publication fails,
+    the prior report is restored so callers never observe a new report paired with
+    an old workbook.
+    """
+    try:
+        os.replace(staged_report, report_path)
+        os.replace(staged_output, output_path)
+    except Exception:
+        if report_existed and report_backup is not None and report_backup.exists():
+            os.replace(report_backup, report_path)
+        elif not report_existed:
+            report_path.unlink(missing_ok=True)
+        raise
 
 
 def render_smoke_check(path: Path, soffice: str = "soffice", timeout: int = 180) -> dict:
@@ -663,103 +844,129 @@ async def translate_engineering_excel(
     _cancel(cancelled)
     _progress(progress, STAGES[2], 0, 1)
     texts = tuple(dict.fromkeys(item.text for item in items))
-    locked = dict(services.locked_terms())
+    locked = _bounded_locked_terms(dict(services.locked_terms()))
     memories = tuple(services.memory_terms(profile, texts))
     plan = await services.plan_terms(texts, profile, locked, memories)
     if not isinstance(plan, TaskTermPlan):
         raise ValueError("术语规划服务必须返回 TaskTermPlan")
+    active_terms = _select_active_terms(plan)
+    matcher = _TermMatcher(active_terms)
+    hit_index = matcher.index(items)
     _progress(progress, STAGES[2], 1, 1)
 
     _cancel(cancelled)
     translations, failures, failed_count, translated_ids = await _translate_items(
-        items, services, profile, plan, progress, cancelled,
+        items, services, profile, plan, hit_index, progress, cancelled,
         batch_size=batch_size, retries=retries,
     )
 
     _cancel(cancelled)
     _progress(progress, STAGES[4], 0, 1)
-    residual, term_issues, low_confidence = _quality_findings(
-        items, translations, translated_ids, plan
+    residual, term_issues, low_confidence, low_confidence_count = _quality_findings(
+        items, translations, translated_ids, plan, hit_index
     )
     _progress(progress, STAGES[4], 1, 1)
 
     _cancel(cancelled)
     _progress(progress, STAGES[5], 0, 1)
     output_path.parent.mkdir(parents=True, exist_ok=True)
+    report_file.parent.mkdir(parents=True, exist_ok=True)
     staging_path: Path | None = None
+    staging_report: Path | None = None
+    report_backup: Path | None = None
     try:
         with tempfile.NamedTemporaryFile(
             prefix=f".{output_path.name}.", suffix=".xlsx", dir=output_path.parent, delete=False
         ) as handle:
             staging_path = Path(handle.name)
+        with tempfile.NamedTemporaryFile(
+            prefix=f".{report_file.name}.", suffix=".json", dir=report_file.parent, delete=False
+        ) as handle:
+            staging_report = Path(handle.name)
         patch_workbook(source_path, staging_path, translations)
+        _cancel(cancelled)
         after = workbook_snapshot(staging_path)
         structural_changes = _snapshot_changes(before, after)
         if structural_changes:
             raise ValueError("工程工作簿结构校验失败：" + ", ".join(structural_changes))
-        os.replace(staging_path, output_path)
-        staging_path = None
-    finally:
-        if staging_path is not None:
-            staging_path.unlink(missing_ok=True)
-    _progress(progress, STAGES[5], 1, 1)
+        _cancel(cancelled)
+        _progress(progress, STAGES[5], 1, 1)
 
-    _cancel(cancelled)
-    _progress(progress, STAGES[6], 0, 1)
-    render = render_smoke_check(output_path, soffice=soffice)
-    _progress(progress, STAGES[6], 1, 1)
+        _cancel(cancelled)
+        _progress(progress, STAGES[6], 0, 1)
+        render = await asyncio.to_thread(render_smoke_check, staging_path, soffice)
+        _cancel(cancelled)
+        _progress(progress, STAGES[6], 1, 1)
 
-    memory_enabled = bool(getattr(services, "memory_enabled", True))
-    memory_write_enabled = bool(getattr(services, "memory_write_enabled", memory_enabled))
-    observations = (
-        _memory_observations(items, translations, translated_ids, plan)
-        if memory_write_enabled else []
-    )
-    if not memory_enabled:
-        memory_status = "disabled"
-    elif not memory_write_enabled:
-        memory_status = "readonly"
-    elif observations:
-        discipline = profile.disciplines[0]
-        try:
-            await services.observe_terms(discipline, observations)
-        except Exception:
-            # Translation delivery must not be lost because optional memory storage
-            # is temporarily unavailable.  The report records only a safe status.
-            memory_status = "warning"
+        memory_enabled = bool(getattr(services, "memory_enabled", True))
+        memory_write_enabled = bool(getattr(services, "memory_write_enabled", memory_enabled))
+        observations = (
+            _memory_observations(items, translations, translated_ids, plan, hit_index)
+            if memory_write_enabled else []
+        )
+        _cancel(cancelled)
+        if not memory_enabled:
+            memory_status = "disabled"
+        elif not memory_write_enabled:
+            memory_status = "readonly"
+        elif observations:
+            discipline = profile.disciplines[0]
+            try:
+                await services.observe_terms(discipline, observations)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                memory_status = "warning"
+            else:
+                memory_status = "ok"
+            _cancel(cancelled)
         else:
-            memory_status = "ok"
-    else:
-        memory_status = "skipped"
+            memory_status = "skipped"
 
-    translated_set = set(translated_ids)
-    cell_statistics = _cell_statistics(len(items), len(translated_set), failed_count)
-    protected_count = sum(len(protect_engineering_text(item.text).tokens) for item in items)
-    preexisting_errors = sum(1 for value in before.nontext_values if value[2] == "e")
-    report: dict[str, Any] = {
-        "domain": profile.to_dict(),
-        "term_plan": {
-            "term_count": len(plan.terms),
-            "conflicts": {key: list(value) for key, value in plan.conflicts.items()},
-        },
-        **cell_statistics,
-        "failures": failures,
-        "low_confidence_cells": low_confidence,
-        "low_confidence_cell_count": len(low_confidence),
-        "skipped_formula_cells": len(before.formulas),
-        "protected_token_count": protected_count,
-        "preexisting_error_cells": preexisting_errors,
-        "drawing_parts": len(before.drawing_parts),
-        "drawing_text_warning": bool(before.drawing_parts),
-        "formula_changes": 0,
-        "structural_changes": [],
-        "term_issues": term_issues,
-        "english_residual_cells": residual,
-        "term_memory": {"status": memory_status, "observed": len(observations)},
-        "render_check": render,
-    }
-    _atomic_json(report_file, report)
-    return EngineeringExcelResult(output_path, report_file, report)
+        translated_set = set(translated_ids)
+        cell_statistics = _cell_statistics(len(items), len(translated_set), failed_count)
+        protected_count = sum(len(protect_engineering_text(item.text).tokens) for item in items)
+        preexisting_errors = sum(1 for value in before.nontext_values if value[2] == "e")
+        report: dict[str, Any] = {
+            "domain": _report_domain(profile, items),
+            "term_plan": {
+                "term_count": min(len(plan.terms), _MAX_TASK_TERMS),
+                "active_term_count": len(active_terms),
+                "dropped_term_count": max(0, len(plan.terms) - len(active_terms)),
+                "conflict_count": len(plan.conflicts),
+            },
+            **cell_statistics,
+            "failures": failures,
+            "low_confidence_cells": low_confidence,
+            "low_confidence_cell_count": low_confidence_count,
+            "skipped_formula_cells": len(before.formulas),
+            "protected_token_count": protected_count,
+            "preexisting_error_cells": preexisting_errors,
+            "drawing_parts": len(before.drawing_parts),
+            "drawing_text_warning": bool(before.drawing_parts),
+            "formula_changes": 0,
+            "structural_changes": [],
+            "term_issues": term_issues,
+            "english_residual_cells": residual,
+            "term_memory": {"status": memory_status, "observed": len(observations)},
+            "render_check": render,
+        }
+        _atomic_json(staging_report, report)
+        report_backup, report_existed = _prepare_report_backup(report_file)
+        _cancel(cancelled)
+        # Explicit commit point: no await, model call, render, callback, or report
+        # construction follows this check. Output replacement is the final marker.
+        _publish_artifacts(
+            staging_report, report_file, staging_path, output_path,
+            report_backup, report_existed,
+        )
+        staging_report = None
+        staging_path = None
+        return EngineeringExcelResult(output_path, report_file, report)
+    finally:
+        _best_effort_unlink(staging_path)
+        _best_effort_unlink(staging_report)
+        _best_effort_unlink(report_backup)
 
 
 __all__ = [

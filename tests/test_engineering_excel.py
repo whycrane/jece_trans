@@ -4,16 +4,22 @@ import asyncio
 import functools
 import json
 import subprocess
+import threading
+from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 
 import pytest
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+from sqlalchemy.pool import StaticPool
 
 import core.engineering_excel_translator as translator
 from core.engineering_context import DomainProfile, TaskTerm, TaskTermPlan
 from core.llm_client import LLMClient
 from core.ooxml_excel import scan_workbook, workbook_snapshot
 from core.term_memory import lookup_terms, observe_terms
+from models import Base
 
 
 def async_test(function):
@@ -353,6 +359,126 @@ def test_report_json_is_valid_utf8(engineering_book: Path):
     assert json.loads(path.read_bytes().decode("utf-8")) == {"状态": "通过"}
 
 
+def _existing_artifacts(tmp_path: Path) -> tuple[Path, Path]:
+    output = tmp_path / "existing.xlsx"
+    report = tmp_path / "existing-report.json"
+    output.write_bytes(b"old-output")
+    report.write_bytes(b"old-report")
+    return output, report
+
+
+@async_test
+async def test_cancel_after_generation_keeps_old_output_and_report(
+    engineering_book: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+):
+    output, report = _existing_artifacts(tmp_path)
+    state = {"cancel": False}
+
+    def progress(stage, done, total):
+        if stage == translator.STAGES[5] and done == total == 1:
+            state["cancel"] = True
+
+    monkeypatch.setattr(translator, "render_smoke_check", lambda *_args: {"status": "ok", "pages": 1})
+    with pytest.raises(asyncio.CancelledError):
+        await translator.translate_engineering_excel(
+            engineering_book, output, report_path=report,
+            services=FakeEngineeringServices(), progress=progress,
+            cancelled=lambda: state["cancel"],
+        )
+    assert output.read_bytes() == b"old-output"
+    assert report.read_bytes() == b"old-report"
+
+
+@async_test
+async def test_cancel_during_threaded_render_keeps_old_artifacts_and_event_loop_ticks(
+    engineering_book: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+):
+    output, report = _existing_artifacts(tmp_path)
+    started = threading.Event()
+    release = threading.Event()
+    state = {"cancel": False, "ticked": False}
+
+    def render(*_args):
+        started.set()
+        release.wait(timeout=2)
+        return {"status": "ok", "pages": 1}
+
+    async def ticker():
+        while not started.is_set():
+            await asyncio.sleep(0)
+        await asyncio.sleep(0.01)
+        state["ticked"] = True
+        state["cancel"] = True
+        release.set()
+
+    monkeypatch.setattr(translator, "render_smoke_check", render)
+    translation = asyncio.create_task(translator.translate_engineering_excel(
+        engineering_book, output, report_path=report,
+        services=FakeEngineeringServices(), cancelled=lambda: state["cancel"],
+    ))
+    tick = asyncio.create_task(ticker())
+    with pytest.raises(asyncio.CancelledError):
+        await translation
+    await tick
+    assert state["ticked"] is True
+    assert output.read_bytes() == b"old-output"
+    assert report.read_bytes() == b"old-report"
+
+
+@async_test
+async def test_cancel_after_render_and_during_observation_keeps_old_artifacts(
+    engineering_book: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+):
+    for point in ("render", "observe"):
+        root = tmp_path / point
+        root.mkdir()
+        output, report = _existing_artifacts(root)
+        state = {"cancel": False}
+
+        class Services(FakeEngineeringServices):
+            async def observe_terms(self, discipline, observations):
+                if point == "observe":
+                    state["cancel"] = True
+                    await asyncio.sleep(0)
+                return await super().observe_terms(discipline, observations)
+
+        def render(*_args):
+            if point == "render":
+                state["cancel"] = True
+            return {"status": "ok", "pages": 1}
+
+        monkeypatch.setattr(translator, "render_smoke_check", render)
+        with pytest.raises(asyncio.CancelledError):
+            await translator.translate_engineering_excel(
+                engineering_book, output, report_path=report,
+                services=Services(), cancelled=lambda: state["cancel"],
+            )
+        assert output.read_bytes() == b"old-output"
+        assert report.read_bytes() == b"old-report"
+
+
+@async_test
+async def test_publish_failure_rolls_back_report_and_preserves_output(
+    engineering_book: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+):
+    output, report = _existing_artifacts(tmp_path)
+    monkeypatch.setattr(translator, "render_smoke_check", lambda *_args: {"status": "ok", "pages": 1})
+    original_replace = translator.os.replace
+
+    def fail_output(source, destination):
+        if Path(destination) == output:
+            raise OSError("simulated publish failure")
+        return original_replace(source, destination)
+
+    monkeypatch.setattr(translator.os, "replace", fail_output)
+    with pytest.raises(OSError, match="publish failure"):
+        await translator.translate_engineering_excel(
+            engineering_book, output, report_path=report, services=FakeEngineeringServices(),
+        )
+    assert output.read_bytes() == b"old-output"
+    assert report.read_bytes() == b"old-report"
+
+
 @async_test
 async def test_default_service_sends_bounded_context_to_strict_internal_llm(
     monkeypatch: pytest.MonkeyPatch,
@@ -422,6 +548,7 @@ async def test_default_service_chain_rejects_extra_missing_and_duplicate_keys(
         {item.id: translator.protect_engineering_text(item.text)},
         DomainProfile("化工工程", ("仪表与自控",), "仪表数据表", (), 0.9, (), "仪表"),
         TaskTermPlan.from_terms(()),
+        {},
         lambda: False,
     )
     assert values == {}
@@ -437,29 +564,56 @@ async def test_strict_llm_mock_returns_same_unfiltered_pair_shape():
 
 
 @async_test
-async def test_sqlalchemy_memory_adapter_reads_and_observes_without_commit(db_session, monkeypatch):
-    observe_terms(
-        db_session,
-        "仪表与自控",
-        [{"source": "Maximum flow", "target": "最大流量", "category": "instrument", "confidence": 0.91}],
+async def test_sqlalchemy_memory_adapter_uses_separate_short_transactions(monkeypatch):
+    engine = create_engine(
+        "sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool,
     )
-    services = translator.DefaultEngineeringServices(db=db_session, cfg={"use_mock": True})
+    Base.metadata.create_all(engine)
+    factory = sessionmaker(engine, expire_on_commit=False)
+    with factory.begin() as session:
+        observe_terms(
+            session,
+            "仪表与自控",
+            [{"source": "Maximum flow", "target": "最大流量", "category": "instrument", "confidence": 0.91}],
+        )
+    events = []
+
+    class RecordingFactory:
+        @contextmanager
+        def begin(self):
+            events.append("open")
+            with factory.begin() as session:
+                yield session
+            events.append("closed")
+
+    services = translator.DefaultEngineeringServices(
+        session_factory=RecordingFactory(), cfg={"use_mock": True}
+    )
     profile = DomainProfile("化工工程", ("仪表与自控",), "仪表数据表", (), 0.9, (), "仪表")
 
     candidates = tuple(services.memory_terms(profile, ["Maximum flow FI-120"]))
     assert candidates[0]["source"] == "Maximum flow"
     assert services.memory_enabled is True
+    assert events == ["open", "closed"]
 
-    def forbidden_commit():
-        raise AssertionError("core adapter must not commit the caller's transaction")
+    async def model_call(items, context_prompt="", cfg=None):
+        assert events[-1] == "closed"
+        return list(items.items())
 
-    monkeypatch.setattr(db_session, "commit", forbidden_commit)
+    monkeypatch.setattr(translator.llm, "translate_engineering_batch", model_call)
+    await services.translate_batch(
+        {"Sheet!A1": "Maximum flow"}, profile=profile, terms=(),
+        contexts={"Sheet!A1": {"sheet": "Sheet", "cell": "A1", "row": [], "column": []}},
+    )
+    assert events == ["open", "closed"]
     await services.observe_terms(
         "仪表与自控",
         [{"source": "meter factor", "target": "仪表系数", "category": "instrument", "confidence": 0.9}],
     )
-    assert lookup_terms(db_session, ["meter factor"], "仪表与自控")[0].target == "仪表系数"
-    assert db_session.in_transaction()
+    assert events == ["open", "closed", "open", "closed"]
+    with factory.begin() as session:
+        assert lookup_terms(session, ["meter factor"], "仪表与自控")[0].target == "仪表系数"
+    engine.dispose()
 
 
 def test_default_service_without_database_explicitly_disables_memory():
@@ -516,8 +670,9 @@ def test_term_observation_rejects_full_cells_identifiers_and_context_leaks():
         TaskTerm("neighbor context", "相邻上下文", "other", 0.95),
     ))
 
+    hit_index = translator._TermMatcher(translator._select_active_terms(plan)).index((item,))
     observations = translator._memory_observations(
-        (item,), {item.id: translated}, [item.id], plan
+        (item,), {item.id: translated}, [item.id], plan, hit_index
     )
 
     assert observations == [{
@@ -549,7 +704,7 @@ async def test_failure_detail_truncation_keeps_full_counts():
     profile = DomainProfile("化工工程", ("仪表与自控",), "仪表数据表", (), 0.9, (), "仪表")
     result = await translator._translate_items(
         items, FailedServices(), profile, TaskTermPlan.from_terms(()),
-        lambda *_: None, lambda: False, batch_size=50, retries=1,
+        {}, lambda *_: None, lambda: False, batch_size=50, retries=1,
     )
     _translations, failure_details, failure_count, translated_ids = result
     assert len(failure_details) == 2000
@@ -561,3 +716,144 @@ async def test_failure_detail_truncation_keeps_full_counts():
         "skipped_cells": 0,
         "failed_cells": 2005,
     }
+
+
+def test_engineering_term_matcher_uses_unicode_token_boundaries_and_symbols():
+    terms = (
+        TaskTerm("IN", "入口", "instrument", 1.0, protected=True),
+        TaskTerm("fail closed", "故障关闭", "control", 0.95),
+        TaskTerm("P&ID", "管仪图", "document", 0.95),
+    )
+    matcher = translator._TermMatcher(terms)
+
+    assert matcher.find("PIPING") == ()
+    found = {term.source for term in matcher.find("IN / FAIL-CLOSED shown on P&ID")}
+    assert found == {"IN", "fail closed", "P&ID"}
+
+
+def test_term_limits_are_deterministic_and_matcher_scans_once_per_cell():
+    terms = tuple(
+        TaskTerm(f"term {index}", f"术语{index}", "other", 0.9)
+        for index in range(700)
+    ) + (TaskTerm("critical locked", "关键锁定", "other", 1.0, protected=True),)
+    plan = TaskTermPlan.from_terms(terms)
+    active = translator._select_active_terms(plan)
+    assert len(active) == 500
+    assert any(term.source == "critical locked" for term in active)
+
+    items = tuple(
+        translator.ExcelTextItem(
+            id=f"Sheet!A{index}#inline#source={index}", sheet_name="Sheet", cell_ref=f"A{index}",
+            text=f"term {index}", shared_string_id=None, row_context=(), column_context=(),
+        )
+        for index in range(1, 301)
+    )
+    matcher = translator._TermMatcher(active)
+    matcher.index(items)
+    assert matcher.scan_count == len(items)
+
+    locked = {f"locked {index}": f"锁定{index}" for index in reversed(range(400))}
+    bounded = translator._bounded_locked_terms(locked)
+    assert len(bounded) == 250
+    assert list(bounded) == sorted(bounded, key=translator._normalise_phrase)
+
+
+def test_term_observation_reuses_inverted_hit_index_instead_of_rescanning_all_cells():
+    def letters(index):
+        return chr(97 + index // 26) + chr(97 + index % 26)
+
+    terms = tuple(
+        TaskTerm(f"term {letters(index)}", f"译文{chr(0x4E00 + index)}", "other", 0.95)
+        for index in range(300)
+    )
+    items = tuple(
+        translator.ExcelTextItem(
+            id=f"Sheet!A{index + 1}#inline#source={index}", sheet_name="Sheet",
+            cell_ref=f"A{index + 1}", text=f"term {letters(index)} suffix",
+            shared_string_id=None, row_context=(), column_context=(),
+        )
+        for index in range(300)
+    )
+    plan = TaskTermPlan.from_terms(terms)
+    hits = translator._TermMatcher(terms).index(items)
+
+    class CountingTranslations(dict):
+        reads = 0
+
+        def __getitem__(self, key):
+            self.reads += 1
+            return super().__getitem__(key)
+
+    translations = CountingTranslations({
+        item.id: f"{terms[index].target} 内容" for index, item in enumerate(items)
+    })
+    observations = translator._memory_observations(
+        items, translations, [item.id for item in items], plan, hits
+    )
+    # IN/NO/FC are intentionally protected engineering state codes.
+    assert len(observations) == 297
+    assert translations.reads <= 700
+
+
+def test_memory_candidate_sampling_includes_representative_tail_text():
+    texts = [f"common phrase {index}" for index in range(350)]
+    texts[-1] = "RearUniqueTerm calibration"
+    candidates = translator._memory_lookup_candidates(texts)
+    assert len(candidates) <= 500
+    assert "RearUniqueTerm" in candidates
+
+
+def test_low_confidence_details_are_truncated_but_count_is_complete():
+    term = TaskTerm("Description", "说明", "other", 0.4, ambiguous=True)
+    plan = TaskTermPlan.from_terms((term,))
+    items = tuple(
+        translator.ExcelTextItem(
+            id=f"Sheet!A{index}#inline#source={index}", sheet_name="Sheet", cell_ref=f"A{index}",
+            text=f"Description {index}", shared_string_id=None, row_context=(), column_context=(),
+        )
+        for index in range(1, 2006)
+    )
+    hit_index = translator._TermMatcher((term,)).index(items)
+    translations = {item.id: f"说明 {index}" for index, item in enumerate(items, start=1)}
+    _residual, _issues, details, count = translator._quality_findings(
+        items, translations, [item.id for item in items], plan, hit_index
+    )
+    assert len(details) == 2000
+    assert count == 2005
+
+
+@async_test
+async def test_report_does_not_echo_model_controlled_cells_evidence_or_conflicts(
+    engineering_book: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+):
+    secret_cell = "VORTEX FLOW METER DATA SHEET"
+
+    class MaliciousServices(FakeEngineeringServices):
+        async def detect_domain(self, _samples):
+            return DomainProfile(
+                industry=secret_cell,
+                disciplines=("仪表与自控",),
+                document_type="仪表数据表",
+                subdomains=(),
+                confidence=0.9,
+                evidence=(secret_cell,),
+                prompt_profile="仪表翻译",
+            )
+
+        async def plan_terms(self, *_args):
+            return TaskTermPlan.from_terms((
+                TaskTerm(secret_cell, "恶意候选译文甲", "document", 0.9),
+                TaskTerm(secret_cell, "恶意候选译文乙", "document", 0.8),
+            ))
+
+    monkeypatch.setattr(translator, "render_smoke_check", lambda *_args: {"status": "ok", "pages": 1})
+    result = await translator.translate_engineering_excel(
+        engineering_book, tmp_path / "safe-report.xlsx", services=MaliciousServices(),
+    )
+    raw = result.report_path.read_text(encoding="utf-8")
+    assert secret_cell not in raw
+    assert "恶意候选译文甲" not in raw
+    assert "恶意候选译文乙" not in raw
+    assert result.report["domain"]["industry"] == "未公开"
+    assert result.report["domain"]["evidence_count"] == 1
+    assert result.report["term_plan"]["conflict_count"] == 1
