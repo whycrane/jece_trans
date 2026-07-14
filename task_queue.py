@@ -53,10 +53,16 @@ def request_cancel(db: Session, task: TaskRecord) -> None:
 def public_task(task: TaskRecord) -> dict:
     total = task.total or 0
     percent = int(task.done / total * 100) if total else (100 if task.status == "done" else 0)
+    result = dict(task.result or {})
+    if task.kind == "engineering_excel":
+        # Storage locations are server implementation details.  Clients use the
+        # authenticated download/report routes and never receive filesystem paths.
+        for key in ("upload_path", "output_path", "report_path", "render_check_path"):
+            result.pop(key, None)
     return {
         "id": task.id, "kind": task.kind, "status": task.status, "stage": task.stage,
         "done": task.done, "total": total, "percent": percent, "error": task.error,
-        "result": task.result, "document_id": task.document_id, "version_id": task.version_id,
+        "result": result, "document_id": task.document_id, "version_id": task.version_id,
     }
 
 

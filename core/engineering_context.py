@@ -121,6 +121,36 @@ CHEMICAL_GENERAL_PROFILE = DomainProfile(
     prompt_profile="化工通用工程",
 )
 
+# Stable API values for the optional advanced override.  The mapping lives in
+# the domain layer so the upload API, worker and future UI cannot drift apart.
+DOMAIN_OVERRIDE_PROFILES: Mapping[str, DomainProfile] = MappingProxyType({
+    "general": CHEMICAL_GENERAL_PROFILE,
+    "instrumentation": DomainProfile(
+        "chemical_engineering", ("仪表与自控",), "engineering_document", (), 1.0,
+        ("用户高级设置",), "化工工程：仪表与自控",
+    ),
+    "process": DomainProfile(
+        "chemical_engineering", ("工艺",), "engineering_document", (), 1.0,
+        ("用户高级设置",), "化工工程：工艺",
+    ),
+    "piping": DomainProfile(
+        "chemical_engineering", ("管道",), "engineering_document", (), 1.0,
+        ("用户高级设置",), "化工工程：管道",
+    ),
+    "equipment": DomainProfile(
+        "chemical_engineering", ("设备",), "engineering_document", (), 1.0,
+        ("用户高级设置",), "化工工程：设备",
+    ),
+    "electrical": DomainProfile(
+        "chemical_engineering", ("电气",), "engineering_document", (), 1.0,
+        ("用户高级设置",), "化工工程：电气",
+    ),
+    "civil": DomainProfile(
+        "chemical_engineering", ("土建结构",), "engineering_document", (), 1.0,
+        ("用户高级设置",), "化工工程：土建结构",
+    ),
+})
+
 
 @dataclass(frozen=True)
 class TaskTerm:

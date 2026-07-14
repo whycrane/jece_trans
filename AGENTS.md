@@ -25,7 +25,7 @@ data/                 # 运行时数据（单卷持久化），不进版本库�
   config.json           # 管理员配置的大模型参数
   terms.json            # 专家词库 {"英文":"中文"}，初始 {}
   uploads/              # 上传
-  outputs/{job}/        # 产出：reader/(原文页图+reader.json) | viewer/(原文+中文页图+data.json) | *.pdf
+  outputs/{job}/        # 产出：reader/ | viewer/ | 工程Excel的 translated.xlsx、quality-report.json、render-check/ | *.pdf
 ```
 
 ## 命名与风格

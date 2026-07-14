@@ -4,18 +4,23 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import logging
 import shutil
 import fcntl
 from pathlib import Path
 
+from sqlalchemy import update
+
 import config_store
-from config import PARSE_DIR
+from config import DATA_DIR, OUTPUT_DIR, PARSE_DIR
+from core.engineering_context import DOMAIN_OVERRIDE_PROFILES
+from core.engineering_excel_translator import DefaultEngineeringServices, translate_engineering_excel
 from core.document_export import export_pdf
 from core.document_ir import DocumentIR
 from core.document_pipeline import build_document_ir
 from core.versioned_translation import translate_ir
 from database import SessionLocal
-from models import Asset, TaskRecord, TranslationVersion
+from models import Asset, AuditEvent, TaskRecord, TranslationVersion, utcnow
 from task_queue import is_cancelled, update_task
 
 
@@ -99,6 +104,189 @@ async def run_document_task_async(task_id: str) -> None:
 
 def run_document_task(task_id: str) -> None:
     asyncio.run(run_document_task_async(task_id))
+
+
+class _OverrideEngineeringServices:
+    """Force only domain detection while retaining the standard service surface."""
+
+    def __init__(self, delegate: DefaultEngineeringServices, override: str) -> None:
+        self._delegate = delegate
+        self._profile = DOMAIN_OVERRIDE_PROFILES[override]
+
+    async def detect_domain(self, _samples):
+        return self._profile
+
+    def __getattr__(self, name):
+        return getattr(self._delegate, name)
+
+
+def _worker_data_path(value: object, root: Path) -> Path:
+    if not isinstance(value, str) or not value:
+        raise ValueError("工程 Excel 任务缺少受控输入路径")
+    unresolved = DATA_DIR / value
+    current = DATA_DIR
+    for part in Path(value).parts:
+        current = current / part
+        if current.is_symlink():
+            raise ValueError("工程 Excel 任务输入路径无效")
+    path = unresolved.resolve(strict=True)
+    path.relative_to(root.resolve())
+    if not path.is_file() or unresolved.is_symlink():
+        raise ValueError("工程 Excel 任务输入路径无效")
+    return path
+
+
+def _claim_engineering_task(task_id: str) -> dict | None:
+    """Atomically claim one queued delivery; duplicate RQ deliveries become no-ops."""
+    with SessionLocal.begin() as db:
+        task = db.get(TaskRecord, task_id)
+        if not task or task.kind != "engineering_excel":
+            return None
+        if task.cancel_requested and task.status == "queued":
+            task.status, task.stage = "cancelled", "已停止"
+            return None
+        claimed = db.execute(
+            update(TaskRecord)
+            .where(
+                TaskRecord.id == task_id,
+                TaskRecord.kind == "engineering_excel",
+                TaskRecord.status == "queued",
+                TaskRecord.cancel_requested.is_(False),
+            )
+            .values(status="running", stage="准备工程 Excel 翻译…", updated_at=utcnow())
+        ).rowcount
+        if claimed != 1:
+            return None
+        db.flush()
+        task = db.get(TaskRecord, task_id)
+        return dict(task.result or {})
+
+
+def _report_summary(report: dict) -> dict:
+    """Whitelisted result fields; source strings, prompts and credentials stay out."""
+    integer_fields = (
+        "total_text_cells", "translated_cells", "skipped_cells", "failed_cells",
+        "low_confidence_cell_count", "skipped_formula_cells", "protected_token_count",
+        "preexisting_error_cells", "drawing_parts",
+    )
+    summary = {key: int(report.get(key, 0) or 0) for key in integer_fields}
+    render = report.get("render_check") if isinstance(report.get("render_check"), dict) else {}
+    summary["render_check"] = {
+        key: render[key] for key in ("status", "pages", "reason")
+        if key in render and isinstance(render[key], (str, int, float, bool))
+    }
+    term_plan = report.get("term_plan") if isinstance(report.get("term_plan"), dict) else {}
+    summary["term_plan"] = {
+        key: int(term_plan.get(key, 0) or 0)
+        for key in ("term_count", "active_term_count", "conflict_count")
+    }
+    return summary
+
+
+def _audit_engineering_task(task_id: str, action: str) -> None:
+    try:
+        with SessionLocal.begin() as db:
+            task = db.get(TaskRecord, task_id)
+            if task and task.kind == "engineering_excel":
+                db.add(AuditEvent(
+                    actor_id=task.user_id, action=action,
+                    metadata_json={"task_id": task.id},
+                ))
+    except Exception:
+        logging.getLogger("uvicorn.error").warning(
+            "工程 Excel 审计写入失败 task_id=%s action=%s", task_id, action
+        )
+
+
+async def run_engineering_excel_task_async(task_id: str) -> None:
+    seed = _claim_engineering_task(task_id)
+    if seed is None:
+        return
+    output_dir = OUTPUT_DIR / task_id
+    output = output_dir / "translated.xlsx"
+    report_path = output_dir / "quality-report.json"
+    render_dir = output_dir / "render-check"
+
+    def progress(stage: str, done: int, total: int) -> None:
+        update_task(task_id, status="running", stage=stage, done=done, total=total)
+
+    try:
+        source = _worker_data_path(seed.get("upload_path"), Path(DATA_DIR) / "uploads")
+        override = seed.get("domain_override")
+        if override is not None and override not in DOMAIN_OVERRIDE_PROFILES:
+            raise ValueError("工程 Excel 专业覆盖值无效")
+        output_dir.mkdir(parents=True, exist_ok=True)
+        render_dir.mkdir(parents=True, exist_ok=True)
+        base_services = DefaultEngineeringServices(session_factory=SessionLocal)
+        services = _OverrideEngineeringServices(base_services, override) if override else base_services
+        result = await translate_engineering_excel(
+            source,
+            output,
+            report_path=report_path,
+            services=services,
+            progress=progress,
+            cancelled=lambda: is_cancelled(task_id),
+        )
+        summary = _report_summary(result.report)
+        render_summary = summary.get("render_check", {})
+        render_summary_path = render_dir / "summary.json"
+        try:
+            render_summary_path.write_text(
+                json.dumps(render_summary, ensure_ascii=False, indent=2), encoding="utf-8"
+            )
+        except OSError:
+            # The quality report already carries the render result; failure to
+            # create this convenience copy must not invalidate committed output.
+            render_summary_path = None
+        domain = result.report.get("domain") if isinstance(result.report.get("domain"), dict) else {}
+        safe_domain = {
+            key: domain[key] for key in (
+                "industry", "disciplines", "document_type", "subdomains", "confidence",
+                "evidence_count", "prompt_profile",
+            ) if key in domain and isinstance(domain[key], (str, int, float, bool, list))
+        }
+        final = {
+            "original_filename": seed.get("original_filename", "workbook.xlsx"),
+            "upload_path": seed.get("upload_path"),
+            "output_path": output.resolve().relative_to(DATA_DIR.resolve()).as_posix(),
+            "report_path": report_path.resolve().relative_to(DATA_DIR.resolve()).as_posix(),
+            "expires_at": seed.get("expires_at"),
+            "domain_override": override,
+            "domain": safe_domain,
+            "report_summary": summary,
+        }
+        if render_summary_path is not None:
+            final["render_check_path"] = render_summary_path.resolve().relative_to(DATA_DIR.resolve()).as_posix()
+        # A cancellation after the translator's publication commit must not hide a
+        # valid deliverable.  The translator owns that exact commit boundary.
+        update_task(
+            task_id, status="done", stage="完成", done=1, total=1, error="", result=final
+        )
+        _audit_engineering_task(task_id, "engineering_excel_complete")
+    except asyncio.CancelledError:
+        shutil.rmtree(output_dir, ignore_errors=True)
+        update_task(task_id, status="cancelled", stage="已停止", error="")
+        _audit_engineering_task(task_id, "engineering_excel_cancelled")
+    except Exception as err:
+        shutil.rmtree(output_dir, ignore_errors=True)
+        logging.getLogger("uvicorn.error").warning(
+            "工程 Excel 任务失败 task_id=%s error_type=%s", task_id, type(err).__name__
+        )
+        update_task(
+            task_id, status="error", stage="失败",
+            error="工程 Excel 翻译失败，请联系管理员核查服务状态",
+            result={
+                "original_filename": seed.get("original_filename", "workbook.xlsx"),
+                "upload_path": seed.get("upload_path"),
+                "expires_at": seed.get("expires_at"),
+                "domain_override": seed.get("domain_override"),
+            },
+        )
+        _audit_engineering_task(task_id, "engineering_excel_failed")
+
+
+def run_engineering_excel_task(task_id: str) -> None:
+    asyncio.run(run_engineering_excel_task_async(task_id))
 
 
 def _parse_fingerprint(cfg: dict) -> str:

@@ -1,0 +1,277 @@
+from __future__ import annotations
+
+import asyncio
+import io
+import json
+from datetime import timedelta
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+from fastapi.testclient import TestClient
+from openpyxl import Workbook
+from sqlalchemy import select
+from sqlalchemy.orm import sessionmaker
+
+import engineering_excel_api as api
+import task_queue
+import worker
+from app import app
+from auth import current_user
+from core.engineering_excel_translator import EngineeringExcelResult
+from database import get_db
+from models import AuditEvent, TaskRecord, User, utcnow
+
+
+def _xlsx_bytes(text="Flow meter") -> bytes:
+    stream = io.BytesIO()
+    book = Workbook()
+    book.active["A1"] = text
+    book.save(stream)
+    return stream.getvalue()
+
+
+@pytest.fixture
+def users(db_session):
+    alice = User(username="alice", display_name="Alice")
+    bob = User(username="bob", display_name="Bob")
+    admin = User(username="admin2", display_name="Admin", is_admin=True)
+    db_session.add_all((alice, bob, admin))
+    db_session.commit()
+    return alice, bob, admin
+
+
+def _client(db_session, user):
+    app.dependency_overrides[get_db] = lambda: db_session
+    app.dependency_overrides[current_user] = lambda: user
+    return TestClient(app)
+
+
+@pytest.fixture(autouse=True)
+def isolated_paths(tmp_path, monkeypatch, db_session):
+    data = tmp_path / "data"
+    uploads, outputs = data / "uploads", data / "outputs"
+    uploads.mkdir(parents=True)
+    outputs.mkdir()
+    monkeypatch.setattr(api, "DATA_DIR", data)
+    monkeypatch.setattr(api, "UPLOAD_DIR", uploads)
+    monkeypatch.setattr(api, "OUTPUT_DIR", outputs)
+    monkeypatch.setattr(worker, "DATA_DIR", data)
+    monkeypatch.setattr(worker, "OUTPUT_DIR", outputs)
+    factory = sessionmaker(bind=db_session.bind, expire_on_commit=False)
+    monkeypatch.setattr(api, "SessionLocal", factory)
+    monkeypatch.setattr(worker, "SessionLocal", factory)
+    monkeypatch.setattr(task_queue, "SessionLocal", factory)
+    monkeypatch.setattr(api, "enqueue", lambda *_args: "rq")
+    yield SimpleNamespace(data=data, uploads=uploads, outputs=outputs, factory=factory)
+    app.dependency_overrides.clear()
+
+
+def _upload(client, *, domain=None, content=None, name="plant.xlsx"):
+    data = {} if domain is None else {"domain_override": domain}
+    return client.post(
+        "/api/engineering-excel",
+        data=data,
+        files={"file": (name, content if content is not None else _xlsx_bytes())},
+    )
+
+
+def _finish(db, task_id, paths):
+    task = db.get(TaskRecord, task_id)
+    root = paths.outputs / task.id
+    root.mkdir()
+    output = root / "translated.xlsx"
+    report = root / "quality-report.json"
+    output.write_bytes(_xlsx_bytes("流量计"))
+    report.write_text('{"translated_cells":1}', encoding="utf-8")
+    task.status = "done"
+    task.result = {
+        **task.result,
+        "output_path": output.relative_to(paths.data).as_posix(),
+        "report_path": report.relative_to(paths.data).as_posix(),
+        "report_summary": {"translated_cells": 1},
+    }
+    db.commit()
+    return task, output, report
+
+
+def test_upload_is_persistent_owned_and_audited(db_session, users, isolated_paths):
+    alice, bob, admin = users
+    response = _upload(_client(db_session, alice), domain="instrumentation")
+    assert response.status_code == 200, response.text
+    task = db_session.get(TaskRecord, response.json()["task_id"])
+    assert task.kind == "engineering_excel" and task.user_id == alice.id
+    assert (isolated_paths.data / task.result["upload_path"]).is_file()
+    actions = set(db_session.scalars(select(AuditEvent.action)).all())
+    assert {"engineering_excel_upload", "engineering_domain_override"} <= actions
+
+    assert _client(db_session, bob).get(f"/api/engineering-excel/tasks/{task.id}").status_code == 404
+    assert _client(db_session, admin).get(f"/api/engineering-excel/tasks/{task.id}").status_code == 200
+
+
+def test_invalid_override_and_bad_workbook_leave_no_side_effects(db_session, users, isolated_paths):
+    alice, *_ = users
+    client = _client(db_session, alice)
+    assert _upload(client, domain="not-a-discipline").status_code == 400
+    assert _upload(client, content=b"not a zip").status_code == 400
+    assert db_session.scalar(select(TaskRecord)) is None
+    assert list(isolated_paths.uploads.iterdir()) == []
+
+
+def test_wrong_extension_and_stream_limit_are_rejected(db_session, users, isolated_paths, monkeypatch):
+    alice, *_ = users
+    client = _client(db_session, alice)
+    assert _upload(client, name="plant.xlsm").status_code == 400
+    monkeypatch.setattr(api, "settings", SimpleNamespace(max_upload_mb=0, clean_retention_hours=24))
+    assert _upload(client).status_code == 413
+    assert list(isolated_paths.uploads.iterdir()) == []
+
+
+def test_enqueue_failure_marks_task_and_removes_upload(db_session, users, isolated_paths, monkeypatch):
+    alice, *_ = users
+    monkeypatch.setattr(api, "enqueue", lambda *_args: (_ for _ in ()).throw(RuntimeError("redis secret")))
+    response = _upload(_client(db_session, alice))
+    assert response.status_code == 503
+    task = db_session.scalar(select(TaskRecord))
+    db_session.refresh(task)
+    assert task.status == "error" and "redis secret" not in task.error
+    assert list(isolated_paths.uploads.iterdir()) == []
+
+
+def test_access_matrix_download_report_cancel_delete(db_session, users, isolated_paths):
+    alice, bob, admin = users
+    owner = _client(db_session, alice)
+    task_id = _upload(owner).json()["task_id"]
+    task = db_session.get(TaskRecord, task_id)
+    bob_client = _client(db_session, bob)
+    for suffix, method in [
+        ("", "get"), ("/download", "get"), ("/report", "get"),
+        ("/cancel", "post"), ("", "delete"),
+    ]:
+        assert getattr(bob_client, method)(f"/api/engineering-excel/tasks/{task.id}{suffix}").status_code == 404
+    owner = _client(db_session, alice)
+    assert owner.get(f"/api/engineering-excel/tasks/{task.id}/download").status_code == 409
+    assert owner.delete(f"/api/engineering-excel/tasks/{task.id}").status_code == 409
+
+    first = owner.post(f"/api/engineering-excel/tasks/{task.id}/cancel")
+    second = owner.post(f"/api/engineering-excel/tasks/{task.id}/cancel")
+    assert first.status_code == second.status_code == 200
+    assert len(db_session.scalars(select(AuditEvent).where(
+        AuditEvent.action == "engineering_excel_cancel"
+    )).all()) == 1
+
+    task.status = "cancelled"
+    db_session.commit()
+    assert _client(db_session, admin).delete(f"/api/engineering-excel/tasks/{task.id}").status_code == 200
+
+
+def test_completed_download_report_and_delete_only_own_files(db_session, users, isolated_paths):
+    alice, *_ = users
+    client = _client(db_session, alice)
+    task_id = _upload(client).json()["task_id"]
+    task, output, report = _finish(db_session, task_id, isolated_paths)
+    unrelated = isolated_paths.outputs / "unrelated" / "keep.txt"
+    unrelated.parent.mkdir()
+    unrelated.write_text("keep")
+    assert client.get(f"/api/engineering-excel/tasks/{task.id}/download").status_code == 200
+    assert client.get(f"/api/engineering-excel/tasks/{task.id}/report").status_code == 200
+    assert client.delete(f"/api/engineering-excel/tasks/{task.id}").status_code == 200
+    assert not output.exists() and not report.exists() and unrelated.exists()
+
+
+def test_download_rejects_traversal_and_symlink(db_session, users, isolated_paths):
+    alice, *_ = users
+    client = _client(db_session, alice)
+    task_id = _upload(client).json()["task_id"]
+    task = db_session.get(TaskRecord, task_id)
+    task.status = "done"
+    outside = isolated_paths.data / "secret.xlsx"
+    outside.write_bytes(_xlsx_bytes())
+    task.result = {**task.result, "output_path": "secret.xlsx"}
+    db_session.commit()
+    assert client.get(f"/api/engineering-excel/tasks/{task.id}/download").status_code == 404
+
+    root = isolated_paths.outputs / task.id
+    root.mkdir()
+    link = root / "translated.xlsx"
+    link.symlink_to(outside)
+    task.result = {**task.result, "output_path": link.relative_to(isolated_paths.data).as_posix()}
+    db_session.commit()
+    assert client.get(f"/api/engineering-excel/tasks/{task.id}/download").status_code == 404
+
+
+def test_worker_uses_persistent_services_override_and_safe_result(
+    db_session, users, isolated_paths, monkeypatch,
+):
+    alice, *_ = users
+    source = isolated_paths.uploads / "task.xlsx"
+    source.write_bytes(_xlsx_bytes())
+    task = TaskRecord(
+        id="task", kind="engineering_excel", user_id=alice.id, status="queued",
+        result={
+            "original_filename": "plant.xlsx", "upload_path": "uploads/task.xlsx",
+            "expires_at": (utcnow() + timedelta(hours=24)).isoformat(),
+            "domain_override": "instrumentation",
+        },
+    )
+    db_session.add(task)
+    db_session.commit()
+    captured = {}
+
+    async def fake_translate(src, out, **kwargs):
+        captured.update(kwargs)
+        profile = await kwargs["services"].detect_domain([])
+        assert profile.disciplines == ("仪表与自控",)
+        out = Path(out)
+        out.write_bytes(_xlsx_bytes("中文"))
+        report = Path(kwargs["report_path"])
+        payload = {
+            "domain": {"industry": "chemical", "disciplines": ["仪表与自控"], "confidence": 1.0},
+            "translated_cells": 2, "failed_cells": 0, "render_check": {"status": "ok", "pages": 1},
+        }
+        report.write_text(json.dumps(payload), encoding="utf-8")
+        return EngineeringExcelResult(out, report, payload)
+
+    monkeypatch.setattr(worker, "translate_engineering_excel", fake_translate)
+    asyncio.run(worker.run_engineering_excel_task_async(task.id))
+    db_session.expire_all()
+    saved = db_session.get(TaskRecord, task.id)
+    assert saved.status == "done"
+    assert isinstance(captured["services"]._delegate, worker.DefaultEngineeringServices)
+    assert captured["services"]._delegate._session_factory is isolated_paths.factory
+    encoded = json.dumps(saved.result)
+    assert "api_key" not in encoded and "raw_prompt" not in encoded and "Flow meter" not in encoded
+    assert (isolated_paths.data / saved.result["output_path"]).is_file()
+    asyncio.run(worker.run_engineering_excel_task_async(task.id))
+    assert db_session.get(TaskRecord, task.id).status == "done"
+
+
+def test_cleanup_expires_only_old_terminal_engineering_tasks(db_session, users, isolated_paths):
+    alice, *_ = users
+    old = utcnow() - timedelta(hours=48)
+    rows = [
+        TaskRecord(id="done-old", kind="engineering_excel", user_id=alice.id, status="done", created_at=old),
+        TaskRecord(id="run-old", kind="engineering_excel", user_id=alice.id, status="running", created_at=old),
+        TaskRecord(id="doc-old", kind="document_translation", user_id=alice.id, status="done", created_at=old),
+    ]
+    for task in rows:
+        upload = isolated_paths.uploads / f"{task.id}.xlsx"
+        upload.write_bytes(b"x")
+        root = isolated_paths.outputs / task.id
+        root.mkdir()
+        (root / "translated.xlsx").write_bytes(b"x")
+        task.result = {
+            "upload_path": upload.relative_to(isolated_paths.data).as_posix(),
+            "output_path": (root / "translated.xlsx").relative_to(isolated_paths.data).as_posix(),
+            "expires_at": (old + timedelta(hours=24)).isoformat(),
+        }
+    db_session.add_all(rows)
+    db_session.commit()
+    assert api.cleanup_expired_engineering_excel(now=utcnow()) == 1
+    db_session.expire_all()
+    assert db_session.get(TaskRecord, "done-old").status == "expired"
+    assert db_session.get(TaskRecord, "run-old").status == "running"
+    assert db_session.get(TaskRecord, "doc-old").status == "done"
+    assert (isolated_paths.outputs / "run-old").exists()
+    assert (isolated_paths.outputs / "doc-old").exists()
+    assert api.cleanup_expired_engineering_excel(now=utcnow()) == 0
