@@ -5,9 +5,12 @@ from __future__ import annotations
 import asyncio
 import copy
 import ipaddress
+import json
+import os
 import shutil
 import socket
 import sys
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
@@ -79,6 +82,9 @@ class PreflightBlocked(RuntimeError):
 class EndpointCheck:
     address_class: str
     address_count: int
+    hostname: str
+    port: int
+    addresses: tuple[str, ...]
 
 
 @dataclass(frozen=True)
@@ -87,6 +93,7 @@ class PreflightResult:
     glossary: Mapping[str, str]
     soffice: str
     endpoint_count: int
+    pins: Mapping[tuple[str, int], tuple[str, ...]]
 
 
 def _address_class(address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> str | None:
@@ -135,6 +142,9 @@ def validate_private_endpoint(
     return EndpointCheck(
         "loopback" if classes == {"loopback"} else "private",
         len(addresses),
+        parsed.hostname,
+        port,
+        tuple(str(address) for address in addresses),
     )
 
 
@@ -167,13 +177,15 @@ def preflight(output_dir: Path = DEFAULT_OUTPUT_DIR) -> PreflightResult:
     if not soffice:
         raise PreflightBlocked("LibreOffice/soffice 不可用")
     checked: set[str] = set()
+    pins: dict[tuple[str, int], tuple[str, ...]] = {}
     for profile in _active_model_profiles(cfg):
         endpoint = str(profile["base_url"]).strip()
         if endpoint not in checked:
-            validate_private_endpoint(endpoint)
+            check = validate_private_endpoint(endpoint)
+            pins[(check.hostname, check.port)] = check.addresses
             checked.add(endpoint)
     glossary = MappingProxyType(dict(load_glossary()))
-    return PreflightResult(cfg, glossary, soffice, len(checked))
+    return PreflightResult(cfg, glossary, soffice, len(checked), MappingProxyType(pins))
 
 
 class FrozenEngineeringServices(DefaultEngineeringServices):
@@ -185,20 +197,59 @@ class FrozenEngineeringServices(DefaultEngineeringServices):
         return self._glossary
 
 
+class PinnedNetworkBackend:
+    """Resolve no names: connect original origins only to preflight-approved IPs.
+
+    httpcore continues to use the original origin for the Host header and TLS
+    ``server_hostname``; only the TCP destination is replaced by the fixed IP.
+    """
+
+    def __init__(self, pins: Mapping[tuple[str, int], tuple[str, ...]], *, delegate=None) -> None:
+        from httpcore import AnyIOBackend
+
+        self._pins = {(host.casefold(), int(port)): tuple(values) for (host, port), values in pins.items()}
+        self._delegate = delegate or AnyIOBackend()
+
+    async def connect_tcp(self, host: str, port: int, **kwargs):
+        addresses = self._pins.get((host.casefold(), int(port)))
+        if not addresses:
+            raise PreflightBlocked("连接目标不在已固定的内网端点集合")
+        # No DNS lookup occurs below: AnyIO receives an approved IP literal.
+        return await self._delegate.connect_tcp(addresses[0], port, **kwargs)
+
+    async def connect_unix_socket(self, path: str, **kwargs):
+        raise PreflightBlocked("禁止通过 Unix socket 绕过模型端点策略")
+
+    async def sleep(self, seconds: float) -> None:
+        await self._delegate.sleep(seconds)
+
+
 class HardenedLLMClient(LLMClient):
     """OpenAI-compatible client that never follows redirects or environment proxies."""
+
+    def __init__(self, pins: Mapping[tuple[str, int], tuple[str, ...]]) -> None:
+        super().__init__()
+        self._network_backend = PinnedNetworkBackend(pins)
 
     def _client(self, base_url: str, api_key: str, timeout: float | None = None):
         from openai import AsyncOpenAI
         import httpx
+        import httpcore
 
         timeout = float(timeout or 60)
         key = (base_url, api_key, timeout)
         if key not in self._clients:
+            transport = httpx.AsyncHTTPTransport(retries=0)
+            transport._pool = httpcore.AsyncConnectionPool(  # type: ignore[attr-defined]
+                ssl_context=httpx.create_ssl_context(verify=True, trust_env=False),
+                retries=0,
+                network_backend=self._network_backend,
+            )
             transport_client = httpx.AsyncClient(
                 follow_redirects=False,
                 trust_env=False,
                 timeout=timeout,
+                transport=transport,
             )
             self._clients[key] = AsyncOpenAI(
                 base_url=base_url,
@@ -228,43 +279,146 @@ def _progress(label: str):
     return report
 
 
+def _remove_tree(path: Path) -> None:
+    if path.is_dir() and not path.is_symlink():
+        shutil.rmtree(path)
+    else:
+        path.unlink(missing_ok=True)
+
+
+def _fsync_dir(path: Path) -> None:
+    descriptor = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def _write_publish_journal(path: Path, phase: str) -> None:
+    temporary = path.with_suffix(".tmp")
+    with temporary.open("w", encoding="utf-8") as handle:
+        json.dump({"phase": phase}, handle)
+        handle.flush(); os.fsync(handle.fileno())
+    os.replace(temporary, path); _fsync_dir(path.parent)
+
+
+def recover_directory_publication(final: Path) -> None:
+    """Recover the fixed same-filesystem rename transaction after a crash."""
+    parent = final.parent
+    backup = parent / f".{final.name}.previous"
+    journal = parent / f".{final.name}.publish.json"
+    if not journal.exists():
+        if backup.exists() and not final.exists():
+            os.replace(backup, final); _fsync_dir(parent)
+        elif backup.exists() and final.exists():
+            _remove_tree(backup)
+        return
+    if final.exists():
+        if backup.exists():
+            _remove_tree(backup)
+    elif backup.exists():
+        os.replace(backup, final)
+    journal.unlink(missing_ok=True); _fsync_dir(parent)
+
+
+def publish_directory(staging: Path, final: Path) -> None:
+    """Publish one complete directory or restore the previous complete version."""
+    parent = final.parent
+    parent.mkdir(parents=True, exist_ok=True)
+    backup = parent / f".{final.name}.previous"
+    journal = parent / f".{final.name}.publish.json"
+    recover_directory_publication(final)
+    if backup.exists() or journal.exists():
+        raise RuntimeError("目录发布恢复未完成")
+    had_previous = final.exists()
+    published = False
+    _write_publish_journal(journal, "prepared")
+    try:
+        if had_previous:
+            os.replace(final, backup); _fsync_dir(parent)
+            _write_publish_journal(journal, "old_moved")
+        os.replace(staging, final); _fsync_dir(parent)
+        published = True
+        _write_publish_journal(journal, "new_published")
+        if backup.exists():
+            _remove_tree(backup); _fsync_dir(parent)
+        journal.unlink(missing_ok=True); _fsync_dir(parent)
+    except BaseException:
+        if not published:
+            if final.exists():
+                _remove_tree(final)
+            if backup.exists():
+                os.replace(backup, final)
+            journal.unlink(missing_ok=True)
+        # After staging -> final, the new complete set is the safest visible
+        # version.  Leave the journal/backup for deterministic next-run cleanup.
+        _fsync_dir(parent)
+        raise
+
+
+async def _translate_sample(
+    spec: SampleSpec, output: Path, report: Path, *, services, soffice: str,
+) -> None:
+    if spec.kind == "xlsx":
+        await translate_engineering_excel(
+            spec.source, output, report_path=report, services=services,
+            progress=_progress(spec.label), soffice=soffice,
+        )
+    else:
+        await translate_layout_docx(
+            spec.source, output, report_path=report, services=services,
+            progress=_progress(spec.label), soffice=soffice,
+        )
+
+
 async def run(output_dir: Path = DEFAULT_OUTPUT_DIR) -> list[Path]:
     result = preflight(output_dir)
-    output_dir.mkdir(parents=True, exist_ok=True)
-    secure_llm = HardenedLLMClient()
+    output_dir.parent.mkdir(parents=True, exist_ok=True)
+    recover_directory_publication(output_dir)
+    staging = Path(tempfile.mkdtemp(prefix=f".{output_dir.name}.batch-", dir=output_dir.parent))
+    secure_llm = HardenedLLMClient(result.pins)
     previous_llm = excel_module.llm
     excel_module.llm = secure_llm
-    delivered: list[Path] = []
     try:
-        services = FrozenEngineeringServices(result.config, result.glossary)
-        for spec in SAMPLE_SPECS:
-            output = output_dir / spec.output_name
-            report = output_dir / spec.report_name
-            print(f"[{spec.label}] 开始真实翻译", flush=True)
-            if spec.kind == "xlsx":
-                await translate_engineering_excel(
-                    spec.source,
-                    output,
-                    report_path=report,
-                    services=services,
-                    progress=_progress(spec.label),
-                    soffice=result.soffice,
+        try:
+            services = FrozenEngineeringServices(result.config, result.glossary)
+            for spec in SAMPLE_SPECS:
+                output = staging / spec.output_name
+                report = staging / spec.report_name
+                print(f"[{spec.label}] 开始真实翻译", flush=True)
+                await _translate_sample(
+                    spec, output, report, services=services, soffice=result.soffice,
                 )
-            else:
-                await translate_layout_docx(
-                    spec.source,
-                    output,
-                    report_path=report,
-                    services=services,
-                    progress=_progress(spec.label),
-                    soffice=result.soffice,
-                )
-            delivered.extend((output, report))
-            print(f"[{spec.label}] 完成", flush=True)
+                print(f"[{spec.label}] 完成", flush=True)
+        finally:
+            excel_module.llm = previous_llm
+            await secure_llm.close()
+        publish_directory(staging, output_dir)
     finally:
-        excel_module.llm = previous_llm
-        await secure_llm.close()
-    return delivered
+        if staging.exists():
+            _remove_tree(staging)
+    return [output_dir / name for spec in SAMPLE_SPECS for name in (spec.output_name, spec.report_name)]
+
+
+def classify_model_failure(exc: BaseException) -> str:
+    """Return a bounded category without serialising exception messages."""
+    import httpx
+    try:
+        from openai import APIConnectionError, APITimeoutError, APIStatusError
+    except ImportError:  # pragma: no cover
+        APIConnectionError = APITimeoutError = APIStatusError = ()  # type: ignore[assignment]
+    chain: list[BaseException] = []
+    current: BaseException | None = exc
+    while current is not None and current not in chain:
+        chain.append(current); current = current.__cause__ or current.__context__
+    if any(isinstance(item, (APITimeoutError, httpx.ConnectTimeout)) for item in chain):
+        return "connect_timeout"
+    if any(isinstance(item, httpx.ReadTimeout) for item in chain): return "read_timeout"
+    if any(isinstance(item, (APIConnectionError, httpx.ConnectError)) for item in chain): return "connect_error"
+    status = next((item.status_code for item in chain if isinstance(item, APIStatusError)), None)
+    if status is not None: return "http_4xx" if 400 <= status < 500 else "http_5xx" if status >= 500 else "protocol"
+    if any(isinstance(item, (httpx.ProtocolError, httpx.RemoteProtocolError)) for item in chain): return "protocol"
+    return "other"
 
 
 def main() -> int:
@@ -273,8 +427,8 @@ def main() -> int:
     except PreflightBlocked as exc:
         print(f"BLOCKED: {exc}", file=sys.stderr)
         return 2
-    except RuntimeError:
-        print("BLOCKED: 私有模型不可用、响应不可校验或 LibreOffice 运行失败", file=sys.stderr)
+    except RuntimeError as exc:
+        print(f"BLOCKED: 私有模型或 LibreOffice 运行失败；category={classify_model_failure(exc)}", file=sys.stderr)
         return 2
     except KeyboardInterrupt:
         print("BLOCKED: 用户中止", file=sys.stderr)

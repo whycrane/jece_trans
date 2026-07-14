@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import zipfile
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -24,13 +25,28 @@ if str(ROOT) not in sys.path:
 from core.engineering_protection import protect_engineering_text
 from core.ooxml_docx import scan_docx
 from core.ooxml_excel import scan_workbook, workbook_snapshot
-from scripts.translate_engineering_samples import DEFAULT_OUTPUT_DIR, SAMPLE_SPECS
+from scripts.translate_engineering_samples import (
+    DEFAULT_OUTPUT_DIR, SAMPLE_SPECS, publish_directory,
+)
 
 
 EXPECTED_DOCX_TEXTBOXES = 42
+EXPECTED_DOCX_CHOICE_TEXTBOXES = 21
+EXPECTED_DOCX_FALLBACK_TEXTBOXES = 21
+EXPECTED_DOCX_LOGICAL_TEXTBOXES = 21
 RENDER_TIMEOUT_SECONDS = 300
 REL_NS = "http://schemas.openxmlformats.org/package/2006/relationships"
 SS_NS = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+MC_NS = "http://schemas.openxmlformats.org/markup-compatibility/2006"
+
+
+@dataclass(frozen=True)
+class TextboxCounts:
+    raw: int
+    choice: int
+    fallback: int
+    logical: int
 
 
 def _check(name: str, passed: bool, **details: Any) -> dict[str, Any]:
@@ -62,6 +78,27 @@ def _relationships(path: Path) -> tuple[tuple[str, tuple[tuple[str, str, str, st
 def _parts(path: Path) -> tuple[str, ...]:
     with zipfile.ZipFile(path) as archive:
         return tuple(sorted(info.filename for info in archive.infolist()))
+
+
+def textbox_counts(path: Path) -> TextboxCounts:
+    raw = choice = fallback = logical = 0
+    parser = ET.XMLParser(resolve_entities=False, load_dtd=False, no_network=True)
+    with zipfile.ZipFile(path) as archive:
+        for name in archive.namelist():
+            if not (name.startswith("word/") and name.endswith(".xml")):
+                continue
+            root = ET.fromstring(archive.read(name), parser=parser)
+            boxes = root.findall(f".//{{{W_NS}}}txbxContent")
+            raw += len(boxes)
+            for box in boxes:
+                ancestors = {ET.QName(node).localname for node in box.iterancestors()}
+                choice += int("Choice" in ancestors)
+                fallback += int("Fallback" in ancestors)
+            logical += sum(
+                bool(node.findall(f".//{{{W_NS}}}txbxContent"))
+                for node in root.findall(f".//{{{MC_NS}}}AlternateContent")
+            )
+    return TextboxCounts(raw, choice, fallback, logical)
 
 
 def _excel_token_mismatches(source: Path, output: Path) -> list[dict[str, str]]:
@@ -161,7 +198,7 @@ def compare_docx(source: Path, output: Path, *, expected_textboxes: int = EXPECT
         "paragraphs": "paragraph_count",
         "runs": "run_count",
         "external_relationships": "external_relationship_count",
-        "textboxes": "textbox_count",
+        "snapshot_textboxes": "textbox_count",
     }
     for name, field in structural_fields.items():
         left, right = getattr(before, field), getattr(after, field)
@@ -175,25 +212,44 @@ def compare_docx(source: Path, output: Path, *, expected_textboxes: int = EXPECT
     token_failures = _docx_token_mismatches(source, output)
     checks.append(_check("engineering_tokens", not token_failures,
                          mismatch_count=len(token_failures), locations=token_failures))
-    expected = {
-        "name": "expected_textboxes",
-        "status": "PASS" if before.textbox_count == expected_textboxes else "WARN",
-        "expected": expected_textboxes,
-        "actual": before.textbox_count,
-        "output_actual": after.textbox_count,
-    }
-    checks.append(expected)
+    source_boxes, output_boxes = textbox_counts(source), textbox_counts(output)
+    expected_boxes = TextboxCounts(
+        expected_textboxes,
+        EXPECTED_DOCX_CHOICE_TEXTBOXES,
+        EXPECTED_DOCX_FALLBACK_TEXTBOXES,
+        EXPECTED_DOCX_LOGICAL_TEXTBOXES,
+    )
+    checks.append(_check(
+        "alternate_textboxes",
+        source_boxes == expected_boxes and output_boxes == expected_boxes,
+        expected=asdict(expected_boxes), source=asdict(source_boxes), output=asdict(output_boxes),
+    ))
     return {
         "status": _aggregate(checks),
         "checks": checks,
         "counts": {
             "parts": len(before.parts),
             "relationships": sum(len(values) for _part, values in before_rels),
-            "textboxes": before.textbox_count,
+            "textboxes": asdict(source_boxes),
             "images": len(before.image_relationships),
             "protected_token_mismatches": len(token_failures),
         },
     }
+
+
+def _terminate_process(process: subprocess.Popen) -> None:
+    try:
+        os.killpg(process.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    try:
+        process.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        process.wait()
 
 
 def _run_soffice(source: Path, output_dir: Path, soffice: str, timeout: int) -> Path:
@@ -216,16 +272,16 @@ def _run_soffice(source: Path, output_dir: Path, soffice: str, timeout: int) -> 
             env=env,
             start_new_session=True,
         )
+        timed_out = False
         try:
             process.communicate(timeout=timeout)
-        except subprocess.TimeoutExpired as exc:
-            os.killpg(process.pid, signal.SIGTERM)
-            try:
-                process.communicate(timeout=5)
-            except subprocess.TimeoutExpired:
-                os.killpg(process.pid, signal.SIGKILL)
-                process.communicate()
-            raise RuntimeError("LibreOffice 渲染超时") from exc
+        except subprocess.TimeoutExpired:
+            timed_out = True
+        finally:
+            if process.poll() is None:
+                _terminate_process(process)
+        if timed_out:
+            raise RuntimeError("LibreOffice 渲染超时")
         if process.returncode != 0:
             raise RuntimeError("LibreOffice 渲染失败")
     expected = output_dir / f"{source.stem}.pdf"
@@ -271,6 +327,7 @@ def _single_sheet_copy(source: Path, destination: Path, sheet_index: int) -> Non
 def render_xlsx_sheets(source: Path, destination: Path, soffice: str) -> dict[str, Any]:
     sheet_count = len(workbook_snapshot(source).sheet_order)
     pages = 0
+    sheets = []
     destination.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="jcec-xlsx-render-") as temp_name:
         temp = Path(temp_name)
@@ -279,11 +336,13 @@ def render_xlsx_sheets(source: Path, destination: Path, soffice: str) -> dict[st
             _single_sheet_copy(source, clone, index)
             pdf_dir = temp / f"pdf-{index + 1:03d}"
             pdf = _run_soffice(clone, pdf_dir, soffice, RENDER_TIMEOUT_SECONDS)
-            pages += _pdf_to_pngs(pdf, destination / f"sheet-{index + 1:03d}")
-    return {"status": "PASS", "sheets": sheet_count, "pages": pages}
+            sheet_pages = _pdf_to_pngs(pdf, destination / f"sheet-{index + 1:03d}")
+            pages += sheet_pages
+            sheets.append({"index": index + 1, "pages": sheet_pages})
+    return {"status": "PASS", "sheet_count": sheet_count, "sheets": sheets, "pages": pages}
 
 
-def render_docx(source: Path, destination: Path, soffice: str, *, keep_pngs: bool) -> int:
+def render_docx(source: Path, destination: Path, soffice: str, *, keep_pngs: bool = True) -> int:
     with tempfile.TemporaryDirectory(prefix="jcec-docx-render-") as temp_name:
         pdf = _run_soffice(source, Path(temp_name) / "pdf", soffice, RENDER_TIMEOUT_SECONDS)
         if keep_pngs:
@@ -330,52 +389,88 @@ def run(output_dir: Path, soffice: str = "soffice") -> dict[str, Any]:
     if not binary:
         raise RuntimeError("LibreOffice/soffice 不可用")
     render_root = output_dir / "render-check"
-    records = []
-    for spec in SAMPLE_SPECS:
-        output, report = output_dir / spec.output_name, output_dir / spec.report_name
-        if not output.is_file() or not report.is_file():
-            records.append({"label": spec.label, "status": "FAIL", "reason": "产物缺失"})
-            continue
-        structure = compare_xlsx(spec.source, output) if spec.kind == "xlsx" else compare_docx(spec.source, output)
-        quality = _quality_summary(report, spec.kind)
-        try:
-            if spec.kind == "xlsx":
-                render = render_xlsx_sheets(output, render_root / spec.label, binary)
-            else:
-                source_pages = render_docx(spec.source, render_root / ".source-temp", binary, keep_pngs=False)
-                output_pages = render_docx(output, render_root / spec.label, binary, keep_pngs=True)
-                render = {
-                    "status": "PASS" if source_pages == output_pages else "FAIL",
-                    "source_pages": source_pages,
-                    "output_pages": output_pages,
-                }
-        except Exception as exc:
-            render = {"status": "FAIL", "reason": type(exc).__name__}
-        status = _aggregate((structure, quality, render))
-        records.append({
-            "label": spec.label,
-            "status": status,
-            "structure": structure,
-            "translation_quality": quality,
-            "render": render,
-        })
-    report = {
-        "status": _aggregate(records),
-        "manual_visual_review": {
-            "status": "REQUIRED",
+    render_stage = Path(tempfile.mkdtemp(prefix=".render-check-", dir=output_dir))
+    try:
+        records = []
+        render_complete = True
+        rendered_pngs = 0
+        for spec in SAMPLE_SPECS:
+            output, report_path = output_dir / spec.output_name, output_dir / spec.report_name
+            if not output.is_file() or not report_path.is_file():
+                records.append({"label": spec.label, "status": "FAIL", "reason": "产物缺失"})
+                render_complete = False
+                continue
+            structure = compare_xlsx(spec.source, output) if spec.kind == "xlsx" else compare_docx(spec.source, output)
+            quality = _quality_summary(report_path, spec.kind)
+            try:
+                if spec.kind == "xlsx":
+                    source_render = render_xlsx_sheets(
+                        spec.source, render_stage / spec.label / "source", binary,
+                    )
+                    output_render = render_xlsx_sheets(
+                        output, render_stage / spec.label / "output", binary,
+                    )
+                    same_pages = (
+                        source_render["sheet_count"] == output_render["sheet_count"]
+                        and source_render["pages"] == output_render["pages"]
+                    )
+                    render = {
+                        "status": "PASS" if same_pages else "FAIL",
+                        "source": source_render, "output": output_render,
+                    }
+                else:
+                    source_pages = render_docx(
+                        spec.source, render_stage / spec.label / "source", binary,
+                    )
+                    output_pages = render_docx(
+                        output, render_stage / spec.label / "output", binary,
+                    )
+                    render = {
+                        "status": "PASS" if source_pages == output_pages else "FAIL",
+                        "source_pages": source_pages, "output_pages": output_pages,
+                    }
+            except Exception as exc:
+                render = {"status": "FAIL", "reason": type(exc).__name__}
+                render_complete = False
+            if render["status"] == "FAIL":
+                render_complete = False
+            status = _aggregate((structure, quality, render))
+            records.append({
+                "label": spec.label, "status": status, "structure": structure,
+                "translation_quality": quality, "render": render,
+            })
+        if render_complete:
+            manifest = {
+                "status": "PASS",
+                "samples": [
+                    {"label": item["label"], "render": item["render"]}
+                    for item in records
+                ],
+            }
+            _atomic_json(render_stage / "manifest.json", manifest)
+            rendered_pngs = len(list(render_stage.rglob("*.png")))
+            publish_directory(render_stage, render_root)
+        manual_review = {
+            "status": "WARN",
             "message": "PNG 已生成；自动 QA 不代表视觉检查通过，必须逐页人工/视觉复核。",
-        },
-        "samples": records,
-        "counts": {
-            "samples": len(records),
-            "pass": sum(item["status"] == "PASS" for item in records),
-            "warn": sum(item["status"] == "WARN" for item in records),
-            "fail": sum(item["status"] == "FAIL" for item in records),
-            "rendered_pngs": len(list(render_root.rglob("*.png"))) if render_root.exists() else 0,
-        },
-    }
-    _atomic_json(output_dir / "golden-qa-report.json", report)
-    return report
+        }
+        report = {
+            "status": _aggregate((*records, manual_review)),
+            "manual_visual_review": manual_review,
+            "samples": records,
+            "counts": {
+                "samples": len(records),
+                "pass": sum(item["status"] == "PASS" for item in records),
+                "warn": sum(item["status"] == "WARN" for item in records),
+                "fail": sum(item["status"] == "FAIL" for item in records),
+                "rendered_pngs": rendered_pngs,
+            },
+        }
+        _atomic_json(output_dir / "golden-qa-report.json", report)
+        return report
+    finally:
+        if render_stage.exists():
+            shutil.rmtree(render_stage)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -392,7 +487,7 @@ def main(argv: list[str] | None = None) -> int:
         f"{report['status']}: samples={counts['samples']} pass={counts['pass']} "
         f"warn={counts['warn']} fail={counts['fail']} png={counts['rendered_pngs']}"
     )
-    print("视觉检查状态：REQUIRED（必须逐页复核 PNG）")
+    print("视觉检查状态：WARN（必须逐页复核 PNG）")
     return 1 if report["status"] == "FAIL" else 0
 
 

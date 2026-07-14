@@ -1,13 +1,20 @@
 from __future__ import annotations
 
+import asyncio
+import base64
 import json
+import shutil
 import socket
+import subprocess
 import zipfile
 from pathlib import Path
 
 import pytest
+import httpx
 from docx import Document
 from openpyxl import Workbook
+from openpyxl.drawing.image import Image
+from lxml import etree as ET
 
 from scripts import qa_engineering_outputs as qa
 from scripts import translate_engineering_samples as translate
@@ -37,6 +44,28 @@ def test_private_endpoint_accepts_loopback_rfc1918_and_ula():
         assert result.address_class in {"loopback", "private"}
 
 
+def test_pinned_backend_cannot_dns_rebind_to_public(monkeypatch):
+    private_answer = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.2.3.4", 443))]
+    check = translate.validate_private_endpoint(
+        "https://models.internal/v1", resolver=lambda *_args, **_kwargs: private_answer,
+    )
+
+    class Delegate:
+        def __init__(self): self.hosts = []
+        async def connect_tcp(self, host, port, **kwargs):
+            self.hosts.append((host, port)); return object()
+        async def connect_unix_socket(self, *args, **kwargs): raise AssertionError
+        async def sleep(self, _seconds): return None
+
+    delegate = Delegate()
+    backend = translate.PinnedNetworkBackend({(check.hostname, check.port): check.addresses}, delegate=delegate)
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *_args, **_kwargs: [
+        (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("203.0.113.9", 443)),
+    ])
+    asyncio.run(backend.connect_tcp("models.internal", 443))
+    assert delegate.hosts == [("10.2.3.4", 443)]
+
+
 def test_preflight_rejects_mock_before_network_or_output(tmp_path: Path, monkeypatch):
     source = tmp_path / "source.xlsx"
     source.write_bytes(b"input")
@@ -64,6 +93,85 @@ def test_main_classifies_private_model_runtime_failure_as_blocked(monkeypatch, c
     assert "sensitive" not in captured.err
 
 
+def test_model_failure_categories_are_bounded_and_do_not_include_details():
+    from openai import APIStatusError
+
+    cases = [
+        (httpx.ConnectTimeout("private detail"), "connect_timeout"),
+        (httpx.ReadTimeout("private detail"), "read_timeout"),
+        (httpx.ConnectError("private detail"), "connect_error"),
+        (httpx.RemoteProtocolError("private detail"), "protocol"),
+        (APIStatusError(
+            "private detail",
+            response=httpx.Response(503, request=httpx.Request("POST", "https://example.invalid")),
+            body=None,
+        ), "http_5xx"),
+    ]
+    for error, expected in cases:
+        assert translate.classify_model_failure(error) == expected
+
+
+@pytest.mark.parametrize("fail_label", ["instrument", "abbreviations"])
+def test_translation_batch_failure_preserves_previous_complete_directory(
+    tmp_path: Path, monkeypatch, fail_label: str,
+):
+    final = tmp_path / "golden"
+    final.mkdir(); (final / "previous-complete.marker").write_text("old")
+    specs = tuple(
+        translate.SampleSpec(label, tmp_path / f"{label}.{kind}", f"{label}.{kind}", f"{label}.json", kind)
+        for label, kind in (("vortex", "xlsx"), ("instrument", "xlsx"), ("abbreviations", "docx"))
+    )
+    for spec in specs: spec.source.write_bytes(b"source")
+    monkeypatch.setattr(translate, "SAMPLE_SPECS", specs)
+    monkeypatch.setattr(translate, "preflight", lambda _out: translate.PreflightResult(
+        {}, {}, "soffice", 1, {("internal", 80): ("10.0.0.8",)},
+    ))
+
+    class Client:
+        async def close(self): pass
+    monkeypatch.setattr(translate, "HardenedLLMClient", lambda *_args, **_kwargs: Client())
+
+    async def fake(spec, output, report, **_kwargs):
+        if spec.label == fail_label: raise RuntimeError("model unavailable")
+        output.write_bytes(b"translated"); report.write_text("{}")
+    monkeypatch.setattr(translate, "_translate_sample", fake)
+    with pytest.raises(RuntimeError):
+        asyncio.run(translate.run(final))
+    assert {path.name for path in final.iterdir()} == {"previous-complete.marker"}
+    assert not list(tmp_path.glob(".golden.batch-*"))
+
+
+def test_directory_publish_failure_restores_previous_complete_version(tmp_path: Path, monkeypatch):
+    final, staging = tmp_path / "final", tmp_path / "staging"
+    final.mkdir(); (final / "old").write_text("old")
+    staging.mkdir(); (staging / "new").write_text("new")
+    real_write = translate._write_publish_journal
+    def fail_after_publish(path, phase):
+        if phase == "new_published": raise OSError("simulated crash boundary")
+        return real_write(path, phase)
+    monkeypatch.setattr(translate, "_write_publish_journal", fail_after_publish)
+    with pytest.raises(OSError): translate.publish_directory(staging, final)
+    assert {path.name for path in final.iterdir()} == {"new"}
+    translate.recover_directory_publication(final)
+    assert {path.name for path in final.iterdir()} == {"new"}
+    assert not (tmp_path / ".final.previous").exists()
+    assert not (tmp_path / ".final.publish.json").exists()
+
+
+def test_directory_publish_failure_before_new_visible_restores_old(tmp_path: Path, monkeypatch):
+    final, staging = tmp_path / "final", tmp_path / "staging"
+    final.mkdir(); (final / "old").write_text("old")
+    staging.mkdir(); (staging / "new").write_text("new")
+    real_write = translate._write_publish_journal
+    def fail_before_publish(path, phase):
+        if phase == "old_moved": raise OSError("simulated pre-publish crash")
+        return real_write(path, phase)
+    monkeypatch.setattr(translate, "_write_publish_journal", fail_before_publish)
+    with pytest.raises(OSError): translate.publish_directory(staging, final)
+    assert {path.name for path in final.iterdir()} == {"old"}
+    assert staging.is_dir()
+
+
 def _xlsx(path: Path) -> None:
     book = Workbook()
     sheet = book.active
@@ -72,14 +180,22 @@ def _xlsx(path: Path) -> None:
     sheet["A2"] = 12
     sheet["A3"] = "=A2*2"
     sheet.merge_cells("A4:B4")
+    sheet["A5"] = "#DIV/0!"; sheet["A5"].data_type = "e"
+    sheet.page_setup.orientation = "landscape"
+    image_path = path.with_suffix(".png")
+    image_path.write_bytes(base64.b64decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+    ))
+    sheet.add_image(Image(image_path), "C1")
     book.save(path)
+    image_path.unlink()
 
 
 def test_excel_qa_detects_formula_change_and_protected_token_loss(tmp_path: Path):
     source = tmp_path / "source.xlsx"
     output = tmp_path / "output.xlsx"
     _xlsx(source)
-    _xlsx(output)
+    shutil.copy2(source, output)
 
     clean = qa.compare_xlsx(source, output)
     assert clean["status"] == "PASS"
@@ -97,24 +213,179 @@ def test_excel_qa_detects_formula_change_and_protected_token_loss(tmp_path: Path
     assert all("Flow at" not in json.dumps(item, ensure_ascii=False) for item in failed["checks"])
 
 
-def test_docx_qa_reports_expected_and_actual_textboxes(tmp_path: Path):
+@pytest.mark.parametrize("kind,check_name", [
+    ("number", "numbers_and_errors"),
+    ("error", "numbers_and_errors"),
+    ("merge", "merged_ranges"),
+    ("image", "image_parts"),
+    ("print", "print_settings"),
+])
+def test_excel_qa_rejects_each_critical_structure_change(tmp_path: Path, kind: str, check_name: str):
+    source, output = tmp_path / "source.xlsx", tmp_path / "output.xlsx"
+    _xlsx(source); shutil.copy2(source, output)
+    book = qa.load_workbook(output, data_only=False); sheet = book["SheetA"]
+    if kind == "number": sheet["A2"] = 13
+    elif kind == "error": sheet["A5"] = "#N/A"; sheet["A5"].data_type = "e"
+    elif kind == "merge": sheet.unmerge_cells("A4:B4")
+    elif kind == "image": sheet._images.clear()
+    elif kind == "print": sheet.page_setup.orientation = "portrait"
+    book.save(output)
+    result = qa.compare_xlsx(source, output)
+    assert result["status"] == "FAIL"
+    assert any(check["name"] == check_name and check["status"] == "FAIL" for check in result["checks"])
+
+
+def _docx_with_alternate_textboxes(path: Path) -> None:
+    doc = Document(); doc.add_paragraph("FI-101 12 MPa")
+    image = path.with_suffix(".png")
+    image.write_bytes(base64.b64decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+    ))
+    doc.add_picture(str(image)); doc.save(path); image.unlink()
+    W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+    MC = "http://schemas.openxmlformats.org/markup-compatibility/2006"
+    with zipfile.ZipFile(path) as archive:
+        members = [(info, archive.read(info)) for info in archive.infolist()]
+    with zipfile.ZipFile(path, "w") as archive:
+        for info, payload in members:
+            if info.filename == "word/document.xml":
+                root = ET.fromstring(payload); body = root.find(f"{{{W}}}body")
+                for index in range(21):
+                    alt = ET.Element(f"{{{MC}}}AlternateContent")
+                    for branch_name in ("Choice", "Fallback"):
+                        branch = ET.SubElement(alt, f"{{{MC}}}{branch_name}")
+                        p = ET.SubElement(branch, f"{{{W}}}p")
+                        box = ET.SubElement(p, f"{{{W}}}txbxContent")
+                        inner = ET.SubElement(box, f"{{{W}}}p"); run = ET.SubElement(inner, f"{{{W}}}r")
+                        ET.SubElement(run, f"{{{W}}}t").text = f"Box {index}"
+                    body.insert(len(body) - 1, alt)
+                payload = ET.tostring(root, xml_declaration=True, encoding="UTF-8", standalone=True)
+            archive.writestr(info, payload)
+
+
+def test_docx_qa_strictly_validates_raw_and_logical_textboxes(tmp_path: Path):
     source = tmp_path / "source.docx"
     output = tmp_path / "output.docx"
-    Document().save(source)
+    _docx_with_alternate_textboxes(source)
     output.write_bytes(source.read_bytes())
 
-    result = qa.compare_docx(source, output, expected_textboxes=42)
-    assert result["status"] == "WARN"
-    textbox = next(item for item in result["checks"] if item["name"] == "expected_textboxes")
-    assert textbox["expected"] == 42 and textbox["actual"] == 0
+    result = qa.compare_docx(source, output)
+    assert result["status"] == "PASS"
+    assert result["counts"]["textboxes"] == {
+        "raw": 42, "choice": 21, "fallback": 21, "logical": 21,
+    }
 
     with zipfile.ZipFile(output) as archive:
         members = [(info, archive.read(info)) for info in archive.infolist()]
     with zipfile.ZipFile(output, "w") as archive:
         for info, payload in members:
-            if info.filename == "word/_rels/document.xml.rels":
-                payload = payload.replace(b"styles.xml", b"numbering.xml")
+            if info.filename == "word/document.xml":
+                payload = payload.replace(b"<w:txbxContent>", b"<w:removed>", 1).replace(
+                    b"</w:txbxContent>", b"</w:removed>", 1
+                )
             archive.writestr(info, payload)
     failed = qa.compare_docx(source, output, expected_textboxes=42)
     assert failed["status"] == "FAIL"
-    assert any(item["name"] == "relationships" and item["status"] == "FAIL" for item in failed["checks"])
+    assert any(item["name"] == "alternate_textboxes" and item["status"] == "FAIL" for item in failed["checks"])
+
+
+@pytest.mark.parametrize("kind,check_name", [("relationship", "relationships"), ("part", "parts"), ("image", "image_relationships")])
+def test_docx_qa_rejects_relationship_part_and_image_changes(tmp_path: Path, kind: str, check_name: str):
+    source, output = tmp_path / "source.docx", tmp_path / "output.docx"
+    _docx_with_alternate_textboxes(source); shutil.copy2(source, output)
+    with zipfile.ZipFile(output) as archive:
+        members = [(info, archive.read(info)) for info in archive.infolist()]
+    with zipfile.ZipFile(output, "w") as archive:
+        for info, payload in members:
+            if kind in {"relationship", "image"} and info.filename == "word/_rels/document.xml.rels":
+                needle = b"relationships/image" if kind == "image" else b"styles.xml"
+                replacement = b"relationships/custom" if kind == "image" else b"other.xml"
+                payload = payload.replace(needle, replacement, 1)
+            archive.writestr(info, payload)
+        if kind == "part": archive.writestr("word/extra.bin", b"extra")
+    result = qa.compare_docx(source, output)
+    assert result["status"] == "FAIL"
+    assert any(check["name"] == check_name and check["status"] == "FAIL" for check in result["checks"])
+
+
+@pytest.mark.parametrize("failure", [subprocess.TimeoutExpired("soffice", 1), KeyboardInterrupt()])
+def test_soffice_always_terminates_and_waits_on_base_exception(tmp_path: Path, monkeypatch, failure):
+    events = []
+    class Process:
+        pid = 4321; returncode = None
+        def communicate(self, timeout=None): events.append(("communicate", timeout)); raise failure
+        def poll(self): return None
+        def wait(self, timeout=None): events.append(("wait", timeout)); self.returncode = -15; return self.returncode
+    monkeypatch.setattr(qa.subprocess, "Popen", lambda *_a, **_k: Process())
+    monkeypatch.setattr(qa.os, "killpg", lambda _pid, sig: events.append(("kill", sig)))
+    with pytest.raises((RuntimeError, KeyboardInterrupt)):
+        qa._run_soffice(tmp_path / "a.docx", tmp_path / "pdf", "soffice", 1)
+    assert ("kill", qa.signal.SIGTERM) in events
+    assert any(event[0] == "wait" for event in events)
+
+
+def test_soffice_escalates_to_kill_and_wait(tmp_path: Path, monkeypatch):
+    events = []
+    class Process:
+        pid = 4321; returncode = None
+        def communicate(self, timeout=None): raise subprocess.TimeoutExpired("soffice", timeout)
+        def poll(self): return None
+        def wait(self, timeout=None):
+            events.append(("wait", timeout))
+            if timeout is not None: raise subprocess.TimeoutExpired("soffice", timeout)
+            self.returncode = -9; return self.returncode
+    monkeypatch.setattr(qa.subprocess, "Popen", lambda *_a, **_k: Process())
+    monkeypatch.setattr(qa.os, "killpg", lambda _pid, sig: events.append(("kill", sig)))
+    with pytest.raises(RuntimeError):
+        qa._run_soffice(tmp_path / "a.docx", tmp_path / "pdf", "soffice", 1)
+    assert [("kill", qa.signal.SIGTERM), ("kill", qa.signal.SIGKILL)] == [
+        event for event in events if event[0] == "kill"
+    ]
+    assert events[-1] == ("wait", None)
+
+
+def test_failed_render_keeps_old_complete_render_set(tmp_path: Path, monkeypatch):
+    output_dir = tmp_path / "out"; output_dir.mkdir()
+    old = output_dir / "render-check"; old.mkdir(); (old / "old.marker").write_text("old")
+    spec = translate.SampleSpec("one", tmp_path / "source.xlsx", "out.xlsx", "quality.json", "xlsx")
+    _xlsx(spec.source); shutil.copy2(spec.source, output_dir / spec.output_name)
+    (output_dir / spec.report_name).write_text('{"failed_cells": 0, "structural_changes": []}')
+    monkeypatch.setattr(qa, "SAMPLE_SPECS", (spec,))
+    monkeypatch.setattr(qa.shutil, "which", lambda _value: "/bin/true")
+    monkeypatch.setattr(qa, "render_xlsx_sheets", lambda *_a, **_k: (_ for _ in ()).throw(RuntimeError("fail")))
+    report = qa.run(output_dir)
+    assert report["status"] == "FAIL"
+    assert {path.name for path in old.iterdir()} == {"old.marker"}
+    assert not list(output_dir.glob(".render-check-*"))
+
+
+def test_successful_render_atomically_replaces_old_set_with_source_output_manifest(tmp_path: Path, monkeypatch):
+    output_dir = tmp_path / "out"; output_dir.mkdir()
+    old = output_dir / "render-check"; old.mkdir(); (old / "old.marker").write_text("old")
+    spec = translate.SampleSpec("one", tmp_path / "source.xlsx", "out.xlsx", "quality.json", "xlsx")
+    _xlsx(spec.source); shutil.copy2(spec.source, output_dir / spec.output_name)
+    (output_dir / spec.report_name).write_text('{"failed_cells": 0, "structural_changes": []}')
+    monkeypatch.setattr(qa, "SAMPLE_SPECS", (spec,))
+    monkeypatch.setattr(qa.shutil, "which", lambda _value: "/bin/true")
+    def render(_source, destination, _binary):
+        page = destination / "sheet-001" / "page-001.png"
+        page.parent.mkdir(parents=True); page.write_bytes(b"png")
+        return {"status": "PASS", "sheet_count": 1, "sheets": [{"index": 1, "pages": 1}], "pages": 1}
+    monkeypatch.setattr(qa, "render_xlsx_sheets", render)
+    report = qa.run(output_dir)
+    assert report["status"] == "WARN"
+    assert report["manual_visual_review"]["status"] == "WARN"
+    assert (old / "one" / "source" / "sheet-001" / "page-001.png").is_file()
+    assert (old / "one" / "output" / "sheet-001" / "page-001.png").is_file()
+    manifest = json.loads((old / "manifest.json").read_text())
+    assert manifest["status"] == "PASS" and manifest["samples"][0]["label"] == "one"
+    assert not (old / "old.marker").exists()
+    statuses = []
+    def collect(value):
+        if isinstance(value, dict):
+            if "status" in value: statuses.append(value["status"])
+            for child in value.values(): collect(child)
+        elif isinstance(value, list):
+            for child in value: collect(child)
+    collect(report)
+    assert set(statuses) <= {"PASS", "FAIL", "WARN"}
