@@ -5,6 +5,10 @@ import pytest
 
 from core.engineering_context import (
     CHEMICAL_GENERAL_PROFILE,
+    MAX_CONTEXT_PROMPT_BYTES,
+    MAX_CONTEXT_PROMPT_CHARS,
+    MAX_DOMAIN_SAMPLES,
+    MAX_PLAN_TEXTS,
     DomainProfile,
     TaskTerm,
     TaskTermPlan,
@@ -45,6 +49,26 @@ def test_domain_profile_validates_fields_and_is_frozen():
     ]
     with pytest.raises(FrozenInstanceError):
         profile.industry = "other"
+
+
+def test_direct_dataclass_construction_is_strict_and_plan_is_deeply_immutable():
+    with pytest.raises(ValueError):
+        DomainProfile("chemical", ["process"], "drawing", (), .8, (), "化工")
+    with pytest.raises(ValueError):
+        DomainProfile("chemical", ("process",), "drawing", (), 2, (), "化工")
+    with pytest.raises(ValueError):
+        TaskTerm("", "阀门", "equipment", .9)
+    with pytest.raises(ValueError):
+        TaskTerm("valve", "阀门", "equipment", False)
+    with pytest.raises(ValueError):
+        TaskTermPlan([], {})
+
+    source_conflicts = {"seal": ("密封", "封条")}
+    plan = TaskTermPlan((TaskTerm("seal", "密封", "component", .9),), source_conflicts)
+    source_conflicts["seal"] = ("changed",)
+    assert plan.conflicts["seal"] == ("密封", "封条")
+    with pytest.raises(TypeError):
+        plan.conflicts["seal"] = ("changed",)
 
 
 @pytest.mark.parametrize("change", [
@@ -133,6 +157,56 @@ def test_plan_terms_merges_locked_memory_and_uses_stable_text_ids():
     assert fake.calls[0]["role"] == "engineering_context_model"
     assert '"id": "text-0001"' in fake.calls[0]["user"]
     assert '"id": "text-0002"' in fake.calls[0]["user"]
+
+
+def test_plan_terms_preserves_conflicts_reported_by_model():
+    fake = FakeLLM({"terms": [
+        {"source": "seal", "target": "密封", "category": "component", "confidence": .9},
+        {"source": "seal", "target": "封条", "category": "component", "confidence": .8},
+    ]})
+    plan = asyncio.run(plan_terms(["seal arrangement"], CHEMICAL_GENERAL_PROFILE, {}, {}, fake, {}))
+    assert plan.lookup("seal").target == "密封"
+    assert plan.conflicts["seal"] == ("密封", "封条")
+
+
+def test_context_prompts_use_bounded_deterministic_stratified_samples():
+    domain_response = {
+        "industry": "chemical", "disciplines": ["process"], "document_type": "drawing",
+        "subdomains": [], "confidence": .9, "evidence": ["sample"], "prompt_profile": "化工工艺",
+    }
+    domain_llm = FakeLLM(domain_response)
+    samples = [
+        {"filename": f"file-{index}.xlsx", "sheet": f"sheet-{index}",
+         "title": f"title-{index}", "phrases": [f"engineering phrase {index}"] * 30}
+        for index in range(10_000)
+    ]
+    asyncio.run(detect_domain(samples, domain_llm, {}))
+    domain_user = domain_llm.calls[0]["user"]
+    assert domain_user.count('"id": "sample-') == MAX_DOMAIN_SAMPLES
+    assert "file-0.xlsx" in domain_user
+    assert "file-9999.xlsx" in domain_user
+    assert len(domain_user) <= MAX_CONTEXT_PROMPT_CHARS
+    assert len(domain_user.encode("utf-8")) <= MAX_CONTEXT_PROMPT_BYTES
+
+    terms_llm = FakeLLM({"terms": []})
+    texts = [f"engineering token group {index}" for index in range(10_000)]
+    asyncio.run(plan_terms(texts, CHEMICAL_GENERAL_PROFILE, {}, {}, terms_llm, {}))
+    terms_user = terms_llm.calls[0]["user"]
+    assert terms_user.count('"id": "text-') == MAX_PLAN_TEXTS
+    assert "engineering token group 0" in terms_user
+    assert "engineering token group 9999" in terms_user
+    assert len(terms_user) <= MAX_CONTEXT_PROMPT_CHARS
+    assert len(terms_user.encode("utf-8")) <= MAX_CONTEXT_PROMPT_BYTES
+
+
+def test_context_text_bounds_never_cut_an_engineering_token_mid_string():
+    fake = FakeLLM({"terms": []})
+    long_token = "PUMP_" + "A" * 1_000
+    asyncio.run(plan_terms([long_token, "safe token"], CHEMICAL_GENERAL_PROFILE, {}, {}, fake, {}))
+    user = fake.calls[0]["user"]
+    assert long_token not in user
+    assert "PUMP_" not in user
+    assert "safe token" in user
 
 
 def test_structured_json_requires_json_object_and_uses_context_role(monkeypatch):
