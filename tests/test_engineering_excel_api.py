@@ -80,8 +80,10 @@ def isolated_paths(tmp_path, monkeypatch, db_session):
     app.dependency_overrides.clear()
 
 
-def _upload(client, *, domain=None, content=None, name="plant.xlsx"):
+def _upload(client, *, domain=None, content=None, name="plant.xlsx", client_upload_id=None):
     data = {} if domain is None else {"domain_override": domain}
+    if client_upload_id is not None:
+        data["client_upload_id"] = client_upload_id
     return client.post(
         "/api/engineering-excel",
         data=data,
@@ -149,6 +151,8 @@ def test_engineering_excel_script_is_isolated_and_xss_safe():
     assert '"/api/excel"' not in script
     assert '"jcec:engineering-excel:" + root.dataset.userKey' in script
     assert '":pending-upload"' in script
+    assert "crypto.getRandomValues(bytes)" in script
+    assert 'body.append("client_upload_id", clientUploadId)' in script
     assert "textContent" in script
     assert "innerHTML" not in script
     assert "Object.prototype.hasOwnProperty.call(reportSummary, key)" in script
@@ -161,6 +165,7 @@ def test_engineering_excel_script_is_isolated_and_xss_safe():
     assert 'window.location.assign("/login")' in script
     assert 'fetch(API + "/tasks"' in script
     assert "PendingUploadRecovery.candidate(tasks, marker)" in script
+    assert "result.client_upload_id === pending.client_upload_id" in script
     assert "PENDING_MAX_ATTEMPTS" in script
     assert "上传完成前请勿关闭页面" in script
     assert "xhr.abort" not in script and "activeUpload" not in script
@@ -219,10 +224,14 @@ def test_report_summary_keeps_real_zero_and_omits_missing_or_invalid_counts():
 
 def test_upload_is_persistent_owned_and_audited(db_session, users, isolated_paths):
     alice, bob, admin = users
-    response = _upload(_client(db_session, alice), domain="instrumentation")
+    nonce = "d" * 32
+    response = _upload(
+        _client(db_session, alice), domain="instrumentation", client_upload_id=nonce
+    )
     assert response.status_code == 200, response.text
     task = db_session.get(TaskRecord, response.json()["task_id"])
     assert response.json()["task"]["created_at"].endswith("+00:00")
+    assert response.json()["task"]["result"]["client_upload_id"] == nonce
     assert task.kind == "engineering_excel" and task.user_id == alice.id
     assert (isolated_paths.data / task.result["upload_path"]).is_file()
     actions = set(db_session.scalars(select(AuditEvent.action)).all())
@@ -252,6 +261,15 @@ def test_invalid_override_and_bad_workbook_leave_no_side_effects(db_session, use
     assert list(isolated_paths.uploads.iterdir()) == []
 
 
+def test_invalid_client_upload_id_has_no_file_or_task_side_effects(db_session, users, isolated_paths):
+    alice, *_ = users
+    client = _client(db_session, alice)
+    assert _upload(client, client_upload_id="A" * 32).status_code == 400
+    assert _upload(client, client_upload_id="../not-a-nonce").status_code == 400
+    assert db_session.scalar(select(TaskRecord)) is None
+    assert list(isolated_paths.uploads.iterdir()) == []
+
+
 def test_wrong_extension_and_stream_limit_are_rejected(db_session, users, isolated_paths, monkeypatch):
     alice, *_ = users
     client = _client(db_session, alice)
@@ -264,11 +282,13 @@ def test_wrong_extension_and_stream_limit_are_rejected(db_session, users, isolat
 def test_enqueue_failure_marks_task_and_removes_upload(db_session, users, isolated_paths, monkeypatch):
     alice, *_ = users
     monkeypatch.setattr(api, "enqueue", lambda *_args: (_ for _ in ()).throw(RuntimeError("redis secret")))
-    response = _upload(_client(db_session, alice))
+    nonce = "a" * 32
+    response = _upload(_client(db_session, alice), client_upload_id=nonce)
     assert response.status_code == 503
     task = db_session.scalar(select(TaskRecord))
     db_session.refresh(task)
     assert task.status == "error" and "redis secret" not in task.error
+    assert task.result["client_upload_id"] == nonce
     assert list(isolated_paths.uploads.iterdir()) == []
 
 
@@ -340,12 +360,14 @@ def test_worker_uses_persistent_services_override_and_safe_result(
     alice, *_ = users
     source = isolated_paths.uploads / "task.xlsx"
     source.write_bytes(_xlsx_bytes())
+    nonce = "b" * 32
     task = TaskRecord(
         id="task", kind="engineering_excel", user_id=alice.id, status="queued",
         result={
             "original_filename": "plant.xlsx", "upload_path": "uploads/task.xlsx",
             "expires_at": (utcnow() + timedelta(hours=24)).isoformat(),
             "domain_override": "instrumentation",
+            "client_upload_id": nonce,
         },
     )
     db_session.add(task)
@@ -371,6 +393,7 @@ def test_worker_uses_persistent_services_override_and_safe_result(
     db_session.expire_all()
     saved = db_session.get(TaskRecord, task.id)
     assert saved.status == "done"
+    assert saved.result["client_upload_id"] == nonce
     public = _client(db_session, alice).get(
         f"/api/engineering-excel/tasks/{task.id}"
     ).json()["result"]["report_summary"]
@@ -388,6 +411,39 @@ def test_worker_uses_persistent_services_override_and_safe_result(
     assert completed_event.actor_id is None and completed_event.target_user_id == alice.id
     asyncio.run(worker.run_engineering_excel_task_async(task.id))
     assert db_session.get(TaskRecord, task.id).status == "done"
+
+
+def test_worker_failure_keeps_client_upload_id_for_recovery(
+    db_session, users, isolated_paths, monkeypatch,
+):
+    alice, *_ = users
+    nonce = "c" * 32
+    source = isolated_paths.uploads / "failed.xlsx"
+    source.write_bytes(_xlsx_bytes())
+    task = TaskRecord(
+        id="failed-task", kind="engineering_excel", user_id=alice.id, status="queued",
+        result={
+            "original_filename": "plant.xlsx", "upload_path": "uploads/failed.xlsx",
+            "expires_at": (utcnow() + timedelta(hours=24)).isoformat(),
+            "client_upload_id": nonce,
+        },
+    )
+    db_session.add(task)
+    db_session.commit()
+
+    async def fail_translate(*_args, **_kwargs):
+        raise RuntimeError("model unavailable")
+
+    monkeypatch.setattr(worker, "translate_engineering_excel", fail_translate)
+    asyncio.run(worker.run_engineering_excel_task_async(task.id))
+    db_session.expire_all()
+    saved = db_session.get(TaskRecord, task.id)
+    assert saved.status == "error"
+    assert saved.result["client_upload_id"] == nonce
+    public = _client(db_session, alice).get(
+        f"/api/engineering-excel/tasks/{task.id}"
+    ).json()
+    assert public["result"]["client_upload_id"] == nonce
 
 
 def test_cleanup_expires_only_old_terminal_engineering_tasks(db_session, users, isolated_paths):

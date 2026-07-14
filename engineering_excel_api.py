@@ -5,6 +5,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import shutil
 import threading
 from dataclasses import dataclass
@@ -159,6 +160,7 @@ async def upload_engineering_excel(
     background: BackgroundTasks,
     file: UploadFile = File(...),
     domain_override: str | None = Form(None),
+    client_upload_id: str | None = Form(None),
     db: Session = Depends(get_db),
     user: User = Depends(current_user),
 ):
@@ -168,6 +170,8 @@ async def upload_engineering_excel(
     override = (domain_override or "").strip()
     if override and override not in DOMAIN_OVERRIDE_PROFILES:
         raise HTTPException(400, "专业覆盖值无效")
+    if client_upload_id is not None and re.fullmatch(r"[0-9a-f]{32}", client_upload_id) is None:
+        raise HTTPException(400, "上传标识无效")
 
     task_id = new_id()
     upload_path = UPLOAD_DIR / f"{task_id}.xlsx"
@@ -183,6 +187,7 @@ async def upload_engineering_excel(
         "upload_path": _relative(upload_path),
         "expires_at": expires_at.isoformat(),
         "domain_override": override or None,
+        "client_upload_id": client_upload_id,
     })
     db.add(AuditEvent(
         actor_id=user.id,
@@ -211,6 +216,7 @@ async def upload_engineering_excel(
             "original_filename": filename,
             "expires_at": expires_at.isoformat(),
             "domain_override": override or None,
+            "client_upload_id": client_upload_id,
         })
         db.add(AuditEvent(
             actor_id=user.id, action="engineering_excel_enqueue_failed",

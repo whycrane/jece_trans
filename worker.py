@@ -257,6 +257,7 @@ async def run_engineering_excel_task_async(task_id: str) -> None:
             "report_path": report_path.resolve().relative_to(DATA_DIR.resolve()).as_posix(),
             "expires_at": seed.get("expires_at"),
             "domain_override": override,
+            "client_upload_id": seed.get("client_upload_id"),
             "domain": safe_domain,
             "report_summary": summary,
         }
@@ -285,6 +286,7 @@ async def run_engineering_excel_task_async(task_id: str) -> None:
                 "upload_path": seed.get("upload_path"),
                 "expires_at": seed.get("expires_at"),
                 "domain_override": seed.get("domain_override"),
+                "client_upload_id": seed.get("client_upload_id"),
             },
         )
         _audit_engineering_task(task_id, "engineering_excel_failed")

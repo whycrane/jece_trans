@@ -21,23 +21,12 @@
   }
 
   class PendingUploadRecovery {
-    static candidate(tasks, pending, now, clockSkewMs, maxAgeMs) {
-      if (!pending || typeof pending.filename !== "string" || !pending.filename) return null;
-      const started = Date.parse(pending.started_at);
-      const current = typeof now === "number" ? now : Date.now();
-      const skew = typeof clockSkewMs === "number" ? clockSkewMs : 5 * 60 * 1000;
-      const maxAge = typeof maxAgeMs === "number" ? maxAgeMs : 15 * 60 * 1000;
-      if (!Number.isFinite(started) || started > current + skew || current - started > maxAge) return null;
-      return (Array.isArray(tasks) ? tasks : [])
-        .filter(function (task) {
-          const result = task && task.result && typeof task.result === "object" ? task.result : {};
-          const created = task ? Date.parse(task.created_at) : NaN;
-          return result.original_filename === pending.filename
-            && Number.isFinite(created)
-            && created >= started - skew
-            && created <= current + skew;
-        })
-        .sort(function (left, right) { return Date.parse(right.created_at) - Date.parse(left.created_at); })[0] || null;
+    static candidate(tasks, pending) {
+      if (!pending || !/^[0-9a-f]{32}$/.test(pending.client_upload_id || "")) return null;
+      return (Array.isArray(tasks) ? tasks : []).find(function (task) {
+        const result = task && task.result && typeof task.result === "object" ? task.result : {};
+        return result.client_upload_id === pending.client_upload_id;
+      }) || null;
     }
     static clearOnHttpStatus(status) {
       return status >= 400 && status < 500;
@@ -119,12 +108,23 @@
     try {
       const value = JSON.parse(localStorage.getItem(pendingKey) || "null");
       return value && typeof value.filename === "string" && typeof value.started_at === "string"
+        && /^[0-9a-f]{32}$/.test(value.client_upload_id || "")
         ? value : null;
     } catch (_) { return null; }
   }
 
-  function savePendingUpload(name) {
-    const marker = { filename: name, started_at: new Date().toISOString() };
+  function newClientUploadId() {
+    const bytes = new Uint8Array(16);
+    crypto.getRandomValues(bytes);
+    return Array.from(bytes, function (value) { return value.toString(16).padStart(2, "0"); }).join("");
+  }
+
+  function savePendingUpload(name, clientUploadId) {
+    const marker = {
+      filename: name,
+      started_at: new Date().toISOString(),
+      client_upload_id: clientUploadId,
+    };
     try { localStorage.setItem(pendingKey, JSON.stringify(marker)); } catch (_) {}
     return marker;
   }
@@ -535,7 +535,15 @@
     const body = new FormData();
     body.append("file", file);
     if (override.value) body.append("domain_override", override.value);
-    const pending = savePendingUpload(file.name);
+    let clientUploadId;
+    try { clientUploadId = newClientUploadId(); }
+    catch (_) {
+      setState("error");
+      showError("浏览器无法生成安全上传标识，请刷新页面后重试。");
+      return;
+    }
+    const pending = savePendingUpload(file.name, clientUploadId);
+    body.append("client_upload_id", clientUploadId);
     const xhr = new XMLHttpRequest();
     xhr.open("POST", API);
     xhr.upload.addEventListener("progress", function (event) {

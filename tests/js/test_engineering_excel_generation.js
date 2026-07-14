@@ -27,20 +27,30 @@ async function testSlowAResponseCannotOverwriteOrClearB() {
 
 testSlowAResponseCannotOverwriteOrClearB();
 
-function testPendingUploadMatchesCompletedTaskButNotOldSameName() {
-  const now = Date.parse("2026-07-15T02:00:00.000Z");
-  const pending = { filename: "plant.xlsx", started_at: "2026-07-15T01:59:00.000Z" };
+function testPendingUploadMatchesCompletedTaskByExactNonceOnly() {
+  const pending = {
+    filename: "plant.xlsx", started_at: "2026-07-15T01:59:00.000Z",
+    client_upload_id: "22222222222222222222222222222222",
+  };
   const old = {
     id: "11111111111111111111111111111111", status: "done",
-    created_at: "2026-07-15T01:40:00.000Z", result: { original_filename: "plant.xlsx" },
+    created_at: "2026-07-15T01:59:30.000Z",
+    result: {
+      original_filename: "plant.xlsx",
+      client_upload_id: "11111111111111111111111111111111",
+    },
   };
   const completed = {
     id: "22222222222222222222222222222222", status: "done",
-    created_at: "2026-07-15T01:59:30.000Z", result: { original_filename: "plant.xlsx" },
+    created_at: "2026-07-15T01:40:00.000Z",
+    result: {
+      original_filename: "plant.xlsx",
+      client_upload_id: "22222222222222222222222222222222",
+    },
   };
-  assert.equal(PendingUploadRecovery.candidate([old, completed], pending, now), completed);
-  assert.equal(PendingUploadRecovery.candidate([old], pending, now), null);
-  assert.equal(PendingUploadRecovery.candidate([completed], null, now), null);
+  assert.equal(PendingUploadRecovery.candidate([old, completed], pending), completed);
+  assert.equal(PendingUploadRecovery.candidate([old], pending), null);
+  assert.equal(PendingUploadRecovery.candidate([completed], null), null);
 }
 
 function testOnly4xxClearsPendingMarker() {
@@ -50,5 +60,5 @@ function testOnly4xxClearsPendingMarker() {
   assert.equal(PendingUploadRecovery.clearOnHttpStatus(0), false);
 }
 
-testPendingUploadMatchesCompletedTaskButNotOldSameName();
+testPendingUploadMatchesCompletedTaskByExactNonceOnly();
 testOnly4xxClearsPendingMarker();
