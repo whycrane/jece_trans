@@ -1,5 +1,6 @@
 from types import SimpleNamespace
 
+import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import select
 
@@ -55,6 +56,35 @@ def test_login_does_not_demote_database_granted_admin(db_session, monkeypatch):
 
     assert user.id == existing.id
     assert user.is_admin is True
+
+
+def test_upsert_reconciles_legacy_mixed_case_user_without_splitting_identity(db_session, monkeypatch):
+    monkeypatch.setattr(auth, "settings", _auth_settings())
+    legacy = User(username="WangHeYao", display_name="Legacy User", is_admin=False)
+    db_session.add(legacy)
+    db_session.flush()
+    legacy_id = legacy.id
+
+    user = auth._upsert_user(db_session, "  wangheyao  ", "王鹤尧")
+
+    assert user.id == legacy_id
+    assert user.username == "wangheyao"
+    assert user.is_admin is True
+    assert len(db_session.scalars(select(User)).all()) == 1
+
+
+def test_upsert_rejects_multiple_case_variant_users(db_session, monkeypatch):
+    monkeypatch.setattr(auth, "settings", _auth_settings())
+    first = User(username="wangheyao", display_name="First")
+    second = User(username="WANGHEYAO", display_name="Second")
+    db_session.add_all([first, second])
+    db_session.flush()
+
+    with pytest.raises(RuntimeError, match="多个大小写变体"):
+        auth._upsert_user(db_session, "wangheyao", "王鹤尧")
+
+    assert len(db_session.scalars(select(User)).all()) == 2
+    assert {first.username, second.username} == {"wangheyao", "WANGHEYAO"}
 
 
 def _client_as(db_session, user):

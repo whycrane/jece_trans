@@ -9,7 +9,7 @@ from fastapi import Depends, HTTPException, Request
 from ldap3 import NONE, Connection, Server, Tls
 from ldap3.core.exceptions import LDAPException
 from ldap3.utils.conv import escape_filter_chars
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from config import settings
@@ -19,6 +19,10 @@ from models import User
 
 def normalize_username(username: str) -> str:
     return username.strip().lower()
+
+
+class UsernameCollisionError(RuntimeError):
+    """Raised when legacy case variants make an LDAP identity ambiguous."""
 
 
 def _ldap_server() -> Server | None:
@@ -48,8 +52,12 @@ def _open_ldap_connection(connection: Connection) -> bool:
 def _upsert_user(db: Session, username: str, display_name: str = "", email: str = "", admin=False) -> User:
     username = normalize_username(username)
     is_bootstrap_admin = username in settings.ldap_admin_users
-    user = db.scalar(select(User).where(User.username == username))
-    if user is None:
+    matches = db.scalars(select(User).where(func.lower(User.username) == username)).all()
+    if len(matches) > 1:
+        raise UsernameCollisionError(
+            f"LDAP用户名 {username} 存在多个大小写变体，请管理员合并重复用户后重试"
+        )
+    if not matches:
         user = User(
             username=username,
             display_name=display_name or username,
@@ -58,6 +66,8 @@ def _upsert_user(db: Session, username: str, display_name: str = "", email: str 
         )
         db.add(user)
     else:
+        user = matches[0]
+        user.username = username
         user.display_name = display_name or user.display_name
         user.email = email or user.email
         if admin or is_bootstrap_admin:
