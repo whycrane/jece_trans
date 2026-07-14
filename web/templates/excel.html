@@ -1,0 +1,28 @@
+{% extends "base.html" %}
+{% block title %}图纸表格翻译 · JCEC 工译{% endblock %}
+{% block content %}
+<div class="content-head">
+  <h1>图纸表格翻译</h1>
+  <p>上传仅 A 列含英文的 .xlsx。译文写入 B 列，A 列原文保留，逐行严格对齐，可下载核对后导入回写程序。</p>
+</div>
+<div class="wrap">
+  <section class="card" data-kind="excel">
+    <label class="drop">
+      <span class="up-ic">⬆</span>
+      <span class="drop-text">点击选择，或把表格拖到这里</span>
+      <span class="hint">支持 .xlsx / .xlsm</span>
+      <input type="file" accept=".xlsx,.xlsm" />
+    </label>
+    <div class="fname"></div>
+    <button type="button" class="btn" disabled>开始翻译</button>
+    {% include "_progress.html" %}
+    <div class="dl"></div>
+  </section>
+
+  <div class="recent" id="recent" data-kind="excel" style="display:none">
+    <h3>最近任务（本机记录，重启服务后旧链接可能失效）</h3>
+    <ul></ul>
+  </div>
+</div>
+{% endblock %}
+{% block scripts %}<script src="/static/app.js"></script>{% endblock %}

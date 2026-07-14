@@ -1,0 +1,63 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>{{ filename }} · 中英对照 · JCEC 工译</title>
+  <script>
+    (function () {
+      try { document.documentElement.dataset.theme = localStorage.getItem("jcec-theme") || "light"; }
+      catch (e) { document.documentElement.dataset.theme = "light"; }
+    })();
+  </script>
+  <link rel="stylesheet" href="/static/app.css" />
+  <link rel="stylesheet" href="/static/viewer.css" />
+</head>
+<body class="viewer">
+  <div class="vtop">
+    <a class="vback" href="/document">← 返回</a>
+    <div class="vtitle">{{ filename }} <span>· 中英对照</span></div>
+    <div class="vtools">
+      <div class="vzoom" title="页面缩放">
+        <button type="button" class="icon-btn" id="zoomOut">－</button>
+        <span id="zoomVal">100%</span>
+        <button type="button" class="icon-btn" id="zoomIn">＋</button>
+      </div>
+      <label class="vsync"><input type="checkbox" id="sync" checked> 滚动联动</label>
+      <a class="icon-btn" id="export" href="/api/download/{{ job_id }}/bilingual" title="导出并排对照 PDF">⤓</a>
+      <button type="button" class="icon-btn" id="theme-toggle" title="切换日间 / 夜间">☾</button>
+    </div>
+  </div>
+
+  <div class="vhint" id="vhint">提示：鼠标悬停任意一段，两侧自动高亮对应位置；<b>Ctrl/⌘ + 点击</b> 让另一侧跳转到对应处。</div>
+
+  <div class="vpanes">
+    <section class="vpane" id="paneEN">
+      <div class="vlabel">原文 · English</div>
+      <div class="vpages" id="pagesEN"></div>
+    </section>
+    <section class="vpane" id="paneZH">
+      <div class="vlabel zh">译文 · 中文</div>
+      <div class="vpages" id="pagesZH"></div>
+    </section>
+  </div>
+
+  <div class="vtip" id="tip" hidden></div>
+
+  <script>
+    (function () {
+      var root = document.documentElement, btn = document.getElementById("theme-toggle");
+      function upd() { btn.textContent = root.dataset.theme === "dark" ? "☀" : "☾"; }
+      upd();
+      btn.addEventListener("click", function () {
+        var t = root.dataset.theme === "dark" ? "light" : "dark";
+        root.dataset.theme = t;
+        try { localStorage.setItem("jcec-theme", t); } catch (e) {}
+        upd();
+      });
+    })();
+    window.JOB_ID = "{{ job_id }}";
+  </script>
+  <script src="/static/viewer.js"></script>
+</body>
+</html>

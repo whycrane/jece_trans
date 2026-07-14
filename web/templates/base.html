@@ -36,14 +36,16 @@
         <span><b>JCEC 工译</b><small>ProTrans · 工艺室</small></span>
       </div>
       <nav class="nav">
+        <a href="/documents" class="{% if active == 'document' %}active{% endif %}"><span class="ic">📚</span> 文档库与翻译</a>
         <a href="/excel" class="{% if active == 'excel' %}active{% endif %}"><span class="ic">📊</span> 图纸表格翻译</a>
-        <a href="/document" class="{% if active == 'document' %}active{% endif %}"><span class="ic">📄</span> 文档翻译</a>
       </nav>
       <div class="side-busy" id="side-busy" hidden>
         <div class="side-busy-h">进行中 <span id="busy-n">0</span></div>
         <ul id="busy-list"></ul>
       </div>
       <div class="side-foot">
+        {% if user is defined %}<div class="model">用户 <b>{{ user.display_name }}</b></div>{% endif %}
+        {% if model_status is defined %}
         <div class="model">模型 <b>{{ model or "(未设置)" }}</b></div>
         <div class="foot-row">
           <span class="badge {{ model_status.class }}" title="{{ model_status.detail }}">{{ model_status.label }}</span>
@@ -53,6 +55,10 @@
             <a href="/admin" class="icon-btn {% if active == 'admin' %}active{% endif %}" title="管理员配置">⚙</a>
           </div>
         </div>
+        {% endif %}
+        {% if user is defined %}
+        <form method="post" action="/api/auth/logout"><button class="side-logout" type="submit">退出登录</button></form>
+        {% endif %}
       </div>
     </aside>
     <main class="content">
@@ -73,7 +79,7 @@
       });
     })();
   </script>
-  <script src="/static/sidebar.js"></script>
+  {% if user is defined %}<script src="/static/sidebar.js"></script>{% endif %}
   {% block scripts %}{% endblock %}
 </body>
 </html>

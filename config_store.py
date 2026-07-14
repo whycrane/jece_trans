@@ -6,6 +6,8 @@
 from __future__ import annotations
 
 import json
+import os
+import tempfile
 import threading
 from datetime import datetime, timezone
 
@@ -131,6 +133,18 @@ def _normalize(cfg: dict) -> None:
     cfg["temperature"] = float(cfg.get("temperature", LLM_DEFAULTS["temperature"]))
     cfg["json_mode"] = bool(cfg.get("json_mode", LLM_DEFAULTS["json_mode"]))
     cfg["use_mock"] = bool(cfg.get("use_mock", LLM_DEFAULTS["use_mock"]))
+    profiles = cfg.get("model_profiles")
+    if not isinstance(profiles, dict):
+        profiles = {}
+    merged_profiles = {}
+    for role, default in LLM_DEFAULTS.get("model_profiles", {}).items():
+        raw = profiles.get(role) if isinstance(profiles.get(role), dict) else {}
+        item = {**default, **raw}
+        item["enabled"] = bool(item.get("enabled"))
+        item["timeout"] = float(item.get("timeout", 600 if "ocr" in role else 60))
+        item["concurrency"] = max(1, int(item.get("concurrency", 1)))
+        merged_profiles[role] = item
+    cfg["model_profiles"] = merged_profiles
     if cfg.get("ocr_backend") not in {"vision", "unlimited"}:
         cfg["ocr_backend"] = "vision"
     if cfg.get("bbox_backend") not in {"none", "paddleocr"}:
@@ -168,4 +182,16 @@ def _normalize(cfg: dict) -> None:
 
 def _write(cfg: dict) -> None:
     CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
-    CONFIG_PATH.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+    fd, temp_name = tempfile.mkstemp(prefix="config-", suffix=".json", dir=CONFIG_PATH.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(cfg, handle, ensure_ascii=False, indent=2)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(temp_name, 0o600)
+        os.replace(temp_name, CONFIG_PATH)
+    finally:
+        try:
+            os.unlink(temp_name)
+        except FileNotFoundError:
+            pass

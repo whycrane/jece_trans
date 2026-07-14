@@ -1,0 +1,250 @@
+"""Translate DocumentIR units with stable IDs, engineering-token protection and QA."""
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+from copy import deepcopy
+from pathlib import Path
+
+import config_store
+from config import settings
+from openai import AsyncOpenAI
+from core.document_ir import DocumentIR
+from core.glossary import build_glossary_prompt, load_glossary
+from core.llm_client import llm
+from core.text_protection import protect, restore
+from core.translation_quality import validate_translation
+
+
+PROMPT_VERSION = "document-ir-v1"
+
+
+def glossary_fingerprint(glossary: dict | None = None) -> str:
+    glossary = load_glossary() if glossary is None else glossary
+    return hashlib.sha256(json.dumps(glossary, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+
+
+def model_fingerprint(cfg: dict | None = None) -> str:
+    cfg = cfg or config_store.get()
+    profiles = cfg.get("model_profiles") or {}
+    safe = {k: {x: v for x, v in p.items() if x != "api_key"} for k, p in profiles.items()}
+    if not safe:
+        safe = {"legacy": {"base_url": cfg.get("base_url"), "model": cfg.get("model")}}
+    return hashlib.sha256(json.dumps(safe, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+
+
+def version_signature(ir: DocumentIR, cfg: dict | None = None, glossary: dict | None = None) -> str:
+    payload = "|".join([
+        ir.source_hash, ir.parser_name, ir.parser_version, model_fingerprint(cfg),
+        glossary_fingerprint(glossary), PROMPT_VERSION,
+    ])
+    return hashlib.sha256(payload.encode()).hexdigest()
+
+
+def _units(ir: DocumentIR) -> tuple[dict[str, str], dict[str, tuple]]:
+    texts, slots = {}, {}
+    for block in ir.blocks:
+        if block.type in {"title", "paragraph", "equation"} and block.source_content.strip():
+            texts[block.id] = block.source_content
+            slots[block.id] = (block, "text")
+        elif block.type == "list":
+            for idx, value in enumerate(block.structured_content.get("items") or []):
+                key = f"{block.id}:list:{idx}"
+                texts[key], slots[key] = str(value), (block, "list", idx)
+        elif block.type == "table":
+            rows = block.structured_content.get("rows") or []
+            for ri, row in enumerate(rows):
+                for ci, value in enumerate(row):
+                    if str(value).strip():
+                        key = f"{block.id}:cell:{ri}:{ci}"
+                        texts[key], slots[key] = str(value), (block, "cell", ri, ci)
+            for idx, value in enumerate(block.structured_content.get("caption") or []):
+                if str(value).strip():
+                    key = f"{block.id}:caption:{idx}"
+                    texts[key], slots[key] = str(value), (block, "caption", idx)
+        elif block.type in {"figure", "chart", "drawing"}:
+            for idx, value in enumerate(block.structured_content.get("caption") or []):
+                if str(value).strip():
+                    key = f"{block.id}:caption:{idx}"
+                    texts[key], slots[key] = str(value), (block, "caption", idx)
+            for idx, label in enumerate(block.structured_content.get("labels") or []):
+                value = label.get("text") if isinstance(label, dict) else str(label)
+                if value:
+                    key = f"{block.id}:label:{idx}"
+                    texts[key], slots[key] = value, (block, "label", idx)
+            analysis = str(block.structured_content.get("analysis") or "")
+            if analysis:
+                key = f"{block.id}:analysis"
+                texts[key], slots[key] = analysis, (block, "analysis")
+    return texts, slots
+
+
+async def translate_ir(ir: DocumentIR, progress=None, cancelled=lambda: False,
+                       raw_dir: Path | None = None) -> tuple[DocumentIR, dict]:
+    output = deepcopy(ir)
+    units, slots = _units(output)
+    contexts = _unit_contexts(output, slots)
+    glossary = load_glossary()
+    protected = {key: protect(value) for key, value in units.items()}
+    gp = build_glossary_prompt(list(units.values()), glossary)
+    from core.model_profiles import role_limit
+    batches = _make_batches(protected, settings.doc_chunk_chars)
+    got: dict[str, str] = {}
+    if raw_dir:
+        raw_dir.mkdir(parents=True, exist_ok=True)
+    for batch_no, batch in enumerate(batches):
+        if cancelled():
+            raise asyncio.CancelledError
+        payload = {key: protected[key].text for key in batch}
+        context_prompt = _context_prompt(batch, contexts)
+        try:
+            async with role_limit("translation_model"):
+                got.update(await llm.translate_batch(
+                    payload, gp + context_prompt,
+                    raw_cb=(lambda raw, n=batch_no: (raw_dir / f"translation-batch-{n:04d}.txt").write_text(raw, encoding="utf-8")) if raw_dir else None,
+                ))
+        except Exception:
+            # A failed model request is isolated to its units; item fallback below can recover.
+            pass
+    failed = []
+    for idx, (key, source) in enumerate(units.items()):
+        if cancelled():
+            raise asyncio.CancelledError
+        translated = got.get(key, "")
+        if not translated:
+            try:
+                async with role_limit("translation_model"):
+                    translated = await llm.translate_text(
+                        protected[key].text, gp + _context_prompt([key], contexts),
+                        raw_cb=(lambda raw, k=key: (raw_dir / f"translation-fallback-{hashlib.sha256(k.encode()).hexdigest()[:16]}.txt").write_text(raw, encoding="utf-8")) if raw_dir else None,
+                    )
+            except Exception:
+                translated = ""
+        translated, missing = restore(translated, protected[key].tokens)
+        issues = validate_translation(source, translated, glossary)
+        block = slots[key][0]
+        persistent_issues = []
+        if block.source == "unlimited" or (block.confidence is not None and block.confidence < 0.65):
+            persistent_issues.append("ocr_low_confidence")
+        if any("结构冲突" in warning for warning in block.warnings):
+            persistent_issues.append("ocr_source_conflict")
+        issues.extend(persistent_issues)
+        if missing:
+            issues.append("protected_tokens_missing")
+        if issues:
+            try:
+                reviewed = await _review_flagged(source, translated, issues)
+            except Exception:
+                reviewed = ""
+            if reviewed:
+                review_issues = validate_translation(source, reviewed, glossary)
+                review_issues.extend(persistent_issues)
+                if len(review_issues) <= len(issues):
+                    translated, issues = reviewed, review_issues
+        _assign(slots[key], translated or source, issues)
+        if issues:
+            failed.append({"id": key, "issues": issues})
+        if progress:
+            value = progress("翻译与质量检查…", idx + 1, len(units))
+            if hasattr(value, "__await__"):
+                await value
+    return output, {"total": len(units), "failed": len(failed), "failed_units": failed}
+
+
+def _unit_contexts(ir: DocumentIR, slots: dict[str, tuple]) -> dict[str, str]:
+    ordered = sorted(ir.blocks, key=lambda b: (b.page, b.order))
+    position = {id(block): idx for idx, block in enumerate(ordered)}
+    sections: dict[int, str] = {}
+    current = ""
+    for block in ordered:
+        if block.type == "title" and block.source_content:
+            current = block.source_content
+        sections[id(block)] = current
+    result = {}
+    for key, slot in slots.items():
+        block, kind, *indexes = slot
+        pieces = [f"章节:{sections.get(id(block), '')}"] if sections.get(id(block)) else []
+        if kind == "cell":
+            rows = block.structured_content.get("rows") or []
+            ri, ci = indexes
+            if rows and ci < len(rows[0]):
+                pieces.append(f"列头:{rows[0][ci]}")
+            if ri < len(rows) and rows[ri]:
+                pieces.append(f"行头:{rows[ri][0]}")
+        elif kind in {"text", "list"}:
+            idx = position.get(id(block), 0)
+            if idx and ordered[idx - 1].type in {"paragraph", "title"}:
+                pieces.append(f"上文:{ordered[idx - 1].source_content[:120]}")
+            if idx + 1 < len(ordered) and ordered[idx + 1].type == "paragraph":
+                pieces.append(f"下文:{ordered[idx + 1].source_content[:120]}")
+        result[key] = "；".join(x for x in pieces if not x.endswith(":"))
+    return result
+
+
+def _context_prompt(keys: list[str], contexts: dict[str, str]) -> str:
+    rows = [f"- {key}: {contexts[key]}" for key in keys if contexts.get(key)]
+    if not rows:
+        return ""
+    return "以下上下文只用于消歧，不要把上下文本身写入译文：\n" + "\n".join(rows) + "\n"
+
+
+def _make_batches(protected: dict, limit: int) -> list[list[str]]:
+    batches: list[list[str]] = []
+    current: list[str] = []
+    size = 0
+    for key, item in protected.items():
+        weight = len(item.text) + len(key) + 16
+        if current and size + weight > max(256, limit):
+            batches.append(current)
+            current, size = [], 0
+        current.append(key)
+        size += weight
+    if current:
+        batches.append(current)
+    return batches
+
+
+async def _review_flagged(source: str, draft: str, issues: list[str]) -> str:
+    from core.model_profiles import get_profile
+    profile = get_profile("text_review_model")
+    if not profile.get("enabled") or not profile.get("base_url") or not profile.get("model"):
+        return ""
+    client = AsyncOpenAI(base_url=profile["base_url"], api_key=profile.get("api_key") or "EMPTY",
+                         timeout=float(profile.get("timeout") or 60), max_retries=0)
+    from core.model_profiles import role_limit
+    async with role_limit("text_review_model"):
+        response = await client.chat.completions.create(
+            model=profile["model"], temperature=0,
+            messages=[
+                {"role": "system", "content": "你是石油化工技术译文复核员。只输出修正后的中文译文，数字、位号、单位和标准号必须与原文完全一致。"},
+                {"role": "user", "content": f"原文：{source}\n初译：{draft}\n检查问题：{','.join(issues)}"},
+            ],
+        )
+    return (response.choices[0].message.content or "").strip()
+
+
+def _assign(slot: tuple, value: str, issues: list[str]) -> None:
+    block, kind, *indexes = slot
+    block.translation_status = "warning" if issues else "done"
+    if issues:
+        block.warnings.extend(x for x in issues if x not in block.warnings)
+    if kind == "text":
+        block.translation = value
+    elif kind == "list":
+        values = block.structured_content.setdefault("translated_items", [""] * len(block.structured_content.get("items", [])))
+        values[indexes[0]] = value
+    elif kind == "cell":
+        rows = block.structured_content.get("rows") or []
+        target = block.structured_content.setdefault("translated_rows", [[""] * len(r) for r in rows])
+        target[indexes[0]][indexes[1]] = value
+    elif kind == "label":
+        labels = block.structured_content.get("labels") or []
+        target = block.structured_content.setdefault("translated_labels", [""] * len(labels))
+        target[indexes[0]] = value
+    elif kind == "analysis":
+        block.structured_content["translated_analysis"] = value
+    elif kind == "caption":
+        source = block.structured_content.get("caption") or []
+        target = block.structured_content.setdefault("translated_caption", [""] * len(source))
+        target[indexes[0]] = value

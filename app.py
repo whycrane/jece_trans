@@ -9,6 +9,7 @@ import hmac
 import json
 import logging
 import shutil
+import tempfile
 import time
 from pathlib import Path
 from urllib.parse import urlparse
@@ -27,11 +28,20 @@ from core.doc_translator import translate_document
 from core.excel_translator import translate_excel
 from core.bbox_client import detect_text_boxes
 from core.llm_client import llm
+from core.model_profiles import public_profiles
+from core.ocr_adapters import paddle_region, unlimited_pages, vision_review
+from core.mineru_client import parse_document
+from auth import current_user
+from database import get_db, init_db
+from document_api import router as document_router
 
 MASK = "********"
 
 app = FastAPI(title="PID 翻译工具")
-app.add_middleware(SessionMiddleware, secret_key=settings.session_secret)
+app.add_middleware(
+    SessionMiddleware, secret_key=settings.session_secret, same_site="lax",
+    https_only=settings.session_https_only,
+)
 
 # 安全：部署前若仍用默认管理员密码/会话密钥，醒目告警，防止管理页裸奔上线
 if settings.admin_password == "admin" or settings.session_secret == "change-me-please":
@@ -41,6 +51,8 @@ if settings.admin_password == "admin" or settings.session_secret == "change-me-p
     )
 app.mount("/static", StaticFiles(directory=BASE_DIR / "web" / "static"), name="static")
 templates = Jinja2Templates(directory=BASE_DIR / "web" / "templates")
+app.state.templates = templates
+app.include_router(document_router)
 
 # 持有后台翻译任务的强引用，防止 asyncio 提前回收
 _bg_tasks: set = set()
@@ -71,16 +83,26 @@ def _clean_old() -> None:
                     p.unlink()
             except OSError:
                 pass
+    try:
+        from database import SessionLocal
+        from document_store import purge_expired_content
+        from task_queue import reconcile_rq_tasks
+        with SessionLocal.begin() as db:
+            purge_expired_content(db)
+        reconcile_rq_tasks()
+    except Exception as err:  # cleanup failure must not stop the service
+        logging.getLogger("uvicorn.error").warning("回收站清理失败：%s", err)
 
 
 async def _cleanup_loop() -> None:
     while True:
         await asyncio.to_thread(_clean_old)
-        await asyncio.sleep(3600)  # 每小时扫一次
+        await asyncio.sleep(300)
 
 
 @app.on_event("startup")
 async def _start_cleanup() -> None:
+    await asyncio.to_thread(init_db)
     _spawn(_cleanup_loop())
 
 
@@ -118,18 +140,31 @@ def _model_status(cfg: dict) -> dict:
 
 
 @app.get("/", response_class=HTMLResponse)
-async def index():
-    return RedirectResponse("/excel", status_code=307)
+async def index(request: Request):
+    return RedirectResponse("/documents" if request.session.get("user_id") else "/login", status_code=307)
+
+
+@app.get("/health")
+async def health():
+    return {"status": "ok"}
+
+
+@app.get("/ready")
+async def ready():
+    from production import readiness
+    state = await asyncio.to_thread(readiness)
+    status = 200 if all(state.values()) else 503
+    return JSONResponse({"status": "ready" if status == 200 else "not_ready", "components": state}, status_code=status)
 
 
 @app.get("/excel", response_class=HTMLResponse)
-async def excel_page(request: Request):
-    return templates.TemplateResponse(request, "excel.html", _page_ctx("excel"))
+async def excel_page(request: Request, user=Depends(current_user)):
+    return templates.TemplateResponse(request, "excel.html", {**_page_ctx("excel"), "user": user})
 
 
 @app.get("/document", response_class=HTMLResponse)
-async def document_page(request: Request):
-    return templates.TemplateResponse(request, "document.html", _page_ctx("document"))
+async def document_page(request: Request, user=Depends(current_user)):
+    return RedirectResponse("/documents", status_code=307)
 
 
 async def _save_upload(upload: UploadFile, job_id: str) -> Path:
@@ -144,10 +179,10 @@ async def _save_upload(upload: UploadFile, job_id: str) -> Path:
 
 
 @app.post("/api/excel")
-async def api_excel(file: UploadFile = File(...)):
+async def api_excel(file: UploadFile = File(...), user=Depends(current_user)):
     if not (file.filename or "").lower().endswith((".xlsx", ".xlsm")):
         raise HTTPException(400, "请上传 .xlsx 文件")
-    job_id = jobs.create("excel", file.filename or "input.xlsx")
+    job_id = jobs.create("excel", file.filename or "input.xlsx", user.id)
     src = await _save_upload(file, job_id)
     out = OUTPUT_DIR / f"{job_id}_{Path(file.filename).stem}_translated.xlsx"
 
@@ -168,14 +203,14 @@ async def api_excel(file: UploadFile = File(...)):
 
 
 @app.post("/api/document")
-async def api_document(file: UploadFile = File(...), mode: list[str] = Form(["reader"])):
+async def api_document(file: UploadFile = File(...), mode: list[str] = Form(["reader"]), user=Depends(current_user)):
     ext = Path(file.filename or "").suffix.lower()
     if ext not in DOC_EXTS:
         raise HTTPException(400, f"支持的格式：{', '.join(sorted(DOC_EXTS))}")
     modes = mode or ["reader"]   # 多选；reader/layout/pure 由 translate_document 按格式归一
     if ext != ".pdf" and "images" in modes:
         raise HTTPException(400, "翻译图片仅支持 PDF 文件")
-    job_id = jobs.create("document", file.filename or f"input{ext}")
+    job_id = jobs.create("document", file.filename or f"input{ext}", user.id)
     src = await _save_upload(file, job_id)
 
     async def run():
@@ -197,7 +232,8 @@ async def api_document(file: UploadFile = File(...), mode: list[str] = Form(["re
 
 
 @app.get("/api/jobs/{job_id}")
-async def api_job(job_id: str):
+async def api_job(job_id: str, user=Depends(current_user)):
+    _require_legacy_job(job_id, user)
     view = jobs.public_view(job_id)
     if not view:
         raise HTTPException(404, "任务不存在")
@@ -205,10 +241,8 @@ async def api_job(job_id: str):
 
 
 @app.post("/api/jobs/{job_id}/cancel")
-async def api_job_cancel(job_id: str):
-    job = jobs.get(job_id)
-    if not job:
-        raise HTTPException(404, "任务不存在")
+async def api_job_cancel(job_id: str, user=Depends(current_user)):
+    job = _require_legacy_job(job_id, user)
     if job["status"] == "running":
         task = _tasks.get(job_id)
         if task:
@@ -218,7 +252,8 @@ async def api_job_cancel(job_id: str):
 
 
 @app.get("/api/download/{job_id}/{variant}")
-async def api_download(job_id: str, variant: str):
+async def api_download(job_id: str, variant: str, user=Depends(current_user)):
+    _require_legacy_job(job_id, user)
     path = jobs.output_path(job_id, variant)
     if not path or not path.exists() or path.is_dir():
         raise HTTPException(404, "结果不存在")
@@ -237,7 +272,8 @@ def _viewer_dir(job_id: str) -> Path:
 
 
 @app.get("/view/{job_id}", response_class=HTMLResponse)
-async def view_page(request: Request, job_id: str):
+async def view_page(request: Request, job_id: str, user=Depends(current_user)):
+    _require_legacy_job(job_id, user)
     _viewer_dir(job_id)
     job = jobs.get(job_id)
     name = Path(job["filename"]).name if job else "对照"
@@ -245,7 +281,8 @@ async def view_page(request: Request, job_id: str):
 
 
 @app.get("/api/view/{job_id}/data")
-async def view_data(job_id: str):
+async def view_data(job_id: str, user=Depends(current_user)):
+    _require_legacy_job(job_id, user)
     p = _viewer_dir(job_id) / "data.json"
     if not p.exists():
         raise HTTPException(404, "数据不存在")
@@ -253,7 +290,8 @@ async def view_data(job_id: str):
 
 
 @app.get("/api/view/{job_id}/img/{name}")
-async def view_img(job_id: str, name: str):
+async def view_img(job_id: str, name: str, user=Depends(current_user)):
+    _require_legacy_job(job_id, user)
     if "/" in name or "\\" in name or ".." in name or not name.endswith(".png"):
         raise HTTPException(400, "非法文件名")
     p = _viewer_dir(job_id) / name
@@ -271,7 +309,8 @@ def _reader_dir(job_id: str) -> Path:
 
 
 @app.get("/read/{job_id}", response_class=HTMLResponse)
-async def read_page(request: Request, job_id: str):
+async def read_page(request: Request, job_id: str, user=Depends(current_user)):
+    _require_legacy_job(job_id, user)
     _reader_dir(job_id)
     job = jobs.get(job_id)
     name = Path(job["filename"]).name if job else "对照"
@@ -279,7 +318,8 @@ async def read_page(request: Request, job_id: str):
 
 
 @app.get("/api/read/{job_id}/data")
-async def read_data(job_id: str):
+async def read_data(job_id: str, user=Depends(current_user)):
+    _require_legacy_job(job_id, user)
     p = _reader_dir(job_id) / "reader.json"
     if not p.exists():
         raise HTTPException(404, "数据不存在")
@@ -287,13 +327,21 @@ async def read_data(job_id: str):
 
 
 @app.get("/api/read/{job_id}/img/{name}")
-async def read_img(job_id: str, name: str):
+async def read_img(job_id: str, name: str, user=Depends(current_user)):
+    _require_legacy_job(job_id, user)
     if "/" in name or "\\" in name or ".." in name or not name.endswith(".png"):
         raise HTTPException(400, "非法文件名")
     p = _reader_dir(job_id) / name
     if not p.exists():
         raise HTTPException(404, "图片不存在")
     return FileResponse(p)
+
+
+def _require_legacy_job(job_id: str, user):
+    job = jobs.get(job_id)
+    if not job or (job.get("owner_id") != user.id and not user.is_admin):
+        raise HTTPException(404, "任务不存在")
+    return job
 
 
 # ===================== 管理员：配置 =====================
@@ -309,6 +357,7 @@ def _masked(cfg: dict) -> dict:
     out["model_status"] = _model_status(cfg)
     out["ocr_status_view"] = _ocr_status(cfg)
     out["bbox_status_view"] = _bbox_status(cfg)
+    out["model_profiles"] = public_profiles(cfg)
     return out
 
 
@@ -329,6 +378,21 @@ def _resolve(body: dict) -> dict:
     ocr_ak = body.get("ocr_api_key")
     if ocr_ak and ocr_ak != MASK:
         cfg["ocr_api_key"] = ocr_ak
+    incoming_profiles = body.get("model_profiles")
+    if isinstance(incoming_profiles, dict):
+        current_profiles = cfg.get("model_profiles") or {}
+        merged = {}
+        for role, old in current_profiles.items():
+            patch = incoming_profiles.get(role) if isinstance(incoming_profiles.get(role), dict) else {}
+            item = {**old, **patch}
+            if not patch.get("api_key") or patch.get("api_key") == MASK:
+                item["api_key"] = old.get("api_key", "")
+            if item.get("base_url"):
+                # MinerU is a REST parser service. Other profiles are OpenAI-compatible.
+                item["base_url"] = (item["base_url"].strip().rstrip("/") if role == "mineru_api"
+                                    else _normalize_base_url(item["base_url"]))
+            merged[role] = item
+        cfg["model_profiles"] = merged
     return cfg
 
 
@@ -448,13 +512,16 @@ def _sample_ocr_png() -> bytes:
 async def admin_page(request: Request):
     return templates.TemplateResponse(
         request, "admin.html",
-        {"logged_in": bool(request.session.get("admin")), **_page_ctx("admin")},
+        {"logged_in": bool(request.session.get("admin")), "user_id": request.session.get("user_id"), **_page_ctx("admin")},
     )
 
 
 @app.post("/admin/login")
-async def admin_login(request: Request, password: str = Form(...)):
+async def admin_login(request: Request, password: str = Form(...), db=Depends(get_db)):
     if hmac.compare_digest(password, settings.admin_password):
+        from auth import ensure_system_admin
+        user = ensure_system_admin(db)
+        request.session["user_id"] = user.id
         request.session["admin"] = True
         return RedirectResponse("/admin", status_code=303)
     return templates.TemplateResponse(
@@ -569,3 +636,77 @@ async def admin_test_bbox(body: dict):
         else:
             saved = {**cfg, "bbox_status": "failed", "bbox_error": msg}
         return {"ok": False, "error": msg, "config": _masked(saved)}
+
+
+@app.post("/api/admin/profile-test/{role}", dependencies=[Depends(require_admin)])
+async def admin_test_profile(role: str, body: dict):
+    cfg = _resolve(body)
+    profile = (cfg.get("model_profiles") or {}).get(role)
+    if not profile:
+        raise HTTPException(404, "未知模型角色")
+    if not profile.get("enabled"):
+        raise HTTPException(400, "该模型角色尚未启用")
+    try:
+        if role in {"mineru_api", "mineru_vlm"}:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                pdf = _sample_capability_pdf(root / "capability.pdf")
+                ir = await parse_document(pdf, root / "result", "capability-test", cfg)
+                kinds = sorted({b.type for b in ir.blocks})
+                if not ir.blocks:
+                    raise RuntimeError("MinerU真实解析返回空文档")
+                sample = f"真实解析成功：{ir.page_count}页、{len(ir.blocks)}块，类型 {','.join(kinds)}"
+        elif role == "paddle_ocr_vl":
+            cfg["model_profiles"][role] = profile
+            results = {task: await paddle_region(_sample_ocr_png(), task, cfg)
+                       for task in ("ocr", "table", "chart", "spotting")}
+            missing = [task for task, result in results.items() if not result.get("raw")]
+            if missing:
+                raise RuntimeError("以下真实能力返回为空：" + ",".join(missing))
+            sample = "真实区域任务成功：ocr/table/chart/spotting"
+        elif role == "unlimited_ocr":
+            cfg["model_profiles"][role] = profile
+            one = await unlimited_pages([_sample_ocr_png()], cfg)
+            two = await unlimited_pages([_sample_ocr_png(), _sample_ocr_png()], cfg)
+            if not one.get("text") or not two.get("text"):
+                raise RuntimeError("单页gundam或双页base真实解析返回为空")
+            sample = "真实解析成功：单页gundam + 双页base"
+        elif role == "vision_review_model":
+            cfg["model_profiles"][role] = profile
+            result = await vision_review(_sample_ocr_png(), {"labels": [{"text": "Pressure", "bbox": [0, 0, 1, 1]}]}, cfg)
+            if not result.get("summary"):
+                raise RuntimeError("视觉复核未返回结构化说明")
+            sample = result["summary"][:500]
+        else:
+            from openai import AsyncOpenAI
+            client = AsyncOpenAI(base_url=profile["base_url"], api_key=profile.get("api_key") or "EMPTY", timeout=30)
+            r = await client.chat.completions.create(
+                model=profile["model"], temperature=0,
+                messages=[{"role": "user", "content": '将以下JSON值英译中，键必须原样返回，只输出JSON：{"blk-001":"control valve","blk-009":"design pressure 2.5 MPa"}'}],
+            )
+            raw = (r.choices[0].message.content or "").strip()
+            if "blk-001" not in raw or "blk-009" not in raw:
+                raise RuntimeError("结构化ID未原样返回")
+            sample = raw[:500]
+        return {"ok": True, "sample": sample, "config": _masked(cfg)}
+    except Exception as err:
+        return {"ok": False, "error": str(err), "config": _masked(cfg)}
+
+
+def _sample_capability_pdf(path: Path) -> Path:
+    import fitz
+    doc = fitz.open()
+    page = doc.new_page(width=595, height=842)
+    page.insert_text((50, 70), "Process Design Basis", fontsize=16)
+    page.insert_textbox(fitz.Rect(50, 90, 540, 155), "The control valve design pressure is 2.5 MPa.", fontsize=11)
+    for x in (50, 210, 370, 540):
+        page.draw_line((x, 190), (x, 260))
+    for y in (190, 225, 260):
+        page.draw_line((50, y), (540, y))
+    page.insert_text((60, 215), "Tag")
+    page.insert_text((220, 215), "Service")
+    page.insert_text((380, 215), "Pressure")
+    page.insert_image(fitz.Rect(50, 300, 470, 460), stream=_sample_ocr_png())
+    doc.save(path)
+    doc.close()
+    return path

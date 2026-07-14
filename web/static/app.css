@@ -142,6 +142,8 @@ a { color: inherit; }
 }
 .icon-btn:hover { color: var(--ink); border-color: var(--border-strong); }
 .icon-btn.active { color: var(--accent-ink); border-color: var(--accent-line); background: var(--accent-soft); }
+.side-logout { margin-top:10px; border:0; background:transparent; color:var(--muted); cursor:pointer; padding:4px 0; }
+.side-logout:hover { color:var(--ink); }
 
 /* ---------- 内容区 ---------- */
 .content { flex: 1; min-width: 0; padding: 40px clamp(20px, 5vw, 56px); }
@@ -154,6 +156,33 @@ a { color: inherit; }
   background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
   padding: 26px; backdrop-filter: var(--blur); box-shadow: var(--shadow-card);
 }
+
+/* ---------- 登录 / 企业文档库 ---------- */
+.auth-shell { min-height:calc(100vh - 80px); display:grid; place-items:center; }
+.auth-card { width:min(420px,100%); }
+.auth-card h1 { text-align:center; margin:10px 0 4px; }
+.auth-card p { text-align:center; color:var(--muted); font-size:13px; }
+.auth-card label,.auth-card input { display:block; width:100%; }
+.auth-card label { margin:14px 0 6px; font-size:13px; color:var(--muted); }
+.auth-card input { padding:11px 12px; border:1px solid var(--border); border-radius:9px; background:var(--surface-2); color:var(--ink); }
+.auth-mark { width:58px; height:58px; margin:auto; display:grid; place-items:center; color:#fff; font-weight:800; border-radius:17px; background:var(--grad); }
+.library-layout { max-width:1080px; display:grid; gap:28px; }
+.upload-card { max-width:760px; }
+.list-head { display:flex; align-items:center; justify-content:space-between; }
+.list-head h2 { font-size:18px; }
+.btn.compact { width:auto; margin:0; padding:8px 12px; font-size:12px; }
+.document-grid { display:grid; gap:12px; }
+.doc-card { display:flex; align-items:center; gap:14px; background:var(--surface); border:1px solid var(--border); border-radius:12px; padding:16px; box-shadow:var(--shadow-card); }
+.doc-icon { width:46px; height:54px; display:grid; place-items:center; border-radius:8px; color:#fff; background:#dc2626; font-size:11px; font-weight:800; }
+.doc-main { flex:1; min-width:0; }.doc-main h3 { margin:0; font-size:14px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }.doc-main p { margin:5px 0; color:var(--muted); font-size:12px; }
+.doc-actions { display:flex; gap:8px; }.version-state { font-size:11px; color:var(--muted); }.version-state.done { color:var(--ok); }.version-state.error { color:var(--err); }
+.empty { padding:32px; text-align:center; color:var(--muted); border:1px dashed var(--border); border-radius:12px; }
+.profile-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(260px,1fr)); gap:12px; }.profile-card { border:1px solid var(--border); border-radius:10px; padding:12px; background:var(--surface-2); }.profile-card>input,.profile-card .inline { margin-top:8px; }.profile-card .inline input { min-width:0; }.pf-msg { display:block; max-height:70px; overflow:auto; margin-top:7px; color:var(--muted); }.pf-msg.ok { color:var(--ok); }.pf-msg.err { color:var(--err); }
+.admin-data { display:grid; gap:8px; margin-top:14px; max-height:520px; overflow:auto; }.admin-row { display:grid; gap:4px; padding:10px; border:1px solid var(--border); border-radius:8px; background:var(--surface-2); }.admin-row small,.admin-row span { color:var(--muted); font-size:11px; }.admin-row .btn { justify-self:start; }
+
+/* ---------- 持久化双语阅读器 ---------- */
+.reader-app { background:var(--app-bg); }.reader-top { position:sticky; top:0; z-index:5; min-height:58px; display:flex; align-items:center; gap:18px; padding:10px 20px; background:var(--surface); border-bottom:1px solid var(--border); }.reader-top strong { flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }.reader-top>div { display:flex; align-items:center; gap:6px; }.reader-top button,.reader-top input,.reader-top a { border:1px solid var(--border); border-radius:7px; padding:7px 9px; background:var(--surface-2); color:var(--ink); text-decoration:none; }.reader-top button.active { background:var(--accent-soft); border-color:var(--g2); }.reader-shell { display:grid; grid-template-columns:220px minmax(0,820px); justify-content:center; gap:28px; padding:28px; }.reader-shell aside { position:sticky; top:84px; align-self:start; max-height:calc(100vh - 110px); overflow:auto; }.reader-shell aside a { display:block; padding:7px 9px; color:var(--muted); text-decoration:none; font-size:12px; border-left:2px solid var(--border); }.reader-shell article { background:var(--surface); border:1px solid var(--border); border-radius:14px; padding:38px clamp(22px,5vw,54px); box-shadow:var(--shadow-card); }.ir-block { margin:0 0 18px; line-height:1.75; }.ir-block .en { display:block; color:var(--muted); font-size:.88em; margin-top:5px; }.reader-app[data-mode="zh"] .en { display:none; }.reader-app[data-mode="en"] .zh { display:none; }.ir-warning { display:block; margin-top:5px; color:var(--warn); }.ir-table { overflow-x:auto; }.ir-table table { width:100%; border-collapse:collapse; }.ir-table td { border:1px solid var(--border); padding:7px; min-width:80px; vertical-align:top; }.ir-block img { max-width:100%; border:1px solid var(--border); border-radius:8px; }
+@media(max-width:800px){.sidebar{width:190px;flex-basis:190px}.reader-shell{display:block;padding:12px}.reader-shell aside{display:none}.reader-top strong,.reader-top input{display:none}.doc-card{align-items:flex-start}.doc-actions{flex-direction:column}}
 
 /* 拖拽上传 */
 .drop {
@@ -331,3 +360,13 @@ input[type=file] { display: none; }
   .foot-row { margin-top: 0; }
   .content { padding: 28px 18px; }
 }
+
+/* 企业阅读器：原页与重排译文并排，点击译文块跳到对应原页。 */
+@media (min-width: 1051px) {
+  .reader-shell { grid-template-columns: 190px minmax(360px,1fr) minmax(420px,1fr); max-width:1900px; gap:18px; padding:18px; }
+  .reader-source { position:sticky; top:76px; height:calc(100vh - 94px); border:1px solid var(--border); border-radius:12px; overflow:hidden; background:var(--surface); }
+  .reader-source iframe { width:100%; height:100%; border:0; }
+}
+@media (max-width: 1050px) { .reader-source { display:none; } }
+.ir-block { border-radius:7px; transition:.15s; }
+.ir-block.linked { outline:2px solid var(--g2); background:var(--accent-soft); }

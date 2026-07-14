@@ -18,9 +18,11 @@ load_dotenv(BASE_DIR / ".env")
 DATA_DIR = BASE_DIR / "data"
 UPLOAD_DIR = DATA_DIR / "uploads"
 OUTPUT_DIR = DATA_DIR / "outputs"
+CONTENT_DIR = DATA_DIR / "content"
+PARSE_DIR = DATA_DIR / "parsed"
 GLOSSARY_PATH = DATA_DIR / "terms.json"
 CONFIG_PATH = DATA_DIR / "config.json"
-for d in (DATA_DIR, UPLOAD_DIR, OUTPUT_DIR):
+for d in (DATA_DIR, UPLOAD_DIR, OUTPUT_DIR, CONTENT_DIR, PARSE_DIR):
     d.mkdir(parents=True, exist_ok=True)
 
 
@@ -30,9 +32,11 @@ def _bool(name: str, default: bool) -> bool:
 
 @dataclass(frozen=True)
 class Settings:
+    production_mode: bool = _bool("PRODUCTION_MODE", False)
     # 管理员鉴权
     admin_password: str = os.getenv("ADMIN_PASSWORD", "admin")
     session_secret: str = os.getenv("SESSION_SECRET", "change-me-please")
+    session_https_only: bool = _bool("SESSION_HTTPS_ONLY", False)
     # 连接/重试（重启才变）
     timeout: float = float(os.getenv("LLM_TIMEOUT", "60"))
     max_retries: int = int(os.getenv("LLM_MAX_RETRIES", "3"))
@@ -45,6 +49,20 @@ class Settings:
     # 上传与清理
     max_upload_mb: int = int(os.getenv("MAX_UPLOAD_MB", "50"))
     clean_retention_hours: int = int(os.getenv("CLEAN_RETENTION_HOURS", "24"))
+    database_url: str = os.getenv("DATABASE_URL", f"sqlite:///{DATA_DIR / 'app.db'}")
+    redis_url: str = os.getenv("REDIS_URL", "redis://localhost:6379/0")
+    task_queue: str = os.getenv("TASK_QUEUE", "documents")
+    use_inline_tasks: bool = _bool("USE_INLINE_TASKS", True)
+    local_auth: bool = _bool("LOCAL_AUTH", True)
+    ldap_url: str = os.getenv("LDAP_URL", "")
+    ldap_bind_dn: str = os.getenv("LDAP_BIND_DN", "")
+    ldap_bind_password: str = os.getenv("LDAP_BIND_PASSWORD", "")
+    ldap_search_base: str = os.getenv("LDAP_SEARCH_BASE", "")
+    ldap_user_attribute: str = os.getenv("LDAP_USER_ATTRIBUTE", "cn")
+    ldap_mail_attribute: str = os.getenv("LDAP_MAIL_ATTRIBUTE", "mail")
+    ldap_start_tls: bool = _bool("LDAP_START_TLS", True)
+    ldap_validate_cert: bool = _bool("LDAP_VALIDATE_CERT", True)
+    recycle_days: int = int(os.getenv("RECYCLE_DAYS", "30"))
 
 
 settings = Settings()
@@ -70,4 +88,13 @@ LLM_DEFAULTS: dict = {
     "bbox_backend": os.getenv("BBOX_BACKEND", "none"),  # none | paddleocr
     "bbox_status": "unverified",
     "bbox_error": "",
+    "model_profiles": {
+        "mineru_api": {"enabled": _bool("MINERU_ENABLED", False), "base_url": os.getenv("MINERU_API_URL", ""), "api_key": os.getenv("MINERU_API_KEY", ""), "model": ""},
+        "mineru_vlm": {"enabled": _bool("MINERU_ENABLED", False), "base_url": os.getenv("MINERU_VLM_URL", ""), "api_key": os.getenv("MINERU_VLM_API_KEY", ""), "model": os.getenv("MINERU_VLM_MODEL", "MinerU2.5-Pro")},
+        "paddle_ocr_vl": {"enabled": _bool("PADDLE_OCR_VL_ENABLED", False), "base_url": os.getenv("PADDLE_OCR_VL_URL", ""), "api_key": os.getenv("PADDLE_OCR_VL_API_KEY", ""), "model": os.getenv("PADDLE_OCR_VL_MODEL", "PaddleOCR-VL-1.6")},
+        "unlimited_ocr": {"enabled": _bool("UNLIMITED_OCR_ENABLED", False), "base_url": os.getenv("OCR_BASE_URL", ""), "api_key": os.getenv("OCR_API_KEY", ""), "model": os.getenv("OCR_MODEL", "Unlimited-OCR")},
+        "translation_model": {"enabled": True, "base_url": os.getenv("LLM_BASE_URL", ""), "api_key": os.getenv("LLM_API_KEY", ""), "model": os.getenv("LLM_MODEL", "")},
+        "vision_review_model": {"enabled": _bool("VISION_REVIEW_ENABLED", False), "base_url": os.getenv("VISION_REVIEW_URL", ""), "api_key": os.getenv("VISION_REVIEW_API_KEY", ""), "model": os.getenv("VISION_REVIEW_MODEL", "")},
+        "text_review_model": {"enabled": _bool("TEXT_REVIEW_ENABLED", False), "base_url": os.getenv("TEXT_REVIEW_URL", ""), "api_key": os.getenv("TEXT_REVIEW_API_KEY", ""), "model": os.getenv("TEXT_REVIEW_MODEL", "")},
+    },
 }

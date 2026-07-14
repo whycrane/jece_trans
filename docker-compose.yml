@@ -1,0 +1,58 @@
+services:
+  postgres:
+    image: local/postgres:16-alpine-amd64
+    env_file: [.env.dockpilot]
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U protrans -d protrans"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    restart: unless-stopped
+
+  redis:
+    image: local/redis:7-alpine-amd64
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+  pid-translate:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: local/jcec-protrans:1.0.0-amd64
+    env_file: [.env.dockpilot]
+    expose: ["8000"]
+    volumes:
+      - app-data:/app/data
+    depends_on:
+      postgres: {condition: service_healthy}
+      redis: {condition: service_healthy}
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://127.0.0.1:8000/ready"]
+      interval: 15s
+      timeout: 5s
+      retries: 20
+    restart: unless-stopped
+
+  worker:
+    image: local/jcec-protrans:1.0.0-amd64
+    command: ["worker"]
+    env_file: [.env.dockpilot]
+    volumes:
+      - app-data:/app/data
+    depends_on:
+      pid-translate: {condition: service_healthy}
+    restart: unless-stopped
+
+volumes:
+  app-data:
+  postgres-data:
+  redis-data:

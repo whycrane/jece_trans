@@ -12,6 +12,7 @@ import asyncio
 import base64
 import json
 import re
+from copy import deepcopy
 
 import config_store
 from config import settings
@@ -50,18 +51,19 @@ class LLMClient:
         return self._clients[key]
 
     async def list_models(self, cfg: dict) -> list[str]:
-        client = self._client(cfg["base_url"], cfg["api_key"])
+        client = self._client(cfg["base_url"], cfg["api_key"], cfg.get("timeout"))
         resp = await client.models.list()
         return sorted(m.id for m in resp.data)
 
     async def translate_batch(
-        self, items: dict[str, str], glossary_prompt: str = "", cfg: dict | None = None
+        self, items: dict[str, str], glossary_prompt: str = "", cfg: dict | None = None, raw_cb=None
     ) -> dict[str, str]:
         cfg = cfg or config_store.get()
         if not items:
             return {}
         if cfg["use_mock"]:
             return {k: _mock(v) for k, v in items.items()}
+        cfg = _translation_cfg(cfg)
 
         payload = json.dumps(items, ensure_ascii=False, indent=0)
         user = (
@@ -72,11 +74,13 @@ class LLMClient:
             f"{payload}"
         )
         content = await self._chat(user, cfg)
+        if raw_cb:
+            raw_cb(content)
         parsed = _extract_json(content)
         return {k: str(parsed[k]).strip() for k in items if k in parsed and parsed[k]}
 
     async def translate_text(
-        self, text: str, glossary_prompt: str = "", cfg: dict | None = None
+        self, text: str, glossary_prompt: str = "", cfg: dict | None = None, raw_cb=None
     ) -> str:
         cfg = cfg or config_store.get()
         text = text.strip()
@@ -84,8 +88,12 @@ class LLMClient:
             return ""
         if cfg["use_mock"]:
             return _mock(text)
+        cfg = _translation_cfg(cfg)
         user = f"{glossary_prompt}把下面内容翻译成简体中文，只输出译文：\n\n{text}"
-        return (await self._chat(user, cfg)).strip()
+        content = await self._chat(user, cfg)
+        if raw_cb:
+            raw_cb(content)
+        return content.strip()
 
     async def _chat(self, user: str, cfg: dict) -> str:
         messages = [
@@ -99,7 +107,7 @@ class LLMClient:
         kwargs = dict(model=model, temperature=cfg["temperature"], messages=messages)
         if response_format:
             kwargs["response_format"] = response_format
-        client = self._client(cfg["base_url"], cfg["api_key"])
+        client = self._client(cfg["base_url"], cfg["api_key"], cfg.get("timeout"))
         last_err: Exception | None = None
         for attempt in range(settings.max_retries):
             try:
@@ -238,3 +246,14 @@ def _extract_json(content: str) -> dict:
 
 # 单例（惰性建 client，import 时无副作用）
 llm = LLMClient()
+
+
+def _translation_cfg(cfg: dict) -> dict:
+    """Map the role-based translation profile onto the legacy client contract."""
+    profile = (cfg.get("model_profiles") or {}).get("translation_model") or {}
+    if not profile.get("enabled") or not profile.get("base_url") or not profile.get("model"):
+        return cfg
+    out = deepcopy(cfg)
+    out.update(base_url=profile["base_url"], api_key=profile.get("api_key") or "EMPTY", model=profile["model"],
+               timeout=float(profile.get("timeout") or settings.timeout))
+    return out

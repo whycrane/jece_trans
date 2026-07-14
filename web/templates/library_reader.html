@@ -1,0 +1,11 @@
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{{ filename }} · 双语阅读</title><link rel="stylesheet" href="/static/app.css"></head>
+<body class="reader-app" data-document="{{ document_id }}" data-version="{{ version_id }}">
+<header class="reader-top"><a href="/documents">← 文档库</a><strong>{{ filename }}</strong>
+  <div><button data-mode="zh">中文</button><button data-mode="bi" class="active">双语</button><button data-mode="en">原文</button>
+  <button id="reader-bookmark">书签</button><input id="reader-search" placeholder="搜索">{% if pdf_ready %}<a href="/api/documents/{{ document_id }}/exports/{{ version_id }}/pdf">下载中文PDF</a>{% endif %}</div></header>
+<main class="reader-shell"><aside id="reader-outline"></aside>
+  <section class="reader-source"><iframe id="source-pdf" title="PDF原页" src="/api/documents/{{ document_id }}/source#page=1"></iframe></section>
+  <article id="reader-flow"><p>正在加载…</p></article>
+</main>
+<script src="/static/library_reader.js"></script></body></html>

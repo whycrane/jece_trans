@@ -75,6 +75,12 @@
     <label><input type="checkbox" id="use_mock" style="width:auto"> MOCK 模式（不连真实模型，返回占位译文，用于自测）</label>
     <div class="note" id="model_status">连接状态：加载中…</div>
 
+    <div class="form-section">
+      <h2>企业文档模型角色</h2>
+      <p class="note">每个角色可连接不同的院内 OpenAI 兼容服务；MinerU API填写解析服务地址，不是 /v1 模型地址。</p>
+      <div id="model-profiles" class="profile-grid"></div>
+    </div>
+
     <div class="actions">
       <button type="button" class="btn" id="btn-save">保存配置</button>
       <button type="button" class="btn ghost" id="btn-test">测试连接</button>
@@ -83,6 +89,13 @@
       <form method="post" action="/admin/logout" style="margin-left:auto"><button class="btn ghost">退出登录</button></form>
     </div>
     <div class="msg" id="msg"></div>
+  </section>
+  <section class="card form" style="margin-top:18px">
+    <div class="form-section" style="margin-top:0;padding-top:0;border:0"><h2>文档与审计</h2>
+      <p class="note">核实上传者、上传时间、翻译版本和访问操作。物理删除不可恢复。</p>
+      <div class="actions"><button type="button" class="btn ghost" id="btn-admin-docs">刷新文档</button><button type="button" class="btn ghost" id="btn-admin-audit">刷新审计</button></div>
+      <div id="admin-content-list" class="admin-data"></div>
+    </div>
   </section>
 {% endif %}
 </div>
@@ -119,7 +132,34 @@
     applyOcrStatus(c);
     applyBboxStatus(c);
     updateOcrFields();
+    renderProfiles(c && c.model_profiles || {});
   };
+
+  const PROFILE_LABELS = {
+    mineru_api:"MinerU 解析服务", mineru_vlm:"MinerU2.5 视觉模型", paddle_ocr_vl:"PaddleOCR-VL 区域识别",
+    unlimited_ocr:"Unlimited-OCR 扫描兜底", translation_model:"翻译模型",
+    vision_review_model:"视觉复核模型（可选）", text_review_model:"文本复核模型（可选）"
+  };
+  function renderProfiles(profiles) {
+    const root = $("model-profiles"); if (!root || root.children.length) return;
+    Object.entries(PROFILE_LABELS).forEach(([role,label]) => {
+      const p=profiles[role]||{}; const el=document.createElement("section"); el.className="profile-card"; el.dataset.role=role;
+      el.innerHTML=`<label><input class="pf-enabled" type="checkbox" style="width:auto"> ${label}</label>
+        <input class="pf-url" placeholder="${role==='mineru_api'?'http://mineru:8000':'http://gpustack/v1'}">
+        <input class="pf-key" type="password" placeholder="API Key（留空不修改）">
+        <input class="pf-model" placeholder="模型名" ${role==='mineru_api'?'hidden':''}>
+        <div class="inline"><input class="pf-timeout" type="number" min="1" placeholder="超时秒"><input class="pf-concurrency" type="number" min="1" placeholder="并发"></div>
+        <button type="button" class="btn ghost compact pf-test">测试此角色</button><small class="pf-msg"></small>`;
+      el.querySelector(".pf-enabled").checked=!!p.enabled; el.querySelector(".pf-url").value=p.base_url||"";
+      el.querySelector(".pf-model").value=p.model||""; el.querySelector(".pf-timeout").value=p.timeout||60;
+      el.querySelector(".pf-concurrency").value=p.concurrency||1; if(p.api_key)el.querySelector(".pf-key").placeholder="已配置，留空不修改";
+      el.querySelector(".pf-test").onclick=()=>testProfile(role,el); root.appendChild(el);
+    });
+  }
+  function profileForm(){const out={};document.querySelectorAll(".profile-card").forEach(el=>{out[el.dataset.role]={
+    enabled:el.querySelector(".pf-enabled").checked,base_url:el.querySelector(".pf-url").value.trim(),api_key:el.querySelector(".pf-key").value,
+    model:el.querySelector(".pf-model").value.trim(),timeout:Number(el.querySelector(".pf-timeout").value)||60,concurrency:Number(el.querySelector(".pf-concurrency").value)||1};});return out;}
+  async function testProfile(role,el){const m=el.querySelector(".pf-msg");m.textContent="测试中…";try{const r=await post(`/api/admin/profile-test/${role}`,form());m.textContent=r.ok?`正常：${r.sample}`:`失败：${r.error}`;m.className=r.ok?"pf-msg ok":"pf-msg err";}catch(e){m.textContent=e.message;m.className="pf-msg err";}}
 
   function form() {
     return {
@@ -135,6 +175,7 @@
       temperature: parseFloat($("temperature").value) || 0.2,
       json_mode: $("json_mode").checked,
       use_mock: $("use_mock").checked,
+      model_profiles: profileForm(),
     };
   }
   async function post(url, body) {
@@ -220,6 +261,9 @@
       msg("已保存，当前配置尚未验证。请点击「测试连接」确认模型可用。当前模型：" + (c.model || "(未设置)"), true);
     } catch (e) { msg("保存失败：" + e.message, false); }
   };
+  const htmlEsc=s=>String(s??"").replace(/[&<>\"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+  $("btn-admin-docs").onclick=async()=>{const root=$("admin-content-list");root.textContent="加载中…";try{const d=await(await fetch("/api/admin/documents")).json();root.innerHTML=(d.assets||[]).map(a=>`<div class="admin-row"><b>${htmlEsc(a.uploads?.[0]?.filename||a.sha256_short)}</b><small>${htmlEsc(a.sha256_short)} · ${a.size_bytes} B · ${a.translation_count} 个版本</small>${(a.uploads||[]).map(u=>`<span>${htmlEsc(u.username)} · ${new Date(u.uploaded_at).toLocaleString()}${u.deleted?" · 已删除":""}</span>`).join("")}<button class="btn ghost compact purge" data-id="${a.asset_id}">物理删除</button></div>`).join("")||"暂无文档";root.querySelectorAll(".purge").forEach(b=>b.onclick=async()=>{if(!confirm("确认永久删除底层文件、解析结果和所有用户入口？此操作不可恢复。"))return;const r=await fetch(`/api/admin/assets/${b.dataset.id}?confirm=true`,{method:"DELETE"});if(!r.ok)alert((await r.json()).detail||r.status);else $("btn-admin-docs").click();});}catch(e){root.textContent=e.message;}};
+  $("btn-admin-audit").onclick=async()=>{const root=$("admin-content-list");root.textContent="加载中…";try{const d=await(await fetch("/api/admin/audit")).json();root.innerHTML=(d.events||[]).map(e=>`<div class="admin-row"><b>${htmlEsc(e.action)}</b><small>${new Date(e.created_at).toLocaleString()} · 操作者 ${htmlEsc(e.actor_id||"系统")}</small><span>资源 ${htmlEsc(e.asset_id||"-")}</span></div>`).join("")||"暂无审计记录";}catch(e){root.textContent=e.message;}};
 </script>
 {% endif %}
 {% endblock %}

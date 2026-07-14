@@ -1,0 +1,213 @@
+"""Parse once, selectively enhance visual regions, and persist DocumentIR."""
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+from pathlib import Path
+
+import fitz
+
+from core.document_ir import BlockIR, DocumentIR, PageIR
+from core.mineru_client import MinerUError, parse_document
+from core.ocr_adapters import paddle_region, unlimited_pages, vision_review
+from core.pdf_classify import mark_repeated_artifacts
+from core.pdf_extract import extract_pdf_structure
+from core.pdf_group import group_body_paragraphs
+
+
+Progress = callable
+
+
+async def build_document_ir(
+    src: Path, out_dir: Path, source_hash: str, cfg: dict,
+    progress=None, cancelled=lambda: False,
+) -> DocumentIR:
+    await _report(progress, "MinerU解析文档…", 0, 0)
+    try:
+        ir = await parse_document(src, out_dir, source_hash, cfg)
+    except Exception as err:
+        ir = await asyncio.to_thread(_legacy_ir, src, source_hash)
+        ir.warnings.append(f"MinerU不可用，已使用PyMuPDF回退：{err}")
+    if cancelled():
+        raise asyncio.CancelledError
+    await _enhance_visuals(ir, src, out_dir, cfg, progress, cancelled)
+    await _fill_scan_pages(ir, src, out_dir, cfg, progress, cancelled)
+    ir.blocks.sort(key=lambda b: (b.page, b.order))
+    for order, block in enumerate(ir.blocks):
+        block.order = order
+    path = out_dir / "document_ir.json"
+    ir.save(path)
+    return ir
+
+
+def _legacy_ir(src: Path, source_hash: str) -> DocumentIR:
+    text_blocks, tables, figures, dims = extract_pdf_structure(src)
+    body, _ = mark_repeated_artifacts(text_blocks, dims)
+    paragraphs = group_body_paragraphs(body, dims)
+    blocks: list[BlockIR] = []
+    order = 0
+    for item in sorted(paragraphs + tables + figures, key=_legacy_key):
+        typ = item["type"]
+        if typ == "text":
+            rect = item["rects"][0]
+            bbox = [rect["x"], rect["y"], rect["x"] + rect["w"], rect["y"] + rect["h"]]
+            page = rect["page"]
+            block = BlockIR(f"p{page}-b{order}", "paragraph", page, order, bbox,
+                            source="native", source_content=item.get("text", ""))
+        else:
+            rect = item["rect"]
+            bbox = [rect["x"], rect["y"], rect["x"] + rect["w"], rect["y"] + rect["h"]]
+            structured = {"rows": item.get("rows", [])} if typ == "table" else {}
+            block = BlockIR(f"p{rect['page']}-b{order}", "table" if typ == "table" else "figure",
+                            rect["page"], order, bbox, source="native", structured_content=structured)
+        blocks.append(block)
+        order += 1
+    pages = [PageIR(i, d["w"], d["h"]) for i, d in enumerate(dims)]
+    return DocumentIR("pymupdf-fallback", fitz.VersionBind, source_hash, len(pages), pages, blocks)
+
+
+def _legacy_key(item: dict):
+    rect = item.get("rect") or (item.get("rects") or [{}])[0]
+    return (rect.get("page", 0), rect.get("y", 0), rect.get("x", 0))
+
+
+def _table_needs_enhancement(block: BlockIR) -> bool:
+    html = str(block.structured_content.get("html") or "")
+    rows = block.structured_content.get("rows") or []
+    if block.confidence is not None and block.confidence < 0.65:
+        return True
+    if not rows:
+        return True
+    widths = {len(row) for row in rows}
+    cells = [str(cell).strip() for row in rows for cell in row]
+    return len(widths) != 1 or (cells and sum(not cell for cell in cells) / len(cells) > 0.7) or "<table" not in html.lower()
+
+
+def _clip_for_block(page: fitz.Page, bbox: list[float], *, normalized: bool = True) -> fitz.Rect:
+    x0, y0, x1, y1 = bbox
+    if normalized:
+        x0, x1 = x0 / 1000 * page.rect.width, x1 / 1000 * page.rect.width
+        y0, y1 = y0 / 1000 * page.rect.height, y1 / 1000 * page.rect.height
+    return fitz.Rect(x0, y0, x1, y1) & page.rect
+
+
+async def _enhance_visuals(ir, src, out_dir, cfg, progress, cancelled):
+    targets = [b for b in ir.blocks if b.type in {"figure", "chart", "drawing"} or (b.type == "table" and _table_needs_enhancement(b))]
+    if not targets:
+        return
+    assets = out_dir / "assets"
+    assets.mkdir(parents=True, exist_ok=True)
+    pdf = fitz.open(src)
+    try:
+        for idx, block in enumerate(targets):
+            if cancelled():
+                raise asyncio.CancelledError
+            if block.page >= len(pdf):
+                block.warnings.append("页面索引超出PDF范围")
+                continue
+            clip = _clip_for_block(pdf[block.page], block.bbox, normalized=ir.parser_name == "mineru")
+            if clip.is_empty:
+                block.warnings.append("视觉区域坐标无效")
+                continue
+            png = pdf[block.page].get_pixmap(matrix=fitz.Matrix(3, 3), clip=clip).tobytes("png")
+            asset_name = hashlib.sha256(png).hexdigest() + ".png"
+            (assets / asset_name).write_bytes(png)
+            block.asset_ref = f"assets/{asset_name}"
+            task = "table" if block.type == "table" else "chart" if block.type == "chart" else "spotting"
+            try:
+                result = await paddle_region(png, task, cfg)
+                raw_dir = out_dir / "raw_responses"
+                raw_dir.mkdir(parents=True, exist_ok=True)
+                (raw_dir / f"{block.id}-{task}.json").write_text(
+                    json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8"
+                )
+                data = result.get("data") or {}
+                if task == "table" and isinstance(data, dict) and data.get("rows"):
+                    original_rows = block.structured_content.get("rows") or []
+                    if original_rows and original_rows != data["rows"]:
+                        block.structured_content["mineru_rows"] = original_rows
+                        block.warnings.append("MinerU与PaddleOCR-VL表格结构冲突，已采用区域识别结果")
+                    block.structured_content["rows"] = data["rows"]
+                    block.source = "paddle"
+                elif isinstance(data, dict) and data.get("labels"):
+                    block.structured_content["labels"] = data["labels"]
+                    if data.get("summary"):
+                        block.structured_content["analysis"] = data["summary"]
+                    block.source = "paddle"
+                    if block.type in {"chart", "drawing"}:
+                        reviewed = await vision_review(png, data, cfg)
+                        if reviewed:
+                            (raw_dir / f"{block.id}-vision-review.json").write_text(
+                                json.dumps(reviewed, ensure_ascii=False, indent=2), encoding="utf-8"
+                            )
+                        if reviewed.get("summary"):
+                            block.structured_content["analysis"] = reviewed["summary"]
+                        block.warnings.extend(str(x) for x in reviewed.get("warnings", []) if x)
+                elif result.get("raw"):
+                    block.warnings.append("PaddleOCR-VL返回内容无法结构化")
+            except Exception as err:
+                block.warnings.append(f"PaddleOCR-VL增强失败：{err}")
+            await _report(progress, "识别表格与图片…", idx + 1, len(targets))
+    finally:
+        pdf.close()
+
+
+def _page_has_text(ir: DocumentIR, page: int) -> bool:
+    parts = []
+    for block in ir.blocks:
+        if block.page != page:
+            continue
+        parts.append(block.source_content)
+        parts.extend(str(x) for x in block.structured_content.get("items") or [])
+        parts.extend(str(cell) for row in block.structured_content.get("rows") or [] for cell in row)
+        parts.extend(str(x.get("text", "")) for x in block.structured_content.get("labels") or [] if isinstance(x, dict))
+    text = "".join(parts)
+    return len(text.strip()) >= 20 and text.count("�") < max(2, len(text) // 20)
+
+
+async def _fill_scan_pages(ir, src, out_dir, cfg, progress, cancelled):
+    missing = [p for p in range(ir.page_count) if not _page_has_text(ir, p)]
+    if not missing:
+        return
+    groups: list[list[int]] = []
+    for page in missing:
+        if not groups or page != groups[-1][-1] + 1 or len(groups[-1]) >= 8:
+            groups.append([page])
+        else:
+            groups[-1].append(page)
+    pdf = fitz.open(src)
+    try:
+        for idx, group in enumerate(groups):
+            if cancelled():
+                raise asyncio.CancelledError
+            images = [pdf[p].get_pixmap(matrix=fitz.Matrix(300 / 72, 300 / 72)).tobytes("png") for p in group]
+            try:
+                result = await unlimited_pages(images, cfg)
+                raw_dir = out_dir / "raw_responses"
+                raw_dir.mkdir(parents=True, exist_ok=True)
+                (raw_dir / f"pages-{group[0] + 1}-{group[-1] + 1}-unlimited.json").write_text(
+                    json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8"
+                )
+                text = (result.get("text") or "").strip()
+                if text:
+                    # Unlimited's long response does not guarantee stable per-page delimiters.
+                    # Preserve the group on its first page and flag it for review.
+                    ir.blocks.append(BlockIR(
+                        id=f"p{group[0]}-unlimited", type="paragraph", page=group[0], order=10_000 + group[0],
+                        bbox=[0, 0, 1000, 1000], source="unlimited", source_content=text,
+                        confidence=None, warnings=["扫描页OCR结果覆盖连续页面，需抽样复核"] if len(group) > 1 else [],
+                    ))
+            except Exception as err:
+                ir.warnings.append(f"页面{group[0] + 1}扫描OCR失败：{err}")
+            await _report(progress, "识别扫描页面…", idx + 1, len(groups))
+    finally:
+        pdf.close()
+
+
+async def _report(cb, stage, done, total):
+    if not cb:
+        return
+    value = cb(stage, done, total)
+    if asyncio.iscoroutine(value):
+        await value

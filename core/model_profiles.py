@@ -1,0 +1,51 @@
+"""Resolve role-based model profiles while retaining legacy configuration fallback."""
+from __future__ import annotations
+
+import asyncio
+import copy
+from contextlib import asynccontextmanager
+
+import config_store
+from config import settings
+
+_semaphores: dict[tuple[int, str, int], asyncio.Semaphore] = {}
+
+
+def get_profile(role: str, cfg: dict | None = None) -> dict:
+    cfg = cfg or config_store.get()
+    profile = copy.deepcopy((cfg.get("model_profiles") or {}).get(role) or {})
+    if role == "translation_model" and not profile.get("base_url"):
+        profile.update(enabled=not cfg.get("use_mock"), base_url=cfg.get("base_url", ""),
+                       api_key=cfg.get("api_key", ""), model=cfg.get("model", ""))
+    elif role == "unlimited_ocr" and not profile.get("base_url") and cfg.get("ocr_backend") == "unlimited":
+        profile.update(enabled=True, base_url=cfg.get("ocr_base_url", ""),
+                       api_key=cfg.get("ocr_api_key", ""), model=cfg.get("ocr_model", ""))
+    elif role == "paddle_ocr_vl" and not profile.get("base_url") and cfg.get("vision_model"):
+        profile.update(enabled=True, base_url=cfg.get("base_url", ""), api_key=cfg.get("api_key", ""),
+                       model=cfg.get("vision_model", ""))
+    profile.setdefault("enabled", False)
+    profile.setdefault("timeout", settings.ocr_timeout if "ocr" in role else settings.timeout)
+    profile.setdefault("concurrency", settings.max_concurrency)
+    return profile
+
+
+def public_profiles(cfg: dict | None = None) -> dict:
+    cfg = cfg or config_store.get()
+    out = {}
+    for role, raw in (cfg.get("model_profiles") or {}).items():
+        item = dict(raw)
+        item["api_key"] = "********" if item.get("api_key") else ""
+        out[role] = item
+    return out
+
+
+@asynccontextmanager
+async def role_limit(role: str, cfg: dict | None = None):
+    """Enforce each role's configured process-local concurrency limit."""
+    profile = get_profile(role, cfg)
+    limit = max(1, int(profile.get("concurrency") or 1))
+    loop = asyncio.get_running_loop()
+    key = (id(loop), role, limit)
+    sem = _semaphores.setdefault(key, asyncio.Semaphore(limit))
+    async with sem:
+        yield

@@ -1,0 +1,175 @@
+"""MinerU REST client and safe ZIP normalizer."""
+from __future__ import annotations
+
+import json
+import zipfile
+from html.parser import HTMLParser
+from pathlib import Path
+
+import httpx
+
+from core.document_ir import BlockIR, DocumentIR, PageIR
+from core.model_profiles import get_profile, role_limit
+
+
+class MinerUError(RuntimeError):
+    pass
+
+
+class _TableParser(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.rows: list[list[str]] = []
+        self._row: list[str] | None = None
+        self._cell: list[str] | None = None
+
+    def handle_starttag(self, tag, attrs):
+        if tag.lower() == "tr":
+            self._row = []
+        elif tag.lower() in {"td", "th"} and self._row is not None:
+            self._cell = []
+
+    def handle_data(self, data):
+        if self._cell is not None:
+            self._cell.append(data)
+
+    def handle_endtag(self, tag):
+        if tag.lower() in {"td", "th"} and self._cell is not None and self._row is not None:
+            self._row.append(" ".join("".join(self._cell).split()))
+            self._cell = None
+        elif tag.lower() == "tr" and self._row is not None:
+            if self._row:
+                self.rows.append(self._row)
+            self._row = None
+
+
+def table_html_rows(value: str) -> list[list[str]]:
+    parser = _TableParser()
+    parser.feed(value or "")
+    return parser.rows
+
+
+async def parse_document(src: Path, out_dir: Path, source_hash: str, cfg: dict | None = None) -> DocumentIR:
+    api = get_profile("mineru_api", cfg)
+    vlm = get_profile("mineru_vlm", cfg)
+    if not api.get("enabled") or not api.get("base_url"):
+        raise MinerUError("MinerU服务未配置")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    url = api["base_url"].rstrip("/") + "/file_parse"
+    data = {
+        "backend": "hybrid-http-client", "parse_method": "auto", "method": "auto",
+        "effort": "high", "formula_enable": "true", "table_enable": "true",
+        "image_analysis": "true", "server_url": vlm.get("base_url", ""),
+        "return_md": "true", "return_middle_json": "true", "return_content_list": "true",
+        "response_format_zip": "true",
+    }
+    headers = {"Authorization": f"Bearer {api['api_key']}"} if api.get("api_key") else {}
+    timeout = httpx.Timeout(float(api.get("timeout") or 7200), connect=30)
+    async with role_limit("mineru_api", cfg):
+        async with httpx.AsyncClient(timeout=timeout, trust_env=False) as client:
+            with src.open("rb") as handle:
+                response = await client.post(url, data=data, files={"files": (src.name, handle, "application/pdf")}, headers=headers)
+    if response.status_code >= 400:
+        raise MinerUError(f"MinerU解析失败：HTTP {response.status_code} {response.text[:300]}")
+    archive = out_dir / "mineru-raw.zip"
+    archive.write_bytes(response.content)
+    extracted = out_dir / "mineru"
+    _safe_extract(archive, extracted)
+    return normalize_output(extracted, source_hash)
+
+
+def _safe_extract(archive: Path, target: Path) -> None:
+    target.mkdir(parents=True, exist_ok=True)
+    root = target.resolve()
+    try:
+        with zipfile.ZipFile(archive) as zf:
+            for info in zf.infolist():
+                dst = (target / info.filename).resolve()
+                if root not in dst.parents and dst != root:
+                    raise MinerUError("MinerU返回了非法ZIP路径")
+            zf.extractall(target)
+    except zipfile.BadZipFile as err:
+        raise MinerUError("MinerU未返回有效ZIP结果") from err
+
+
+def _first(root: Path, suffix: str) -> Path | None:
+    return next(iter(sorted(root.rglob(f"*{suffix}"))), None)
+
+
+def normalize_output(root: Path, source_hash: str) -> DocumentIR:
+    content_path = _first(root, "_content_list.json")
+    middle_path = _first(root, "_middle.json")
+    if not content_path:
+        raise MinerUError("MinerU结果缺少content_list.json")
+    content = json.loads(content_path.read_text(encoding="utf-8"))
+    middle = json.loads(middle_path.read_text(encoding="utf-8")) if middle_path else {}
+    version = str(middle.get("_version_name") or "unknown")
+    page_info = middle.get("pdf_info") or []
+    middle_boxes = _middle_bbox_index(middle)
+    pages = []
+    for idx, page in enumerate(page_info):
+        size = page.get("page_size") or [0, 0]
+        pages.append(PageIR(index=int(page.get("page_idx", idx)), width=float(size[0]), height=float(size[1])))
+    blocks = []
+    type_map = {"text": "paragraph", "image": "figure", "equation": "equation", "code": "paragraph"}
+    for order, item in enumerate(content if isinstance(content, list) else []):
+        typ = item.get("type", "text")
+        if typ in {"header", "footer", "page_number", "aside_text", "page_footnote"}:
+            continue
+        block_type = "title" if typ == "text" and item.get("text_level") else type_map.get(typ, typ)
+        visual_kind = str(item.get("image_type") or item.get("category") or "").lower()
+        if typ == "image" and (item.get("chart_caption") or "chart" in visual_kind or "plot" in visual_kind):
+            block_type = "chart"
+        elif typ == "image" and any(word in visual_kind for word in ("drawing", "diagram", "engineering")):
+            block_type = "drawing"
+        if block_type not in {"title", "paragraph", "list", "table", "figure", "chart", "equation", "drawing"}:
+            block_type = "paragraph"
+        text = item.get("text") or item.get("content") or ""
+        structured = {}
+        asset_ref = item.get("img_path") or ""
+        if block_type == "table":
+            table_html = item.get("table_body") or ""
+            structured = {"html": table_html, "rows": table_html_rows(table_html),
+                          "caption": item.get("table_caption") or []}
+        elif block_type in {"figure", "chart", "drawing"}:
+            structured = {
+                "caption": item.get("image_caption") or item.get("chart_caption") or [],
+                "footnote": item.get("image_footnote") or item.get("chart_footnote") or [],
+                "analysis": item.get("content") or "",
+            }
+        elif block_type == "list":
+            structured = {"items": item.get("list_items") or []}
+        if block_type == "title":
+            structured["level"] = item.get("text_level") or 1
+        page_no = int(item.get("page_idx", 0))
+        bbox = item.get("bbox") or middle_boxes.get(" ".join(str(text).split())) or [0, 0, 0, 0]
+        if page_no < len(pages) and pages[page_no].width and pages[page_no].height:
+            bbox = [bbox[0] / pages[page_no].width * 1000, bbox[1] / pages[page_no].height * 1000,
+                    bbox[2] / pages[page_no].width * 1000, bbox[3] / pages[page_no].height * 1000]
+        blocks.append(BlockIR(
+            id=f"p{page_no}-b{order}", type=block_type,
+            page=page_no, order=order, bbox=bbox,
+            source="mineru", confidence=item.get("score"), source_content=str(text),
+            structured_content=structured, asset_ref=asset_ref,
+        ))
+    page_count = max([b.page for b in blocks], default=-1) + 1
+    if not pages:
+        pages = [PageIR(index=i, width=0, height=0) for i in range(page_count)]
+    return DocumentIR("mineru", version, source_hash, max(page_count, len(pages)), pages, blocks)
+
+
+def _middle_bbox_index(value) -> dict[str, list[float]]:
+    found: dict[str, list[float]] = {}
+    def walk(node):
+        if isinstance(node, dict):
+            text = node.get("content") or node.get("text")
+            bbox = node.get("bbox")
+            if isinstance(text, str) and isinstance(bbox, list) and len(bbox) >= 4:
+                found.setdefault(" ".join(text.split()), bbox[:4])
+            for child in node.values():
+                walk(child)
+        elif isinstance(node, list):
+            for child in node:
+                walk(child)
+    walk(value)
+    return found

@@ -1,0 +1,10 @@
+.venv/
+__pycache__/
+*.pyc
+.env
+.env.dockpilot
+data/
+dist/
+uploads/
+outputs/
+.DS_Store
