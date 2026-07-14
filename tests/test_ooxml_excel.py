@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import struct
 import zipfile
 from pathlib import Path
 
@@ -77,6 +78,16 @@ def _rewrite_member(source: Path, output: Path, member_name: str, data: bytes) -
         archive.comment = comment
         for info, original in entries:
             archive.writestr(info, data if info.filename == member_name else original)
+
+
+def _corrupt_member_payload(path: Path, member_name: str) -> None:
+    with zipfile.ZipFile(path) as archive:
+        info = archive.getinfo(member_name)
+    package = bytearray(path.read_bytes())
+    name_length, extra_length = struct.unpack_from("<HH", package, info.header_offset + 26)
+    payload_start = info.header_offset + 30 + name_length + extra_length
+    package[payload_start + max(0, info.compress_size // 2)] ^= 0x5A
+    path.write_bytes(package)
 
 
 def test_scan_returns_only_text_constants_and_structural_snapshot(tmp_path: Path):
@@ -245,6 +256,36 @@ def test_patch_preserves_ignorable_namespace_prefix_declarations(tmp_path: Path)
     ooxml_excel._parse_xml(sheet, "sheet1.xml")
 
 
+def test_patch_preserves_nested_namespace_prefix_rebinding(tmp_path: Path):
+    source = tmp_path / "nested-namespaces.xlsx"
+    output = tmp_path / "output.xlsx"
+    members = _fixture(source)
+    sheet = members["xl/worksheets/sheet1.xml"].replace(
+        b'<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"',
+        b'<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:x="urn:root" mc:Ignorable="x"',
+    )
+    sheet = sheet.replace(
+        b"</worksheet>",
+        b'<extLst><ext xmlns:x="urn:child" uri="nested"><x:inner/></ext></extLst></worksheet>',
+    )
+    members["xl/worksheets/sheet1.xml"] = sheet
+    with zipfile.ZipFile(source, "w") as archive:
+        for name, data in members.items():
+            archive.writestr(name, data)
+
+    patch_workbook(source, output, _translations(source, **{"Process!A2": "嵌套作用域"}))
+
+    with zipfile.ZipFile(output) as archive:
+        root = ooxml_excel._parse_xml(archive.read("xl/worksheets/sheet1.xml"), "sheet1.xml")
+    assert root.nsmap["x"] == "urn:root"
+    extension = next(node for node in root.iter() if ooxml_excel._local_name(node.tag) == "ext")
+    assert extension.nsmap["x"] == "urn:child"
+    inner = next(node for node in extension.iter() if ooxml_excel._local_name(node.tag) == "inner")
+    assert inner.tag == "{urn:child}inner"
+    ignorable = root.attrib["{http://schemas.openxmlformats.org/markup-compatibility/2006}Ignorable"]
+    assert ignorable == "x"
+
+
 def test_context_building_uses_cached_coordinates(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     source = tmp_path / "large.xlsx"
     members = _fixture(source)
@@ -336,6 +377,47 @@ def test_zip_compression_ratio_limit_rejects_bomb(monkeypatch: pytest.MonkeyPatc
 
     with pytest.raises(ValueError, match="压缩比|ZIP"):
         scan_workbook(source)
+
+
+@pytest.mark.parametrize(
+    ("limit_name", "limit"),
+    [("_MAX_XML_PART_SIZE", 100), ("_MAX_XML_TOTAL_SIZE", 700)],
+)
+def test_parsed_xml_has_separate_memory_budgets(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, limit_name: str, limit: int
+):
+    source = tmp_path / "input.xlsx"
+    _fixture(source)
+    monkeypatch.setattr(ooxml_excel, limit_name, limit)
+
+    with pytest.raises(ValueError, match="XML|内存"):
+        scan_workbook(source)
+
+
+def test_package_load_does_not_retain_all_worksheet_bytes_or_trees(tmp_path: Path):
+    source = tmp_path / "input.xlsx"
+    _fixture(source)
+
+    package = ooxml_excel._load_package(source)
+
+    assert not hasattr(package, "worksheet_roots")
+    assert all(part not in package.parts for _, _, part in package.sheets)
+
+
+@pytest.mark.parametrize("member_name", ["xl/media/image1.png", "xl/externalLinks/externalLink1.xml"])
+def test_scan_and_patch_report_corrupt_opaque_member_crc_atomically(tmp_path: Path, member_name: str):
+    source = tmp_path / "input.xlsx"
+    output = tmp_path / "output.xlsx"
+    _fixture(source)
+    translations = _translations(source)
+    _corrupt_member_payload(source, member_name)
+
+    with pytest.raises(ValueError, match="CRC|ZIP|损坏"):
+        scan_workbook(source)
+    output.write_bytes(b"sentinel")
+    with pytest.raises(ValueError, match="CRC|ZIP|损坏"):
+        patch_workbook(source, output, translations)
+    assert output.read_bytes() == b"sentinel"
 
 
 @pytest.mark.parametrize(
