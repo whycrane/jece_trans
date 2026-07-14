@@ -98,11 +98,13 @@ def _units(ir: DocumentIR) -> tuple[dict[str, str], dict[str, tuple]]:
 
 
 async def translate_ir(ir: DocumentIR, progress=None, cancelled=lambda: False,
-                       raw_dir: Path | None = None) -> tuple[DocumentIR, dict]:
+                       raw_dir: Path | None = None, *, cfg: dict | None = None,
+                       glossary: dict | None = None) -> tuple[DocumentIR, dict]:
+    cfg = deepcopy(cfg) if cfg is not None else config_store.get()
+    glossary = deepcopy(glossary) if glossary is not None else load_glossary()
     output = deepcopy(ir)
     units, slots = _units(output)
     contexts = _unit_contexts(output, slots)
-    glossary = load_glossary()
     protected = {key: protect(value) for key, value in units.items()}
     gp = build_glossary_prompt(list(units.values()), glossary)
     from core.model_profiles import role_limit
@@ -116,9 +118,10 @@ async def translate_ir(ir: DocumentIR, progress=None, cancelled=lambda: False,
         payload = {key: protected[key].text for key in batch}
         context_prompt = _context_prompt(batch, contexts)
         try:
-            async with role_limit("translation_model"):
+            async with role_limit("translation_model", cfg):
                 got.update(await llm.translate_batch(
                     payload, gp + context_prompt,
+                    cfg=cfg,
                     raw_cb=(lambda raw, n=batch_no: (raw_dir / f"translation-batch-{n:04d}.txt").write_text(raw, encoding="utf-8")) if raw_dir else None,
                 ))
         except Exception:
@@ -131,9 +134,10 @@ async def translate_ir(ir: DocumentIR, progress=None, cancelled=lambda: False,
         translated = got.get(key, "")
         if not translated:
             try:
-                async with role_limit("translation_model"):
+                async with role_limit("translation_model", cfg):
                     translated = await llm.translate_text(
                         protected[key].text, gp + _context_prompt([key], contexts),
+                        cfg=cfg,
                         raw_cb=(lambda raw, k=key: (raw_dir / f"translation-fallback-{hashlib.sha256(k.encode()).hexdigest()[:16]}.txt").write_text(raw, encoding="utf-8")) if raw_dir else None,
                     )
             except Exception:
@@ -151,7 +155,7 @@ async def translate_ir(ir: DocumentIR, progress=None, cancelled=lambda: False,
             issues.append("protected_tokens_missing")
         if issues:
             try:
-                reviewed = await _review_flagged(source, translated, issues)
+                reviewed = await _review_flagged(source, translated, issues, cfg)
             except Exception:
                 reviewed = ""
             if reviewed:
@@ -222,15 +226,15 @@ def _make_batches(protected: dict, limit: int) -> list[list[str]]:
     return batches
 
 
-async def _review_flagged(source: str, draft: str, issues: list[str]) -> str:
+async def _review_flagged(source: str, draft: str, issues: list[str], cfg: dict) -> str:
     from core.model_profiles import get_profile
-    profile = get_profile("text_review_model")
+    profile = get_profile("text_review_model", cfg)
     if not profile.get("enabled") or not profile.get("base_url") or not profile.get("model"):
         return ""
     client = AsyncOpenAI(base_url=profile["base_url"], api_key=profile.get("api_key") or "EMPTY",
                          timeout=float(profile.get("timeout") or 60), max_retries=0)
     from core.model_profiles import role_limit
-    async with role_limit("text_review_model"):
+    async with role_limit("text_review_model", cfg):
         response = await client.chat.completions.create(
             model=profile["model"], temperature=0,
             messages=[

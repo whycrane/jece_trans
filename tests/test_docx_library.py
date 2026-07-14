@@ -3,7 +3,9 @@ from __future__ import annotations
 import asyncio
 import io
 import json
+import threading
 import zipfile
+from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -11,8 +13,8 @@ import fitz
 import pytest
 from docx import Document
 from fastapi.testclient import TestClient
-from sqlalchemy import select
-from sqlalchemy.orm import sessionmaker
+from sqlalchemy import create_engine, event, select
+from sqlalchemy.orm import Session, sessionmaker
 
 import config
 import document_api
@@ -21,11 +23,12 @@ import task_queue
 import worker
 from app import app
 from auth import current_user
+from core.document_ir import BlockIR, DocumentIR, PageIR
 from core.layout_docx_translator import LayoutDocxResult
 from database import get_db
 from models import (
-    Asset, AuditEvent, DocumentGrant, StorageReference, TaskRecord,
-    TranslationVersion, User, UserDocument,
+    Asset, AuditEvent, Base, DocumentGrant, StorageReference, TaskRecord,
+    TranslationVersion, User, UserDocument, utcnow,
 )
 
 
@@ -52,13 +55,15 @@ def library_env(tmp_path, monkeypatch, db_session):
     content = data / "content"
     parsed = data / "parsed"
     outputs = data / "outputs"
-    for path in (content, parsed, outputs):
+    trash = data / "trash"
+    for path in (content, parsed, outputs, trash):
         path.mkdir(parents=True)
     factory = sessionmaker(bind=db_session.bind, expire_on_commit=False)
     monkeypatch.setattr(config, "DATA_DIR", data)
     monkeypatch.setattr(document_store, "CONTENT_DIR", content)
     monkeypatch.setattr(document_store, "PARSE_DIR", parsed)
     monkeypatch.setattr(document_store, "OUTPUT_DIR", outputs)
+    monkeypatch.setattr(document_store, "TRASH_DIR", trash)
     monkeypatch.setattr(document_api, "PARSE_DIR", parsed)
     monkeypatch.setattr(document_api, "OUTPUT_DIR", outputs)
     monkeypatch.setattr(worker, "CONTENT_DIR", content)
@@ -82,7 +87,7 @@ def library_env(tmp_path, monkeypatch, db_session):
     users = (User(username="alice", display_name="Alice"), User(username="bob", display_name="Bob"))
     db_session.add_all(users)
     db_session.commit()
-    yield SimpleNamespace(data=data, content=content, parsed=parsed, outputs=outputs,
+    yield SimpleNamespace(data=data, content=content, parsed=parsed, outputs=outputs, trash=trash,
                           factory=factory, cfg=cfg, alice=users[0], bob=users[1])
     app.dependency_overrides.clear()
 
@@ -206,6 +211,92 @@ def test_signature_reuse_and_model_change_creates_new_version(db_session, librar
     assert "translation_create" in actions and "translation_reuse" in actions
 
 
+def test_soft_deleted_signature_is_safely_resurrected(db_session, library_env):
+    client = _client(db_session, library_env.alice)
+    document_id = _upload(client).json()["document_id"]
+    first = client.post(f"/api/documents/{document_id}/translations").json()
+    version = db_session.get(TranslationVersion, first["version"]["id"])
+    version.status, version.deleted_at, version.error = "done", utcnow(), "old error"
+    version.output_path, version.stats = "/old/private/output.docx", {"raw": "old"}
+    db_session.commit()
+    resurrected = client.post(f"/api/documents/{document_id}/translations")
+    assert resurrected.status_code == 200 and not resurrected.json()["reused"]
+    assert resurrected.json()["version"]["id"] == version.id
+    db_session.expire_all(); current = db_session.get(TranslationVersion, version.id)
+    assert current.status == "queued" and current.deleted_at is None
+    assert not current.output_path and not current.error and current.stats == {}
+
+
+def test_concurrent_signature_creation_has_one_version_task_and_enqueue(tmp_path, monkeypatch):
+    engine = create_engine(
+        f"sqlite:///{tmp_path / 'race.db'}", connect_args={"check_same_thread": False, "timeout": 10}
+    )
+    with engine.connect() as connection:
+        connection.exec_driver_sql("PRAGMA journal_mode=WAL")
+    Base.metadata.create_all(engine)
+    factory = sessionmaker(bind=engine, expire_on_commit=False)
+    with factory.begin() as db:
+        user = User(username="race-user", display_name="Race")
+        asset = Asset(sha256="9" * 64, size_bytes=10, suffix=".docx", storage_path=str(tmp_path / "source.docx"))
+        db.add_all((user, asset)); db.flush()
+        document = UserDocument(asset_id=asset.id, user_id=user.id, filename="race.docx")
+        db.add(document); db.flush()
+        user_id, document_id = user.id, document.id
+
+    def db_dependency():
+        with factory() as db:
+            try:
+                yield db
+                db.commit()
+            except Exception:
+                db.rollback(); raise
+
+    detached_user = User(id=user_id, username="race-user", display_name="Race")
+    app.dependency_overrides[get_db] = db_dependency
+    app.dependency_overrides[current_user] = lambda: detached_user
+    cfg = {
+        "base_url": "http://internal/v1", "model": "m", "temperature": 0.2,
+        "json_mode": True, "use_mock": True,
+        "model_profiles": {"translation_model": {"enabled": True, "base_url": "http://internal/v1", "model": "m"}},
+    }
+    monkeypatch.setattr(document_api.config_store, "get", lambda: cfg)
+    enqueue_count = 0
+    enqueue_lock = threading.Lock()
+    def enqueue_once(*_args):
+        nonlocal enqueue_count
+        with enqueue_lock: enqueue_count += 1
+        return "rq"
+    monkeypatch.setattr(document_api, "enqueue", enqueue_once)
+    barrier = threading.Barrier(2)
+
+    def pause_competing_flush(session, _ctx, _instances):
+        if session.bind is engine and any(isinstance(item, TranslationVersion) for item in session.new):
+            barrier.wait(timeout=10)
+    event.listen(Session, "before_flush", pause_competing_flush)
+    responses = []
+    errors = []
+    def request():
+        try:
+            responses.append(TestClient(app).post(f"/api/documents/{document_id}/translations"))
+        except Exception as exc:
+            errors.append(exc)
+    threads = [threading.Thread(target=request) for _ in range(2)]
+    try:
+        for thread in threads: thread.start()
+        for thread in threads: thread.join(timeout=15)
+    finally:
+        event.remove(Session, "before_flush", pause_competing_flush)
+        app.dependency_overrides.clear()
+    assert not errors and all(not thread.is_alive() for thread in threads)
+    assert sorted(response.status_code for response in responses) == [200, 200]
+    assert sorted(response.json()["reused"] for response in responses) == [False, True]
+    with factory() as db:
+        assert len(db.scalars(select(TranslationVersion)).all()) == 1
+        assert len(db.scalars(select(TaskRecord)).all()) == 1
+    assert enqueue_count == 1
+    engine.dispose()
+
+
 def test_version_api_never_exposes_paths_raw_errors_or_model_payloads(db_session, library_env):
     client = _client(db_session, library_env.alice)
     document_id = _upload(client).json()["document_id"]
@@ -273,7 +364,6 @@ def test_pdf_download_isolated_per_version_and_old_route_uses_same_guard(db_sess
     first.status = "queued"; db_session.commit()
     assert client.get(unified).status_code == client.get(legacy).status_code == 409
     first.status = "done"
-    from models import utcnow
     first.deleted_at = utcnow(); db_session.commit()
     assert client.get(unified).status_code == client.get(legacy).status_code == 404
     first.deleted_at = None
@@ -358,6 +448,109 @@ def test_running_docx_uses_one_frozen_config_snapshot(db_session, library_env, m
     assert observed == ["translate-a", "translate-a"]
 
 
+def _create_pdf_translation(client, db):
+    document_id = client.post(
+        "/api/documents", files={"file": ("source.pdf", _pdf_bytes())}
+    ).json()["document_id"]
+    created = client.post(f"/api/documents/{document_id}/translations").json()
+    return document_id, created
+
+
+@pytest.mark.parametrize("changed", ["config", "glossary"])
+def test_queued_pdf_rejects_changed_snapshot(db_session, library_env, monkeypatch, changed):
+    client = _client(db_session, library_env.alice)
+    _document_id, created = _create_pdf_translation(client, db_session)
+    glossary = {}
+    monkeypatch.setattr(worker, "load_glossary", lambda: dict(glossary))
+    called = False
+    async def must_not_parse(*_args, **_kwargs):
+        nonlocal called
+        called = True
+        raise AssertionError
+    monkeypatch.setattr(worker, "build_document_ir", must_not_parse)
+    if changed == "config":
+        library_env.cfg["model_profiles"]["translation_model"]["model"] = "changed-pdf-model"
+    else:
+        glossary["flow meter"] = "流量计"
+    asyncio.run(worker.run_document_task_async(created["task_id"]))
+    db_session.expire_all()
+    task = db_session.get(TaskRecord, created["task_id"])
+    version = db_session.get(TranslationVersion, created["version"]["id"])
+    assert not called and task.status == version.status == "error"
+    assert task.error == "配置已变化，请新建翻译版本"
+
+
+def test_running_pdf_uses_frozen_cfg_and_glossary(db_session, library_env, monkeypatch):
+    client = _client(db_session, library_env.alice)
+    _document_id, created = _create_pdf_translation(client, db_session)
+    glossary_state = {}
+    monkeypatch.setattr(worker, "load_glossary", lambda: dict(glossary_state))
+    observed = []
+
+    async def build(_src, parse_dir, source_hash, cfg, _progress, _cancelled):
+        observed.append((cfg["model_profiles"]["translation_model"]["model"], dict(glossary_state)))
+        library_env.cfg["model_profiles"]["translation_model"]["model"] = "mutated-during-pdf"
+        glossary_state["flow meter"] = "流量计"
+        ir = DocumentIR("fake", "1", source_hash, 1, [PageIR(0, 100, 100)], [
+            BlockIR("b1", "paragraph", 0, 0, [0, 0, 10, 10], source_content="Flow meter")
+        ])
+        ir.save(Path(parse_dir) / "document_ir.json")
+        return ir
+
+    async def translate(ir, _progress, _cancelled, _raw, *, cfg, glossary):
+        observed.append((cfg["model_profiles"]["translation_model"]["model"], dict(glossary)))
+        return ir, {"total": 1, "failed": 0}
+
+    def export(_ir, _out_dir, target):
+        Path(target).write_bytes(_pdf_bytes()); return Path(target)
+
+    monkeypatch.setattr(worker, "build_document_ir", build)
+    monkeypatch.setattr(worker, "translate_ir", translate)
+    monkeypatch.setattr(worker, "export_pdf", export)
+    asyncio.run(worker.run_document_task_async(created["task_id"]))
+    db_session.expire_all()
+    assert observed == [("translate-a", {}), ("translate-a", {})]
+    assert db_session.get(TaskRecord, created["task_id"]).status == "done"
+
+
+@pytest.mark.parametrize("failing_loader", ["config", "glossary"])
+def test_post_claim_snapshot_loader_failure_never_leaves_running(db_session, library_env, monkeypatch, failing_loader):
+    client = _client(db_session, library_env.alice)
+    _document_id, created = _create_pdf_translation(client, db_session)
+    if failing_loader == "config":
+        monkeypatch.setattr(worker.config_store, "get", lambda: (_ for _ in ()).throw(RuntimeError("secret config path")))
+    else:
+        monkeypatch.setattr(worker, "load_glossary", lambda: (_ for _ in ()).throw(RuntimeError("secret glossary path")))
+    asyncio.run(worker.run_document_task_async(created["task_id"]))
+    db_session.expire_all()
+    task = db_session.get(TaskRecord, created["task_id"])
+    version = db_session.get(TranslationVersion, created["version"]["id"])
+    assert task.status == version.status == "error"
+    assert task.error == version.error == "PDF 翻译失败，请检查文件或模型配置后重试"
+
+
+def test_pdf_error_is_redacted_and_done_version_repairs_running_task(db_session, library_env, monkeypatch, caplog):
+    client = _client(db_session, library_env.alice)
+    _document_id, created = _create_pdf_translation(client, db_session)
+    async def fail(*_args, **_kwargs):
+        raise RuntimeError("postgres://secret /private/source.pdf api_key=top-secret")
+    monkeypatch.setattr(worker, "build_document_ir", fail)
+    with caplog.at_level("WARNING"):
+        asyncio.run(worker.run_document_task_async(created["task_id"]))
+    db_session.expire_all()
+    task = db_session.get(TaskRecord, created["task_id"])
+    version = db_session.get(TranslationVersion, created["version"]["id"])
+    assert task.error == version.error == "PDF 翻译失败，请检查文件或模型配置后重试"
+    assert "secret" not in caplog.text and "private" not in caplog.text
+
+    version.status, version.error = "done", ""
+    task.status, task.stage, task.error = "running", "half committed", "old"
+    db_session.commit()
+    asyncio.run(worker.run_document_task_async(task.id)); db_session.expire_all()
+    repaired = db_session.get(TaskRecord, task.id)
+    assert repaired.status == "done" and repaired.stage == "完成" and not repaired.error
+
+
 def test_enqueue_failure_is_redacted_everywhere(db_session, library_env, monkeypatch, caplog):
     client = _client(db_session, library_env.alice)
     document_id = _upload(client).json()["document_id"]
@@ -410,6 +603,107 @@ def test_worker_duplicate_delivery_cancel_and_error_are_safe(db_session, library
     assert "private" not in failed_version.error and "secret" not in failed_version.error
 
 
+def _purge_fixture(db, env):
+    client = _client(db, env.alice)
+    document_id = _upload(client, payload=_docx_bytes("Purge document")).json()["document_id"]
+    document = db.get(UserDocument, document_id)
+    asset = db.get(Asset, document.asset_id)
+    root = env.outputs / "documents" / asset.id / "purge-version"
+    root.mkdir(parents=True); output = root / "translated.docx"; output.write_bytes(_docx_bytes("Chinese"))
+    version = TranslationVersion(
+        id="purge-version", asset_id=asset.id, created_by_id=env.alice.id,
+        signature="7" * 64, status="done", output_path=str(output), stats={"total": 1},
+    )
+    db.add(version); db.flush()
+    task = TaskRecord(
+        id="purge-task", kind="document_translation", user_id=env.alice.id,
+        document_id=document.id, version_id=version.id, status="done",
+        result={"output_path": str(output), "download_url": "/private/download"},
+    )
+    db.add(task)
+    document.deleted_at = utcnow()
+    asset.purge_after = utcnow() - timedelta(seconds=1)
+    db.commit()
+    return document, asset, version, task, output, Path(asset.storage_path)
+
+
+def test_purge_commit_failure_restores_files_then_retry_clears_refs(db_session, library_env, monkeypatch):
+    _document, asset, version, task, output, source = _purge_fixture(db_session, library_env)
+    original_commit = db_session.commit
+    monkeypatch.setattr(db_session, "commit", lambda: (_ for _ in ()).throw(RuntimeError("commit failed")))
+    assert document_store.purge_expired_content(db_session) == 0
+    assert source.is_file() and output.is_file()
+    db_session.expire_all()
+    assert db_session.get(Asset, asset.id).storage_path
+    assert db_session.get(TranslationVersion, version.id).output_path
+
+    monkeypatch.setattr(db_session, "commit", original_commit)
+    assert document_store.purge_expired_content(db_session) == 1
+    db_session.expire_all()
+    cleared_asset = db_session.get(Asset, asset.id)
+    cleared_version = db_session.get(TranslationVersion, version.id)
+    cleared_task = db_session.get(TaskRecord, task.id)
+    assert not source.exists() and not output.exists()
+    assert not cleared_asset.storage_path and cleared_asset.purge_after is None
+    assert cleared_version.status == "deleted" and not cleared_version.output_path
+    assert cleared_task.result["download_ready"] is False and "output_path" not in cleared_task.result
+    assert not db_session.scalars(select(StorageReference).where(
+        StorageReference.owner_id.in_([asset.id, version.id, task.id])
+    )).all()
+
+
+def test_purge_uncertain_commit_keeps_committed_deletion(db_session, library_env, monkeypatch):
+    _document, asset, version, task, output, source = _purge_fixture(db_session, library_env)
+    asset_id, version_id, task_id = asset.id, version.id, task.id
+    original_commit = db_session.commit
+
+    def committed_then_raised():
+        original_commit()
+        raise RuntimeError("socket closed after commit")
+
+    monkeypatch.setattr(db_session, "commit", committed_then_raised)
+    assert document_store.purge_expired_content(db_session) == 1
+    assert not source.exists() and not output.exists()
+    tombstone = library_env.trash / "document-purge" / asset_id
+    assert not tombstone.exists()
+
+    with library_env.factory() as verification:
+        cleared_asset = verification.get(Asset, asset_id)
+        cleared_version = verification.get(TranslationVersion, version_id)
+        cleared_task = verification.get(TaskRecord, task_id)
+        assert not cleared_asset.storage_path and cleared_asset.purge_after is None
+        assert cleared_version.status == "deleted" and not cleared_version.output_path
+        assert cleared_task.result["download_ready"] is False
+
+
+def test_purge_manifest_resumes_after_crash_and_tombstone_cleanup_retries(db_session, library_env, monkeypatch):
+    _document, asset, version, _task, output, source = _purge_fixture(db_session, library_env)
+    tombstone, _mappings = document_store._stage_asset_purge(asset)
+    assert tombstone.is_dir() and not source.exists() and not output.exists()
+    # Simulated process crash: DB still points to original paths; next sweep resumes manifest.
+    assert document_store.purge_expired_content(db_session) == 1
+    db_session.expire_all()
+    assert not db_session.get(Asset, asset.id).storage_path
+    assert not db_session.get(TranslationVersion, version.id).output_path
+
+    # A committed purge may leave only a tombstone if final cleanup fails; the
+    # next sweep removes it without needing the cleared asset as a candidate.
+    tombstone.mkdir(parents=True, exist_ok=True); (tombstone / "leftover").write_text("x")
+    original_rmtree = document_store.shutil.rmtree
+    failed_once = True
+    def fail_once(path, *args, **kwargs):
+        nonlocal failed_once
+        if failed_once and Path(path) == tombstone:
+            failed_once = False
+            raise OSError("busy")
+        return original_rmtree(path, *args, **kwargs)
+    monkeypatch.setattr(document_store.shutil, "rmtree", fail_once)
+    document_store.purge_expired_content(db_session)
+    assert tombstone.exists()
+    document_store.purge_expired_content(db_session)
+    assert not tombstone.exists()
+
+
 def test_legacy_docx_reuses_layout_pipeline(tmp_path, monkeypatch):
     from core import doc_translator
     source = tmp_path / "legacy.docx"; source.write_bytes(_docx_bytes())
@@ -424,4 +718,5 @@ def test_legacy_docx_reuses_layout_pipeline(tmp_path, monkeypatch):
 
     monkeypatch.setattr(doc_translator, "translate_layout_docx", fake)
     result = asyncio.run(doc_translator.translate_document(source, tmp_path / "out", modes={"pure", "reader"}))
-    assert len(called) == 1 and result["pure"].is_file() and result["bilingual"].is_file()
+    assert len(called) == 1 and result["translated"].is_file()
+    assert "pure" not in result and "bilingual" not in result

@@ -1,7 +1,7 @@
-"""文档翻译：docx / pdf / txt / md，输出纯中文与中英对照两种。
+"""文档翻译：docx / pdf / txt / md。
 
 统一流程：提取段落 -> 按字符预算分块并发翻译（按 index 对齐）-> 重组输出。
-- docx：原地替换保排版（纯中文）/ 原文后插译文段（对照）。
+- docx：OOXML 可见文字原位替换，只输出保版式中文 Word。
 - pdf：保持原排版仍输出 PDF。按块提取文字并记录 bbox；中英对照=保留英文、
        块下方就地叠加蓝色中文；纯中文=擦掉英文文字（保留图线）就地写中文。
        内置 china-s 字体渲染中文，无需外挂字体。
@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import shutil
 from pathlib import Path
 from typing import Awaitable, Callable
 
@@ -93,7 +92,8 @@ async def translate_document(
 ) -> dict:
     """modes：可多选的产出集合。
     - PDF：reader（重排双语阅读）| layout（固定版面对照）| pure（纯中文）| images（翻译页 PNG）。
-    - docx/txt/md：pure（纯中文）| 其它一律视作双语对照（逐段堆叠）。
+    - docx：所有模式归一为 translated（保版式中文 Word）。
+    - txt/md：pure（纯中文）| 其它模式为双语对照。
     返回 {variant: path/dir, 'total': n}。"""
     ext = src.suffix.lower()
     if ext not in SUPPORTED:
@@ -106,20 +106,20 @@ async def translate_document(
     if ext == ".pdf":
         mset &= {"reader", "layout", "pure", "images"}
         return await _emit_pdf(src, out_dir, stem, mset or {"reader"}, progress)
-    # docx / txt / md：pure 出纯中文，reader/layout 一律出逐段堆叠双语
+    if ext == ".docx":
+        return await _do_docx(src, out_dir, stem, progress)
+    # txt / md：pure 出纯中文，reader/layout 出逐段堆叠双语
     want_pure = "pure" in mset
     want_bi = bool(mset - {"pure"}) or not want_pure
-    if ext == ".docx":
-        return await _do_docx(src, out_dir, stem, want_pure, want_bi, progress)
     segs = await asyncio.to_thread(_extract_text, src)
     return await _emit_text(segs, out_dir, stem, ext, want_pure, want_bi, progress)
 
 
 # 同步的文件读写一律经 asyncio.to_thread 调用，避免阻塞事件循环（大文件不卡全服务）
-async def _do_docx(src, out_dir, stem, want_pure, want_bi, progress) -> dict:
+async def _do_docx(src, out_dir, stem, progress) -> dict:
     """Legacy endpoint adapter for the single lossless layout DOCX pipeline."""
     out_dir.mkdir(parents=True, exist_ok=True)
-    primary = out_dir / (f"{stem}_zh.docx" if want_pure else f"{stem}_bilingual.docx")
+    primary = out_dir / f"{stem}_translated.docx"
     report_path = out_dir / f"{stem}_quality-report.json"
     queue: asyncio.Queue[tuple[str, int, int] | None] = asyncio.Queue()
 
@@ -141,15 +141,7 @@ async def _do_docx(src, out_dir, stem, want_pure, want_bi, progress) -> dict:
     finally:
         queue.put_nowait(None)
         await forwarder
-    out: dict = {"total": int(result.report.get("translatable_segments", 0))}
-    if want_pure:
-        out["pure"] = primary
-    if want_bi:
-        bilingual = out_dir / f"{stem}_bilingual.docx"
-        if bilingual != primary:
-            await asyncio.to_thread(shutil.copy2, primary, bilingual)
-        out["bilingual"] = bilingual
-    return out
+    return {"total": int(result.report.get("translatable_segments", 0)), "translated": primary}
 
 
 async def _emit_pdf(src, out_dir, stem, modes: set, progress) -> dict:

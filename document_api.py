@@ -6,13 +6,13 @@ import json
 import logging
 import os
 import stat
-import shutil
 from pathlib import Path
 from urllib.parse import quote
 
 from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 import config_store
@@ -24,8 +24,11 @@ from core.versioned_translation import (
     docx_model_fingerprint, glossary_fingerprint, model_fingerprint,
 )
 from database import SessionLocal, get_db
-from document_store import StoredDocumentUpload, register_document, require_document, soft_delete_document, store_document_upload
-from models import Asset, AuditEvent, DocumentGrant, ReadingState, TaskRecord, TranslationVersion, User, UserDocument, new_id
+from document_store import (
+    StoredDocumentUpload, execute_asset_purge, register_document, require_document,
+    soft_delete_document, store_document_upload,
+)
+from models import Asset, AuditEvent, DocumentGrant, ReadingState, TaskRecord, TranslationVersion, User, UserDocument, new_id, utcnow
 from task_queue import create_task, enqueue, public_task, request_cancel
 from worker import run_document_task_async
 
@@ -167,30 +170,54 @@ async def create_translation(
     doc = require_document(db, user, document_id)
     asset = db.get(Asset, doc.asset_id)
     signature, model_fp, glossary_fp = _provisional_signature(asset)
+    # Serialize resurrection of a soft-deleted signature on PostgreSQL.  When
+    # no row exists, the unique constraint plus IntegrityError winner path
+    # below resolves concurrent inserts.
     existing = db.scalar(select(TranslationVersion).where(
         TranslationVersion.asset_id == asset.id, TranslationVersion.signature == signature,
-        TranslationVersion.deleted_at.is_(None),
-    ))
-    if existing and not force and existing.status in {"queued", "running", "done"}:
+    ).with_for_update())
+    if existing and existing.deleted_at is None and not force and existing.status in {"queued", "running", "done"}:
         db.add(AuditEvent(actor_id=user.id, action="translation_reuse", asset_id=asset.id,
                           metadata_json={"version_id": existing.id}))
         return {"reused": True, "version": _version(existing)}
-    if force or existing:
+    resurrect = bool(existing and existing.deleted_at is not None and not force)
+    if force or (existing and not resurrect):
         signature = hashlib.sha256(f"{signature}:{user.id}:{new_id()}".encode()).hexdigest()
-    version = TranslationVersion(
-        asset_id=asset.id, created_by_id=user.id, signature=signature, status="queued",
-        model_fingerprint=model_fp, glossary_version=glossary_fp,
-        parser_version=DOCX_PIPELINE_VERSION if asset.suffix == ".docx" else "",
-    )
-    db.add(version)
-    db.flush()
+    if resurrect:
+        version = existing
+        version.created_by_id, version.created_at = user.id, utcnow()
+        version.status, version.deleted_at, version.error = "queued", None, ""
+        version.model_fingerprint, version.glossary_version = model_fp, glossary_fp
+        version.parser_version = DOCX_PIPELINE_VERSION if asset.suffix == ".docx" else ""
+        version.ir_path = version.translated_ir_path = version.pdf_path = version.output_path = ""
+        version.stats = {}
+    else:
+        version = TranslationVersion(
+            asset_id=asset.id, created_by_id=user.id, signature=signature, status="queued",
+            model_fingerprint=model_fp, glossary_version=glossary_fp,
+            parser_version=DOCX_PIPELINE_VERSION if asset.suffix == ".docx" else "",
+        )
+        db.add(version)
+    try:
+        db.flush()
+    except IntegrityError:
+        db.rollback()
+        winner = db.scalar(select(TranslationVersion).where(
+            TranslationVersion.asset_id == asset.id,
+            TranslationVersion.signature == signature,
+        ))
+        if winner and winner.deleted_at is None and winner.status in {"queued", "running", "done"}:
+            db.add(AuditEvent(actor_id=user.id, action="translation_reuse", asset_id=asset.id,
+                              metadata_json={"version_id": winner.id}))
+            db.commit()
+            return {"reused": True, "version": _version(winner)}
+        raise HTTPException(409, "相同翻译版本正在创建，请刷新后重试") from None
     task = create_task(db, kind="document_translation", user_id=user.id, document_id=doc.id, version_id=version.id)
-    if asset.suffix == ".docx":
-        task.result = {
-            "pipeline_version": DOCX_PIPELINE_VERSION,
-            "prompt_version": DOCX_PROMPT_VERSION,
-            "config_fingerprint": model_fp,
-        }
+    task.result = {
+        "pipeline_version": DOCX_PIPELINE_VERSION if asset.suffix == ".docx" else "mineru-hybrid-high",
+        "prompt_version": DOCX_PROMPT_VERSION if asset.suffix == ".docx" else PROMPT_VERSION,
+        "config_fingerprint": model_fp,
+    }
     db.add(AuditEvent(actor_id=user.id, action="translation_create", asset_id=asset.id,
                       metadata_json={"version_id": version.id}))
     # The RQ worker may start immediately in another process; persist before enqueueing.
@@ -592,19 +619,13 @@ async def admin_purge_asset(asset_id: str, confirm: bool = False, db: Session = 
     asset = db.get(Asset, asset_id)
     if not asset:
         raise HTTPException(404, "底层资源不存在")
-    if asset.storage_path:
-        Path(asset.storage_path).unlink(missing_ok=True)
-    shutil.rmtree(PARSE_DIR / asset.id, ignore_errors=True)
-    shutil.rmtree(OUTPUT_DIR / "documents" / asset.id, ignore_errors=True)
-    from models import utcnow
+    asset.purge_after = utcnow()
     for doc in db.scalars(select(UserDocument).where(UserDocument.asset_id == asset.id)).all():
         doc.deleted_at = doc.deleted_at or utcnow()
     for grant in db.scalars(select(DocumentGrant).where(DocumentGrant.asset_id == asset.id)).all():
         db.delete(grant)
-    for version in db.scalars(select(TranslationVersion).where(TranslationVersion.asset_id == asset.id)).all():
-        version.deleted_at = version.deleted_at or utcnow()
-        version.status = "deleted"
-    asset.storage_path = ""
-    asset.purge_after = None
     db.add(AuditEvent(actor_id=admin.id, action="admin_physical_delete", asset_id=asset.id))
+    db.commit()  # phase 1: revoke access while retaining every recoverable path
+    if not execute_asset_purge(db, asset):
+        raise HTTPException(503, "物理删除未完成，系统将保留路径并可安全重试")
     return {"ok": True}

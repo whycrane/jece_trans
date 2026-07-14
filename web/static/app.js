@@ -1,7 +1,7 @@
 /* 上传 / 进度轮询 / 停止 / 最近任务 / 跨页续跑 —— 两模块共用，按 data-kind 区分 */
 (function () {
   const VARIANT_LABEL = {
-    result: "下载译文 Excel", pure: "⤓ 纯中文 PDF", bilingual: "⤓ 并排对照 PDF",
+    result: "下载译文 Excel", translated: "⤓ 下载中文 Word", pure: "⤓ 纯中文 PDF", bilingual: "⤓ 并排对照 PDF",
     images: "⤓ 翻译图片 ZIP",
     viewer: "🖼 打开原版式对照", reader: "📖 打开对照阅读",
   };

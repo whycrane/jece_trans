@@ -4,6 +4,8 @@ from __future__ import annotations
 import asyncio
 import fcntl
 import hashlib
+import json
+import logging
 import os
 import tempfile
 import shutil
@@ -13,11 +15,11 @@ from pathlib import Path
 from typing import BinaryIO
 
 from fastapi import HTTPException, UploadFile
-from sqlalchemy import select, text
+from sqlalchemy import or_, select, text
 from sqlalchemy.orm import Session
 
-from config import CONTENT_DIR, OUTPUT_DIR, PARSE_DIR, settings
-from models import Asset, AuditEvent, DocumentGrant, TranslationVersion, User, UserDocument, utcnow
+from config import CONTENT_DIR, OUTPUT_DIR, PARSE_DIR, TRASH_DIR, settings
+from models import Asset, AuditEvent, DocumentGrant, TaskRecord, TranslationVersion, User, UserDocument, utcnow
 
 
 @dataclass
@@ -224,8 +226,169 @@ def soft_delete_document(db: Session, user: User, doc: UserDocument) -> None:
             version.deleted_at = utcnow()
 
 
+def _clear_asset_records(db: Session, asset: Asset) -> None:
+    versions = db.scalars(select(TranslationVersion).where(
+        TranslationVersion.asset_id == asset.id
+    )).all()
+    version_ids = [version.id for version in versions]
+    document_ids = db.scalars(select(UserDocument.id).where(
+        UserDocument.asset_id == asset.id
+    )).all()
+    conditions = []
+    if version_ids:
+        conditions.append(TaskRecord.version_id.in_(version_ids))
+    if document_ids:
+        conditions.append(TaskRecord.document_id.in_(document_ids))
+    if conditions:
+        for task in db.scalars(select(TaskRecord).where(or_(*conditions))).all():
+            task.result = {
+                "document_id": task.document_id,
+                "version_id": task.version_id,
+                "download_ready": False,
+            }
+    deleted_at = utcnow()
+    for version in versions:
+        version.ir_path = version.translated_ir_path = ""
+        version.pdf_path = version.output_path = ""
+        version.status, version.error = "deleted", ""
+        version.deleted_at = version.deleted_at or deleted_at
+        version.stats = {}
+    asset.storage_path = ""
+    asset.purge_after = None
+
+
+def _purge_paths(asset: Asset) -> list[tuple[Path, str]]:
+    paths: list[tuple[Path, str]] = []
+    if asset.storage_path:
+        source = Path(asset.storage_path)
+        try:
+            source.resolve(strict=False).relative_to(CONTENT_DIR.resolve(strict=False))
+        except ValueError:
+            raise ValueError("底层文档路径越界") from None
+        paths.append((source, f"source{source.suffix.lower()}"))
+    paths.extend((
+        (PARSE_DIR / asset.id, "parsed"),
+        (OUTPUT_DIR / "documents" / asset.id, "output"),
+    ))
+    return paths
+
+
+def _write_manifest(path: Path, mappings: list[tuple[Path, Path]]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temporary = tempfile.mkstemp(prefix=".manifest-", suffix=".json", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump([{"source": str(source), "target": str(target)} for source, target in mappings], stream)
+            stream.flush(); os.fsync(stream.fileno())
+        os.replace(temporary, path)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
+
+
+def _stage_asset_purge(asset: Asset) -> tuple[Path, list[tuple[Path, Path]]]:
+    tombstone = TRASH_DIR / "document-purge" / asset.id
+    manifest = tombstone / "manifest.json"
+    expected = [(source, tombstone / name) for source, name in _purge_paths(asset)]
+    if manifest.is_file():
+        try:
+            raw = json.loads(manifest.read_text(encoding="utf-8"))
+            mappings = [(Path(item["source"]), Path(item["target"])) for item in raw]
+        except Exception as exc:
+            raise ValueError("文档删除 tombstone 损坏") from exc
+        if mappings != expected:
+            raise ValueError("文档删除 tombstone 与资产不匹配")
+    else:
+        mappings = expected
+        _write_manifest(manifest, mappings)
+    moved: list[tuple[Path, Path]] = []
+    try:
+        for source, target in mappings:
+            if target.exists() and not source.exists():
+                moved.append((source, target)); continue
+            if target.exists() and source.exists():
+                raise OSError("tombstone target collision")
+            if not source.exists():
+                continue
+            target.parent.mkdir(parents=True, exist_ok=True)
+            os.replace(source, target)
+            moved.append((source, target))
+        return tombstone, mappings
+    except Exception:
+        for source, target in reversed(moved):
+            if target.exists() and not source.exists():
+                source.parent.mkdir(parents=True, exist_ok=True)
+                os.replace(target, source)
+        shutil.rmtree(tombstone, ignore_errors=True)
+        raise
+
+
+def _restore_asset_purge(tombstone: Path, mappings: list[tuple[Path, Path]]) -> None:
+    for source, target in reversed(mappings):
+        if target.exists() and not source.exists():
+            source.parent.mkdir(parents=True, exist_ok=True)
+            os.replace(target, source)
+    shutil.rmtree(tombstone, ignore_errors=True)
+
+
+def execute_asset_purge(db: Session, asset: Asset) -> bool:
+    """Move artifacts to a recoverable tombstone, then atomically clear DB refs."""
+    asset_id = asset.id
+    try:
+        tombstone, mappings = _stage_asset_purge(asset)
+    except Exception as err:
+        logging.getLogger("uvicorn.error").warning(
+            "文档 tombstone 创建失败 asset_id=%s type=%s", asset.id, type(err).__name__
+        )
+        return False
+    try:
+        _clear_asset_records(db, asset)
+        db.commit()
+    except Exception:
+        db.rollback()
+        try:
+            with Session(bind=db.bind) as verification:
+                committed = verification.get(Asset, asset_id)
+                commit_succeeded = bool(
+                    committed and not committed.storage_path and committed.purge_after is None
+                )
+        except Exception:
+            # Unknown commit outcome: retain the manifest/tombstone.  The next
+            # sweep can safely decide whether to resume or discard it.
+            return False
+        if not commit_succeeded:
+            _restore_asset_purge(tombstone, mappings)
+            return False
+        try:
+            shutil.rmtree(tombstone, ignore_errors=True)
+        except OSError:
+            pass
+        return True
+    try:
+        shutil.rmtree(tombstone, ignore_errors=True)
+    except OSError as err:
+        logging.getLogger("uvicorn.error").warning(
+            "文档 tombstone 清理失败 asset_id=%s type=%s", asset_id, type(err).__name__
+        )
+    return True
+
+
+def _cleanup_committed_tombstones(db: Session) -> None:
+    root = TRASH_DIR / "document-purge"
+    if not root.is_dir():
+        return
+    for tombstone in root.iterdir():
+        if not tombstone.is_dir() or tombstone.is_symlink():
+            continue
+        asset = db.get(Asset, tombstone.name)
+        if asset is None or (not asset.storage_path and asset.purge_after is None):
+            try:
+                shutil.rmtree(tombstone, ignore_errors=True)
+            except OSError:
+                pass
+
+
 def purge_expired_content(db: Session) -> int:
-    """Physically remove expired blobs/artifacts while retaining audit metadata."""
+    """Retry-safe two-phase purge for expired assets."""
     assets = db.scalars(select(Asset).where(Asset.purge_after.is_not(None), Asset.purge_after <= utcnow())).all()
     purged = 0
     for asset in assets:
@@ -235,12 +398,9 @@ def purge_expired_content(db: Session) -> int:
         granted = db.scalar(select(DocumentGrant.id).where(DocumentGrant.asset_id == asset.id))
         if active or granted:
             asset.purge_after = None
+            db.commit()
             continue
-        if asset.storage_path:
-            Path(asset.storage_path).unlink(missing_ok=True)
-        shutil.rmtree(PARSE_DIR / asset.id, ignore_errors=True)
-        shutil.rmtree(OUTPUT_DIR / "documents" / asset.id, ignore_errors=True)
-        asset.storage_path = ""
-        asset.purge_after = None
-        purged += 1
+        if execute_asset_purge(db, asset):
+            purged += 1
+    _cleanup_committed_tombstones(db)
     return purged

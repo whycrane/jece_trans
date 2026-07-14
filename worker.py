@@ -26,7 +26,7 @@ from core.document_pipeline import build_document_ir
 from core.layout_docx_translator import translate_layout_docx
 from core.versioned_translation import (
     DOCX_PIPELINE_VERSION, DOCX_PROMPT_VERSION, docx_model_fingerprint,
-    glossary_fingerprint, translate_ir,
+    glossary_fingerprint, model_fingerprint, PROMPT_VERSION, translate_ir,
 )
 from database import SessionLocal
 from models import Asset, AuditEvent, TaskRecord, TranslationVersion, utcnow
@@ -49,11 +49,13 @@ def _claim_document_task(task_id: str) -> dict | None:
             task.status, task.stage, task.error = "error", "失败", "文档或翻译版本不存在"
             return None
         result = {"document_id": task.document_id, "version_id": version.id}
-        if task.status != "queued":
-            return None
         if version.status == "done":
             task.status, task.stage, task.done, task.total = "done", "完成", 1, 1
             task.result = {**dict(task.result or {}), **result}
+            task.error = ""
+            task.cancel_requested = False
+            return None
+        if task.status != "queued":
             return None
         if task.cancel_requested and task.status == "queued":
             task.status, task.stage, version.status = "cancelled", "已停止", "cancelled"
@@ -152,6 +154,34 @@ def _atomic_json(path: Path, payload: dict) -> None:
         Path(temporary).unlink(missing_ok=True)
 
 
+def _finish_document_success(
+    task_id: str, version_id: str, *, version_values: dict, result: dict, stage: str = "完成",
+) -> None:
+    """Publish the durable version and task state in one database commit."""
+    with SessionLocal.begin() as db:
+        version = db.get(TranslationVersion, version_id)
+        task = db.get(TaskRecord, task_id)
+        if not version or not task or version.status != "running":
+            raise RuntimeError("翻译版本状态已变更")
+        for key, value in version_values.items():
+            setattr(version, key, value)
+        version.status, version.error = "done", ""
+        task.status, task.stage, task.done, task.total = "done", stage, 1, 1
+        task.error, task.cancel_requested, task.result = "", False, result
+
+
+def _finish_document_terminal(
+    task_id: str, version_id: str, *, status: str, stage: str, error: str = "",
+) -> None:
+    with SessionLocal.begin() as db:
+        version = db.get(TranslationVersion, version_id)
+        task = db.get(TaskRecord, task_id)
+        if version and version.status != "done":
+            version.status, version.error = status, error
+        if task and task.status != "done":
+            task.status, task.stage, task.error = status, stage, error
+
+
 async def run_document_task_async(task_id: str) -> None:
     seed = _claim_document_task(task_id)
     if seed is None:
@@ -162,24 +192,31 @@ async def run_document_task_async(task_id: str) -> None:
     suffix = seed["suffix"]
     source_hash = seed["source_hash"]
     cancel = _throttled_cancel(task_id)
-    # Freeze an isolated config copy for every model stage in this task.
-    cfg = copy.deepcopy(config_store.get())
-    glossary_snapshot = load_glossary() if suffix == ".docx" else None
-    parse_key = _parse_fingerprint(cfg)
-    parse_dir = PARSE_DIR / asset_id / f"parse-{parse_key[:16]}"
-    out_dir = (OUTPUT_DIR / "documents" / asset_id / version_id) if suffix == ".docx" else (PARSE_DIR / asset_id / "versions" / version_id)
+    out_dir: Path | None = None
 
     def progress(stage, done, total):
         update_task(task_id, status="running", stage=stage, done=done, total=total)
 
     try:
-        if suffix == ".docx" and (
-            docx_model_fingerprint(cfg) != seed["expected_model_fingerprint"]
+        # Everything after the durable claim stays inside this guarded region.
+        cfg = copy.deepcopy(config_store.get())
+        glossary_snapshot = copy.deepcopy(load_glossary())
+        expected_model = docx_model_fingerprint(cfg) if suffix == ".docx" else model_fingerprint(cfg)
+        expected_pipeline = DOCX_PIPELINE_VERSION if suffix == ".docx" else "mineru-hybrid-high"
+        expected_prompt = DOCX_PROMPT_VERSION if suffix == ".docx" else PROMPT_VERSION
+        if (
+            expected_model != seed["expected_model_fingerprint"]
             or glossary_fingerprint(glossary_snapshot) != seed["expected_glossary_fingerprint"]
-            or seed["expected_pipeline_version"] != DOCX_PIPELINE_VERSION
-            or seed["expected_prompt_version"] != DOCX_PROMPT_VERSION
+            or seed["expected_pipeline_version"] != expected_pipeline
+            or seed["expected_prompt_version"] != expected_prompt
         ):
             raise _DocumentConfigChanged
+        parse_key = _parse_fingerprint(cfg)
+        parse_dir = PARSE_DIR / asset_id / f"parse-{parse_key[:16]}"
+        out_dir = (
+            OUTPUT_DIR / "documents" / asset_id / version_id
+            if suffix == ".docx" else PARSE_DIR / asset_id / "versions" / version_id
+        )
         out_dir.mkdir(parents=True, exist_ok=True)
         src = _document_source_path(seed["source_path"], suffix)
         if suffix == ".docx":
@@ -195,20 +232,13 @@ async def run_document_task_async(task_id: str) -> None:
             summary = _docx_report_summary(result.report)
             render_summary_path = out_dir / "render-summary.json"
             _atomic_json(render_summary_path, summary.get("render_check", {}))
-            with SessionLocal.begin() as db:
-                version = db.get(TranslationVersion, version_id)
-                if not version or version.status != "running":
-                    raise RuntimeError("翻译版本状态已变更")
-                version.status = "done"
-                version.parser_version = DOCX_PIPELINE_VERSION
-                version.ir_path = ""
-                version.translated_ir_path = ""
-                version.pdf_path = ""
-                version.output_path = str(output)
-                version.stats = summary
-                version.error = ""
-            update_task(
-                task_id, status="done", stage="完成", done=1, total=1, error="",
+            _finish_document_success(
+                task_id, version_id,
+                version_values={
+                    "parser_version": DOCX_PIPELINE_VERSION, "ir_path": "",
+                    "translated_ir_path": "", "pdf_path": "",
+                    "output_path": str(output), "stats": summary,
+                },
                 result={
                     "document_id": document_id, "version_id": version_id,
                     "download_url": f"/api/documents/{document_id}/translations/{version_id}/download",
@@ -238,7 +268,8 @@ async def run_document_task_async(task_id: str) -> None:
         if (parse_dir / "assets").is_dir():
             shutil.copytree(parse_dir / "assets", out_dir / "assets", dirs_exist_ok=True)
         translated, stats = await translate_ir(
-            ir, progress, cancel, out_dir / "raw_responses"
+            ir, progress, cancel, out_dir / "raw_responses",
+            cfg=cfg, glossary=glossary_snapshot,
         )
         ir_path = parse_dir / "document_ir.json"
         translated_path = out_dir / "translated_ir.json"
@@ -248,28 +279,28 @@ async def run_document_task_async(task_id: str) -> None:
         try:
             pdf_path = str(await asyncio.to_thread(export_pdf, translated, out_dir, out_dir / "translated.pdf"))
         except Exception as export_err:
-            stats["export_error"] = str(export_err)
-        with SessionLocal.begin() as db:
-            version = db.get(TranslationVersion, version_id)
-            if version:
-                version.status = "done"
-                version.parser_version = f"{ir.parser_name}:{ir.parser_version}"
-                version.ir_path = str(ir_path)
-                version.translated_ir_path = str(translated_path)
-                version.pdf_path = pdf_path
-                version.stats = stats
-        update_task(task_id, status="done", stage="完成（PDF导出失败，仍可网页阅读）" if stats.get("export_error") else "完成", done=1, total=1,
-                    result={"document_id": document_id, "version_id": version_id})
+            logging.getLogger("uvicorn.error").warning(
+                "PDF导出失败 task_id=%s type=%s", task_id, type(export_err).__name__
+            )
+            stats["export_error"] = True
+        stage = "完成（PDF导出失败，仍可网页阅读）" if stats.get("export_error") else "完成"
+        _finish_document_success(
+            task_id, version_id, stage=stage,
+            version_values={
+                "parser_version": f"{ir.parser_name}:{ir.parser_version}",
+                "ir_path": str(ir_path), "translated_ir_path": str(translated_path),
+                "pdf_path": pdf_path, "output_path": "", "stats": stats,
+            },
+            result={"document_id": document_id, "version_id": version_id},
+        )
     except asyncio.CancelledError:
-        if suffix == ".docx":
+        if out_dir is not None:
             shutil.rmtree(out_dir, ignore_errors=True)
-        with SessionLocal.begin() as db:
-            version = db.get(TranslationVersion, version_id)
-            if version:
-                version.status = "cancelled"
-        update_task(task_id, status="cancelled", stage="已停止")
+        _finish_document_terminal(
+            task_id, version_id, status="cancelled", stage="已停止"
+        )
     except Exception as err:
-        if suffix == ".docx":
+        if out_dir is not None:
             shutil.rmtree(out_dir, ignore_errors=True)
         logging.getLogger("uvicorn.error").warning(
             "文档翻译任务失败 task_id=%s type=%s", task_id, type(err).__name__
@@ -277,13 +308,13 @@ async def run_document_task_async(task_id: str) -> None:
         if isinstance(err, _DocumentConfigChanged):
             public_error = "配置已变化，请新建翻译版本"
         else:
-            public_error = "DOCX 翻译失败，请检查文件或模型配置后重试" if suffix == ".docx" else str(err)
-        with SessionLocal.begin() as db:
-            version = db.get(TranslationVersion, version_id)
-            if version:
-                version.status = "error"
-                version.error = public_error
-        update_task(task_id, status="error", stage="失败", error=public_error)
+            public_error = (
+                "DOCX 翻译失败，请检查文件或模型配置后重试"
+                if suffix == ".docx" else "PDF 翻译失败，请检查文件或模型配置后重试"
+            )
+        _finish_document_terminal(
+            task_id, version_id, status="error", stage="失败", error=public_error
+        )
 
 
 def run_document_task(task_id: str) -> None:

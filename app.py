@@ -99,7 +99,7 @@ def _clean_old(active_legacy_ids: tuple[str, ...] | None = None) -> None:
         from database import SessionLocal
         from document_store import purge_expired_content
         from task_queue import reconcile_rq_tasks
-        with SessionLocal.begin() as db:
+        with SessionLocal() as db:
             purge_expired_content(db)
         reconcile_rq_tasks()
     except Exception as err:  # cleanup failure must not stop the service
@@ -273,7 +273,7 @@ async def api_download(job_id: str, variant: str, user=Depends(current_user)):
         raise HTTPException(404, "结果不存在")
     job = jobs.get(job_id)
     base = Path(job["filename"]).stem if job else "result"
-    suffix = {"result": "_译文", "pure": "_中文", "bilingual": "_中英对照", "images": "_翻译图片"}.get(variant, "")
+    suffix = {"result": "_译文", "translated": "_中文", "pure": "_中文", "bilingual": "_中英对照", "images": "_翻译图片"}.get(variant, "")
     return FileResponse(path, filename=f"{base}{suffix}{path.suffix}")
 
 
