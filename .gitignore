@@ -7,5 +7,7 @@ data/
 dist/
 uploads/
 outputs/
+# 真实工程样例译文、质量报告和逐页 QA 渲染（业务资料，禁止提交）
+outputs/engineering-office-translation-20260714/
 backups/
 .DS_Store
