@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from heapq import merge
 from typing import Iterable
 
 
@@ -29,9 +30,11 @@ class _Candidate:
 _URL = re.compile(r"(?i)\b(?:https?://|www\.)[^\s<>\"{}]+")
 _STANDARD = re.compile(
     r"(?<!\w)(?:"
-    r"(?:ASME|ASTM)\s+[A-Z]?\d+(?:\.\d+)*(?:\s+(?:GR\.?\s*)?[A-Z][A-Z0-9.-]*)?"
-    r"|API\s+\d+[A-Z]?(?:\s+[A-Z]\d+)?"
-    r"|(?:ISO|IEC)\s+\d+(?::\d{4})?"
+    r"ASME\s+[A-Z]?\d+(?:\.\d+)*(?:-\d{4})?"
+    r"|ASTM\s+[A-Z]\d+(?:/[A-Z]\d+[A-Z]?)?(?:-\d{2,4})?"
+    r"(?:\s+(?i:GR)\.?\s+[A-Z0-9]+)?"
+    r"|API\s+\d+[A-Z]?(?:\s+[A-Z]\d+)?(?:-\d{4})?"
+    r"|(?:ISO|IEC)\s+\d+(?:-\d+)*(?::\d{4})?"
     r"|(?:GB|HG|SH)(?:/T)?\s+\d+(?:\.\d+)*(?:-\d{4})?"
     r")(?=$|[^\w])"
 )
@@ -49,15 +52,16 @@ _DOCUMENT_NUMBER = re.compile(
     r"[A-Z0-9](?:[A-Z0-9.-]*[A-Z0-9])?(?![A-Za-z0-9])"
 )
 _TAG = re.compile(
-    r"(?<![A-Za-z0-9])(?:[A-Z]{1,5}(?:/[A-Z]{1,5})*)-\d{1,6}[A-Z]?(?:/[A-Z])?(?![A-Za-z0-9])"
+    r"(?<![A-Za-z0-9])(?:[A-Z]{1,5}(?:/[A-Z]{1,5})*)-"
+    r"\d{1,6}[A-Z]?(?:/[A-Z])*(?![A-Za-z0-9])"
 )
 
 _UNIT = (
     r"(?:kgf/cm(?:2|²)G?|kg/m(?:3|³)|g/cm(?:3|³)|"
-    r"N?m(?:3|³)/h|(?:kg|g|t)/(?:h|min|s)|L/min|"
+    r"N?m(?:3|³)/(?:h|d|s)|(?:kg|g|t)/(?:h|min|s)|[Ll]/(?:h|min)|"
     r"mPa\.s|cP|MPaG|MPa|kPaG|kPa|PaG|Pa|"
     r"psig|psi|barg|bara|bar|degC|°C|°F|"
-    r"rpm|Hz|kW|MW|%|K|mm|cm|km|m|kg|g|t)"
+    r"rpm|Hz|kW|MW|ppm|PPM|ppb|PPB|%|K|mm|cm|km|m|kg|g|t)"
 )
 _NUMBER = r"[-+]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?"
 _VALUE_WITH_UNIT = re.compile(
@@ -123,17 +127,29 @@ def _candidate_spans(text: str) -> list[_Candidate]:
 
 
 def _select_spans(text: str) -> list[_Candidate]:
+    candidates_by_priority: dict[int, list[_Candidate]] = {}
+    for candidate in _candidate_spans(text):
+        candidates_by_priority.setdefault(candidate.priority, []).append(candidate)
+
     selected: list[_Candidate] = []
-    for candidate in sorted(
-        _candidate_spans(text),
-        key=lambda item: (-item.priority, -(item.end - item.start), item.start),
-    ):
-        if all(
-            candidate.end <= existing.start or candidate.start >= existing.end
-            for existing in selected
-        ):
-            selected.append(candidate)
-    return sorted(selected, key=lambda item: item.start)
+    for priority in sorted(candidates_by_priority, reverse=True):
+        # Each priority belongs to one regex, whose finditer spans cannot overlap.
+        candidates = sorted(candidates_by_priority[priority], key=lambda item: item.start)
+        accepted: list[_Candidate] = []
+        selected_index = 0
+        for candidate in candidates:
+            while (
+                selected_index < len(selected)
+                and selected[selected_index].end <= candidate.start
+            ):
+                selected_index += 1
+            if (
+                selected_index == len(selected)
+                or selected[selected_index].start >= candidate.end
+            ):
+                accepted.append(candidate)
+        selected = list(merge(selected, accepted, key=lambda item: item.start))
+    return selected
 
 
 def protect_engineering_text(text: str) -> ProtectedText:

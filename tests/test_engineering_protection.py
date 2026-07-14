@@ -1,3 +1,5 @@
+import time
+
 import pytest
 
 from core.engineering_protection import (
@@ -206,6 +208,77 @@ def test_longer_high_priority_matches_win_over_embedded_numbers_and_units():
         "2.5 MPaG",
         "2024-05-01",
     ]
+
+
+def test_standard_does_not_consume_adjacent_uppercase_description():
+    source = "ASME B16.5 FLANGE DIMENSIONS"
+
+    protected = protect_engineering_text(source)
+
+    assert protected.tokens == (("{{P0001}}", "ASME B16.5"),)
+    assert protected.text == "{{P0001}} FLANGE DIMENSIONS"
+
+
+@pytest.mark.parametrize(
+    "standard",
+    [
+        "ASTM A106 Gr. B",
+        "ASTM A312/A312M-21",
+        "API 5L X52",
+        "IEC 61511:2016",
+        "ASME B16.5-2020",
+    ],
+)
+def test_protects_valid_standard_grade_and_revision_designations(standard):
+    protected = protect_engineering_text(f"Use {standard} FLANGE")
+
+    assert protected.tokens == (("{{P0001}}", standard),)
+    assert protected.text == "Use {{P0001}} FLANGE"
+
+
+@pytest.mark.parametrize("tag", ["P-416A/B/C", "FI/FE-332A/B/C"])
+def test_protects_multi_train_tags_with_repeated_suffixes(tag):
+    protected = protect_engineering_text(f"Check {tag} now")
+
+    assert protected.tokens == (("{{P0001}}", tag),)
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        ("Rate 20 m3/d", "20 m3/d"),
+        ("Rate 20 m3/s", "20 m3/s"),
+        ("Rate 20 Nm3/d", "20 Nm3/d"),
+        ("Rate 20 L/h", "20 L/h"),
+        ("Rate 20 l/min", "20 l/min"),
+        ("Content 10 ppm", "10 ppm"),
+        ("Content 10 PPM", "10 PPM"),
+        ("Content 10 ppb", "10 ppb"),
+    ],
+)
+def test_protects_additional_process_value_units_atomically(source, expected):
+    protected = protect_engineering_text(source)
+
+    assert protected.tokens == (("{{P0001}}", expected),)
+
+
+def test_unit_names_do_not_match_inside_words():
+    source = "The campaign and clipping remain translatable"
+
+    protected = protect_engineering_text(source)
+
+    assert protected.tokens == ()
+
+
+def test_selects_thousands_of_non_overlapping_numeric_spans_efficiently():
+    source = " ".join(str(value) for value in range(10_000))
+
+    started = time.monotonic()
+    protected = protect_engineering_text(source)
+    elapsed = time.monotonic() - started
+
+    assert len(protected.tokens) == 10_000
+    assert elapsed < 3.0
 
 
 def test_frozen_value_object():
