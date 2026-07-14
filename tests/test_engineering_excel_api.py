@@ -106,6 +106,39 @@ def _finish(db, task_id, paths):
     return task, output, report
 
 
+def test_engineering_excel_page_requires_login():
+    response = TestClient(app).get("/engineering-excel", follow_redirects=False)
+    assert response.status_code in {401, 307}
+
+
+def test_engineering_excel_page_copy_options_and_navigation(db_session, users):
+    alice, _, admin = users
+    html = _client(db_session, alice).get("/engineering-excel").text
+    assert "仅阶段性保存" in html
+    assert "自动识别专业场景" in html
+    assert "/static/engineering_excel.js" in html
+    assert 'accept=".xlsx"' in html
+    assert 'id="engineering-drop" role="button" tabindex="0"' in html
+    assert "保持自动识别（推荐）" in html
+    assert "required" not in html
+    assert 'type="file"' in html and "术语表文件" not in html
+    assert all(f'value="{value}"' in html for value in api.DOMAIN_OVERRIDE_PROFILES)
+    navigation = html[html.index('<nav class="nav">'):html.index("</nav>")]
+    assert navigation.index("文档库与翻译") < navigation.index("工程 Excel 翻译") < navigation.index("图纸表格翻译")
+    assert 'href="/admin"' not in html
+    assert 'href="/admin"' in _client(db_session, admin).get("/engineering-excel").text
+
+
+def test_engineering_excel_script_is_isolated_and_xss_safe():
+    script = Path("web/static/engineering_excel.js").read_text(encoding="utf-8")
+    assert 'const API = "/api/engineering-excel"' in script
+    assert '"/api/excel"' not in script
+    assert '"jcec:engineering-excel:" + root.dataset.userKey' in script
+    assert "textContent" in script
+    assert "innerHTML" not in script
+    assert "visibilitychange" in script and "beforeunload" in script
+
+
 def test_upload_is_persistent_owned_and_audited(db_session, users, isolated_paths):
     alice, bob, admin = users
     response = _upload(_client(db_session, alice), domain="instrumentation")

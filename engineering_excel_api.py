@@ -12,8 +12,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, HTTPException, UploadFile
-from fastapi.responses import FileResponse
+from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, HTTPException, Request, UploadFile
+from fastapi.responses import FileResponse, HTMLResponse
 from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -33,6 +33,27 @@ _HIDDEN = {"deleted", "expired"}
 _CHUNK = 1024 * 1024
 _ACTIVE_TOMBSTONES: set[str] = set()
 _ACTIVE_TOMBSTONES_LOCK = threading.Lock()
+
+
+def _domain_override_choices() -> tuple[dict[str, str], ...]:
+    """Build the optional UI choices from the domain layer's canonical enum."""
+    return tuple({
+        "value": value,
+        "label": profile.disciplines[0] if profile.disciplines else profile.prompt_profile,
+    } for value, profile in DOMAIN_OVERRIDE_PROFILES.items())
+
+
+@router.get("/engineering-excel", response_class=HTMLResponse)
+async def engineering_excel_page(request: Request, user: User = Depends(current_user)):
+    return request.app.state.templates.TemplateResponse(
+        request,
+        "engineering_excel.html",
+        {
+            "active": "engineering_excel",
+            "user": user,
+            "domain_override_choices": _domain_override_choices(),
+        },
+    )
 
 
 def _safe_filename(value: str | None) -> str:

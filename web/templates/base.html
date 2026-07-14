@@ -37,6 +37,7 @@
       </div>
       <nav class="nav">
         <a href="/documents" class="{% if active == 'document' %}active{% endif %}"><span class="ic">📚</span> 文档库与翻译</a>
+        <a href="/engineering-excel" class="{% if active == 'engineering_excel' %}active{% endif %}"><span class="ic">🧰</span> 工程 Excel 翻译</a>
         <a href="/excel" class="{% if active == 'excel' %}active{% endif %}"><span class="ic">📊</span> 图纸表格翻译</a>
       </nav>
       <div class="side-busy" id="side-busy" hidden>
@@ -47,12 +48,18 @@
         {% if user is defined %}<div class="model">用户 <b>{{ user.display_name }}</b></div>{% endif %}
         {% if model_status is defined %}
         <div class="model">模型 <b>{{ model or "(未设置)" }}</b></div>
+        {% endif %}
+        {% if user is defined or active == 'admin' %}
         <div class="foot-row">
+          {% if model_status is defined %}
           <span class="badge {{ model_status.class }}" title="{{ model_status.detail }}">{{ model_status.label }}</span>
           <span class="badge {{ ocr_status.class }}" title="{{ ocr_status.detail }}">OCR {{ ocr_status.label }}</span>
+          {% endif %}
           <div class="foot-actions">
             <button type="button" id="theme-toggle" class="icon-btn" title="切换日间 / 夜间">☾</button>
+            {% if (user is defined and user.is_admin) or active == 'admin' %}
             <a href="/admin" class="icon-btn {% if active == 'admin' %}active{% endif %}" title="管理员配置">⚙</a>
+            {% endif %}
           </div>
         </div>
         {% endif %}

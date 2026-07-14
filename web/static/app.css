@@ -370,3 +370,80 @@ input[type=file] { display: none; }
 @media (max-width: 1050px) { .reader-source { display:none; } }
 .ir-block { border-radius:7px; transition:.15s; }
 .ir-block.linked { outline:2px solid var(--g2); background:var(--accent-soft); }
+
+/* ---------- 工程 Excel 工作台 ---------- */
+.engineering-wrap { display: grid; gap: 18px; max-width: 900px; }
+.retention-notice {
+  display: flex; align-items: flex-start; gap: 12px; padding: 14px 16px;
+  border: 1px solid rgba(180, 83, 9, .28); border-radius: 11px;
+  color: var(--muted); background: rgba(180, 83, 9, .08); font-size: 13px; line-height: 1.6;
+}
+.retention-notice strong { color: var(--warn); white-space: nowrap; }
+.engineering-intro, .engineering-task-head {
+  display: flex; align-items: flex-start; justify-content: space-between; gap: 20px;
+}
+.engineering-intro h2, .engineering-task h2 { margin: 0; font-size: 17px; }
+.engineering-intro p { margin: 7px 0 18px; color: var(--muted); font-size: 13px; line-height: 1.65; }
+.scene-pill, .task-status {
+  flex: none; padding: 6px 10px; border-radius: 999px; color: var(--accent-ink);
+  background: var(--accent-soft); border: 1px solid var(--accent-line); font-size: 12px; font-weight: 600;
+}
+.task-status.done { color: var(--ok); border-color: rgba(22, 163, 74, .3); background: rgba(22, 163, 74, .08); }
+.task-status.error, .task-status.expired, .task-status.deleted { color: var(--err); border-color: rgba(220, 38, 38, .25); background: rgba(220, 38, 38, .07); }
+.task-status.cancelled { color: var(--faint); border-color: var(--border-strong); background: var(--surface-2); }
+.engineering-advanced { margin: 18px 0 0; border-top: 1px solid var(--border); padding-top: 14px; }
+.engineering-advanced summary { width: max-content; max-width: 100%; cursor: pointer; color: var(--muted); font-size: 13px; }
+.engineering-advanced label { display: block; margin: 14px 0 6px; color: var(--ink); font-size: 13px; font-weight: 600; }
+.engineering-advanced select {
+  width: min(420px, 100%); padding: 9px 11px; border: 1px solid var(--border-strong); border-radius: 9px;
+  background: var(--surface-2); color: var(--ink); font: inherit;
+}
+.engineering-advanced p { margin: 7px 0 0; color: var(--faint); font-size: 12px; }
+.engineering-task { overflow: hidden; }
+.engineering-task-head { padding-bottom: 18px; border-bottom: 1px solid var(--border); }
+.eyebrow { margin: 0 0 4px; color: var(--faint); font-size: 11px; letter-spacing: .08em; text-transform: uppercase; }
+.task-filename { max-width: 680px; margin: 7px 0 0; color: var(--muted); font-size: 13px; overflow-wrap: anywhere; }
+.engineering-progress { margin-top: 20px; }
+.progress-track { height: 8px; border-radius: 99px; overflow: hidden; background: var(--ring-track); }
+.progress-track span { display: block; width: 0; height: 100%; border-radius: inherit; background: var(--grad); transition: width .3s ease; }
+.progress-copy { display: flex; justify-content: space-between; gap: 14px; margin-top: 9px; color: var(--muted); font-size: 13px; }
+.engineering-stages {
+  display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 6px; margin: 18px 0 0; padding: 0;
+  list-style: none; counter-reset: engineering-stage;
+}
+.engineering-stages li { min-width: 0; color: var(--faint); font-size: 11px; line-height: 1.35; text-align: center; overflow-wrap: anywhere; }
+.engineering-stages li::before {
+  counter-increment: engineering-stage; content: counter(engineering-stage); display: grid; place-items: center;
+  width: 24px; height: 24px; margin: 0 auto 6px; border: 1px solid var(--border-strong); border-radius: 50%;
+  color: var(--faint); background: var(--surface-2); font-size: 11px;
+}
+.engineering-stages li.active { color: var(--accent-ink); font-weight: 600; }
+.engineering-stages li.active::before { color: #fff; border-color: transparent; background: var(--grad); }
+.engineering-stages li.complete { color: var(--ok); }
+.engineering-stages li.complete::before { content: "✓"; color: #fff; border-color: var(--ok); background: var(--ok); }
+.engineering-error, .engineering-warning {
+  margin: 18px 0 0; padding: 11px 13px; border-radius: 9px; font-size: 13px; line-height: 1.55; overflow-wrap: anywhere;
+}
+.engineering-error { color: var(--err); background: rgba(220, 38, 38, .08); border: 1px solid rgba(220, 38, 38, .2); }
+.engineering-warning { color: var(--warn); background: rgba(180, 83, 9, .08); border: 1px solid rgba(180, 83, 9, .2); }
+.engineering-summary { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; margin: 20px 0 0; }
+.engineering-summary div { min-width: 0; padding: 12px; border: 1px solid var(--border); border-radius: 10px; background: var(--surface-2); }
+.engineering-summary dt { color: var(--faint); font-size: 11px; }
+.engineering-summary dd { margin: 6px 0 0; color: var(--ink); font-size: 14px; font-weight: 650; overflow-wrap: anywhere; }
+.engineering-actions { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 20px; }
+.engineering-actions .btn { width: auto; margin: 0; padding: 10px 15px; text-decoration: none; text-align: center; }
+.btn.danger { color: var(--err); background: rgba(220, 38, 38, .07); border: 1px solid rgba(220, 38, 38, .28); box-shadow: none; }
+.retry-note { margin: 12px 0 0; color: var(--muted); font-size: 12px; }
+
+button:focus-visible, a:focus-visible, label:focus-within, summary:focus-visible, select:focus-visible {
+  outline: 3px solid var(--accent-line); outline-offset: 2px;
+}
+
+@media (max-width: 800px) {
+  .engineering-summary { grid-template-columns: 1fr; }
+  .engineering-stages { grid-template-columns: repeat(4, minmax(0, 1fr)); row-gap: 14px; }
+  .engineering-intro, .engineering-task-head { flex-direction: column; gap: 10px; }
+  .engineering-actions { flex-direction: column; }
+  .engineering-actions .btn { width: 100%; }
+  .retention-notice { flex-direction: column; gap: 3px; }
+}
