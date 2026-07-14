@@ -225,7 +225,11 @@ def _copy_member(archive: zipfile.ZipFile, target: zipfile.ZipFile, info: zipfil
         raise ValueError(f"DOCX 成员长度不一致：{info.filename}")
 
 
-def _is_hidden_or_deleted(node: ET._Element, paragraph: ET._Element) -> bool:
+def _property_on(node: ET._Element) -> bool:
+    return node.get(f"{{{W}}}val", "true").lower() not in {"0", "false", "off", "no"}
+
+
+def _is_hidden_or_deleted(node: ET._Element, paragraph: ET._Element, *, ignore_alternate: bool = False) -> bool:
     current = node.getparent()
     while current is not None and current is not paragraph:
         name = _lname(current.tag)
@@ -235,9 +239,10 @@ def _is_hidden_or_deleted(node: ET._Element, paragraph: ET._Element) -> bool:
             rpr = next((child for child in current if _lname(child.tag) == "rPr"), None)
             if rpr is not None:
                 for child in rpr:
-                    if _lname(child.tag) in {"vanish", "webHidden"} and child.get(f"{{{W}}}val", "true").lower() not in {"0", "false", "off", "no"}:
+                    if _lname(child.tag) in {"vanish", "webHidden"} and _property_on(child):
                         return True
         current = current.getparent()
+    if ignore_alternate: return False
     for branch in node.iterancestors():
         if _lname(branch.tag) not in {"Choice", "Fallback"}: continue
         alternate = branch.getparent()
@@ -264,7 +269,7 @@ def _visible_reference(node: ET._Element) -> bool:
             return False
         if _lname(parent.tag) == "r":
             rpr = next((child for child in parent if _lname(child.tag) == "rPr"), None)
-            if rpr is not None and any(_lname(child.tag) in {"vanish", "webHidden"} for child in rpr):
+            if rpr is not None and any(_lname(child.tag) in {"vanish", "webHidden"} and _property_on(child) for child in rpr):
                 return False
         if _lname(parent.tag) in {"Choice", "Fallback"}:
             alternate = parent.getparent()
@@ -284,7 +289,7 @@ def _nearest_paragraph(node: ET._Element) -> ET._Element | None:
     return None
 
 
-def _text_nodes(paragraph: ET._Element) -> tuple[ET._Element, ...]:
+def _text_nodes(paragraph: ET._Element, *, ignore_alternate: bool = False) -> tuple[ET._Element, ...]:
     result: list[ET._Element] = []
     field_depth = 0
     field_result = False
@@ -297,7 +302,7 @@ def _text_nodes(paragraph: ET._Element) -> tuple[ET._Element, ...]:
             if kind == "begin": field_depth += 1; field_result = False
             elif kind == "separate" and field_depth: field_result = True
             elif kind == "end" and field_depth: field_depth -= 1; field_result = False
-        elif name == "t" and not field_depth and not field_result and not _is_hidden_or_deleted(node, paragraph) and not _is_bound_sdt(node, paragraph):
+        elif name == "t" and not field_depth and not field_result and not _is_hidden_or_deleted(node, paragraph, ignore_alternate=ignore_alternate) and not _is_bound_sdt(node, paragraph):
             result.append(node)
     return tuple(result)
 
@@ -324,14 +329,14 @@ def _is_translatable(text: str) -> bool:
     return True
 
 
-def _paragraph_segments(paragraph: ET._Element) -> tuple[tuple[ET._Element, ...], ...]:
+def _paragraph_segments(paragraph: ET._Element, *, ignore_alternate: bool = False) -> tuple[tuple[ET._Element, ...], ...]:
     groups: list[list[ET._Element]] = []
     last_owner: object = object()
     ordered = list(paragraph.iter())
     positions = {id(node): index for index, node in enumerate(ordered)}
     previous: ET._Element | None = None
     boundaries = {"tab", "br", "cr", "drawing", "pict", "object", "sym", "fldChar", "instrText"}
-    for node in _text_nodes(paragraph):
+    for node in _text_nodes(paragraph, ignore_alternate=ignore_alternate):
         owner: object = "normal"
         for parent in node.iterancestors():
             if parent is paragraph: break
@@ -343,11 +348,14 @@ def _paragraph_segments(paragraph: ET._Element) -> tuple[tuple[ET._Element, ...]
             structural = {"r", "rPr", "pPr", "hyperlink", "ins", "moveTo", "sdt", "sdtContent", "t"}
             # Word extensions add new marker elements regularly. Anything that
             # is not a known transparent text container is a semantic boundary.
+            def property_node(value: ET._Element) -> bool:
+                return any(_lname(parent.tag).endswith("Pr") for parent in (value, *value.iterancestors()) if parent is not paragraph)
             separated = any(
+                not property_node(value) and (
                 _lname(value.tag) in boundaries
                 or _lname(value.tag) not in structural
                 or (_lname(value.tag) == "t" and _is_bound_sdt(value, paragraph))
-                for value in between
+                ) for value in between
             )
         if owner is not last_owner or separated:
             groups.append([]); last_owner = owner
@@ -356,12 +364,16 @@ def _paragraph_segments(paragraph: ET._Element) -> tuple[tuple[ET._Element, ...]
     return tuple(tuple(group) for group in groups)
 
 
+def _paragraph_allowed(paragraph: ET._Element, allowed_note_ids: set[str] | None) -> bool:
+    if allowed_note_ids is None: return True
+    note = next((parent for parent in paragraph.iterancestors() if _lname(parent.tag) in {"footnote", "endnote"}), None)
+    return note is not None and note.get(f"{{{W}}}id", "") in allowed_note_ids
+
+
 def _story_items(part: str, root: ET._Element, allowed_note_ids: set[str] | None = None) -> tuple[DocxTextItem, ...]:
     raw: list[tuple[int, int, str, bool, int]] = []
     for index, paragraph in enumerate(root.iter(f"{{{W}}}p")):
-        if allowed_note_ids is not None:
-            note = next((parent for parent in paragraph.iterancestors() if _lname(parent.tag) in {"footnote", "endnote"}), None)
-            if note is None or note.get(f"{{{W}}}id", "") not in allowed_note_ids: continue
+        if not _paragraph_allowed(paragraph, allowed_note_ids): continue
         for segment, nodes in enumerate(_paragraph_segments(paragraph)):
             text = "".join(node.text or "" for node in nodes)
             if _is_translatable(text):
@@ -516,6 +528,7 @@ def scan_docx(path: str | os.PathLike[str], *, cancelled: CancelledCb | None = N
             item_paragraph_keys = {(item.part, item.paragraph_index) for item in items}
             for paragraph_index, paragraph in enumerate(root.iter(f"{{{W}}}p")):
                 _cancelled(cancelled)
+                if not _paragraph_allowed(paragraph, note_ids): continue
                 visible = [node for node in paragraph.iter(f"{{{W}}}t") if _nearest_paragraph(node) is paragraph and not _is_hidden_or_deleted(node, paragraph)]
                 if not visible: continue
                 total_visible += 1
@@ -541,14 +554,29 @@ def _serialize(root: ET._Element) -> bytes:
 def _sync_alternate_equivalent(node: ET._Element, source: str, value: str) -> None:
     branch = next((parent for parent in node.iterancestors() if _lname(parent.tag) in {"Choice", "Fallback"}), None)
     if branch is None or branch.getparent() is None or _lname(branch.getparent().tag) != "AlternateContent": return
+    active_paragraph = _nearest_paragraph(node)
+    if active_paragraph is None: return
+    branch_paragraphs = list(branch.iter(f"{{{W}}}p"))
+    try:
+        paragraph_ordinal = branch_paragraphs.index(active_paragraph)
+        segment_ordinal = next(
+            index for index, group in enumerate(_paragraph_segments(active_paragraph, ignore_alternate=True))
+            if node in group
+        )
+    except (ValueError, StopIteration):
+        return
     for sibling in branch.getparent():
         if sibling is branch: continue
-        nodes = list(sibling.iter(f"{{{W}}}t"))
-        if nodes and "".join(item.text or "" for item in nodes) == source:
-            nodes[0].text = value
-            if value[:1].isspace() or value[-1:].isspace(): nodes[0].set(XML_SPACE, "preserve")
-            else: nodes[0].attrib.pop(XML_SPACE, None)
-            for extra in nodes[1:]: extra.text = None; extra.attrib.pop(XML_SPACE, None)
+        paragraphs = list(sibling.iter(f"{{{W}}}p"))
+        if paragraph_ordinal >= len(paragraphs): continue
+        segments = _paragraph_segments(paragraphs[paragraph_ordinal], ignore_alternate=True)
+        if segment_ordinal >= len(segments): continue
+        nodes = segments[segment_ordinal]
+        if "".join(item.text or "" for item in nodes) != source: continue
+        nodes[0].text = value
+        if value[:1].isspace() or value[-1:].isspace(): nodes[0].set(XML_SPACE, "preserve")
+        else: nodes[0].attrib.pop(XML_SPACE, None)
+        for extra in nodes[1:]: extra.text = None; extra.attrib.pop(XML_SPACE, None)
 
 
 def patch_docx(source: str | os.PathLike[str], output: str | os.PathLike[str], translations: Mapping[str, str], *, scan: DocxScan | None = None, cancelled: CancelledCb | None = None) -> DocxSnapshot:

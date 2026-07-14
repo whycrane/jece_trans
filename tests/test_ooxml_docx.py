@@ -77,6 +77,7 @@ def test_scan_includes_textboxes_headers_footers_and_tables(layout_docx: Path):
     assert any(item.in_textbox and item.text == "Flow Measurement Notes" for item in scan.items)
     assert sum(item.text == "Flow Measurement Notes" for item in scan.items) == 1
     assert any("Design Pressure" in item.text for item in scan.items)
+    assert sum(item.text == "D/P Differential Pressure" for item in scan.items) == 1
     assert all(item.text != "DCS" for item in scan.items)
     assert {"DESIGN PRESSURE", "SERVICE"} <= {item.text for item in scan.items}
     assert not {"FC-101", "D/P"} & {item.text for item in scan.items}
@@ -140,6 +141,7 @@ def test_scan_notes_and_skips_fields_hidden_and_deleted(layout_docx: Path, tmp_p
     deleted = ET.Element(f"{{{W}}}p"); deletion = ET.SubElement(deleted, f"{{{W}}}del"); run = ET.SubElement(deletion, f"{{{W}}}r"); ET.SubElement(run, f"{{{W}}}t").text = "Deleted English"
     for paragraph in (field, hidden, deleted): body.insert(len(body) - 1, paragraph)
     refs = ET.Element(f"{{{W}}}p"); ref_run = ET.SubElement(refs, f"{{{W}}}r")
+    ref_pr = ET.SubElement(ref_run, f"{{{W}}}rPr"); ET.SubElement(ref_pr, f"{{{W}}}vanish").set(f"{{{W}}}val", "false")
     ET.SubElement(ref_run, f"{{{W}}}footnoteReference").set(f"{{{W}}}id", "1")
     ET.SubElement(ref_run, f"{{{W}}}endnoteReference").set(f"{{{W}}}id", "1")
     body.insert(len(body) - 1, refs)
