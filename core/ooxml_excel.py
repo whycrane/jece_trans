@@ -9,6 +9,7 @@ unchanged.
 from __future__ import annotations
 
 import copy
+import hashlib
 import os
 import posixpath
 import re
@@ -43,7 +44,7 @@ class ExcelTextItem:
 class WorkbookSnapshot:
     sheet_order: tuple[str, ...]
     sheet_states: tuple[tuple[str, str], ...]
-    formulas: tuple[tuple[str, str, str], ...]
+    formulas: tuple[tuple[str, str, tuple[object, ...]], ...]
     formula_values: tuple[tuple[str, str, str | None], ...]
     nontext_values: tuple[tuple[str, str, str, str], ...]
     merge_ranges: tuple[tuple[str, tuple[str, ...]], ...]
@@ -53,6 +54,10 @@ class WorkbookSnapshot:
     print_settings: tuple[tuple[str, tuple[object, ...]], ...]
     drawing_parts: tuple[str, ...]
     media_parts: tuple[str, ...]
+    drawing_part_digests: tuple[tuple[str, str], ...]
+    media_part_digests: tuple[tuple[str, str], ...]
+    drawing_relationship_digests: tuple[tuple[str, str], ...]
+    worksheet_relationship_digests: tuple[tuple[str, str], ...]
 
     @property
     def sheets(self) -> tuple[str, ...]:
@@ -92,7 +97,8 @@ class _CellText:
 
     @property
     def item_id(self) -> str:
-        return f"{_escape_sheet_name(self.sheet_name)}!{self.cell_ref}"
+        reference = f"shared={self.shared_id}" if self.shared_id is not None else "inline"
+        return f"{_escape_sheet_name(self.sheet_name)}!{self.cell_ref}#{reference}"
 
 
 @dataclass
@@ -447,8 +453,22 @@ def _freeze_element(element: ET.Element) -> tuple[object, ...]:
     )
 
 
+def _freeze_xml_element(element: ET.Element) -> tuple[object, ...]:
+    """Capture a complete element without discarding namespaced attributes."""
+    return (
+        element.tag,
+        tuple(sorted(element.attrib.items())),
+        element.text or "",
+        tuple(_freeze_xml_element(child) for child in element),
+    )
+
+
+def _part_digests(package: _Package, names: tuple[str, ...]) -> tuple[tuple[str, str], ...]:
+    return tuple((name, hashlib.sha256(package.data[name]).hexdigest()) for name in names)
+
+
 def _snapshot(package: _Package) -> WorkbookSnapshot:
-    formulas: list[tuple[str, str, str]] = []
+    formulas: list[tuple[str, str, tuple[object, ...]]] = []
     formula_values: list[tuple[str, str, str | None]] = []
     nontext: list[tuple[str, str, str, str]] = []
     merges: list[tuple[str, tuple[str, ...]]] = []
@@ -465,7 +485,7 @@ def _snapshot(package: _Package) -> WorkbookSnapshot:
             value = _first_child(cell, "v")
             raw = value.text if value is not None else None
             if formula is not None:
-                formulas.append((sheet_name, ref, formula.text or ""))
+                formulas.append((sheet_name, ref, _freeze_xml_element(formula)))
                 formula_values.append((sheet_name, ref, raw))
             elif cell.attrib.get("t", "") not in {"s", "inlineStr", "str"} and raw is not None:
                 nontext.append((sheet_name, ref, cell.attrib.get("t", "n"), raw))
@@ -480,14 +500,20 @@ def _snapshot(package: _Package) -> WorkbookSnapshot:
     for node in _descendants(package.workbook_root, "definedName"):
         attrs = tuple(sorted((key, value) for key, value in node.attrib.items()))
         defined_names.append(attrs + (("#text", node.text or ""),))
+    drawing_parts = tuple(sorted(name for name in package.data if name.startswith("xl/drawings/") and "/_rels/" not in name))
+    media_parts = tuple(sorted(name for name in package.data if name.startswith("xl/media/") and not name.endswith("/")))
+    drawing_rels = tuple(sorted(name for name in package.data if name.startswith("xl/drawings/_rels/") and not name.endswith("/")))
+    worksheet_rels_parts = tuple(
+        sorted(_rels_part(part) for _, _, part in package.sheets if _rels_part(part) in package.data)
+    )
     return WorkbookSnapshot(
         tuple(name for name, _, _ in package.sheets),
         tuple((name, state) for name, state, _ in package.sheets),
         tuple(formulas), tuple(formula_values), tuple(nontext), tuple(merges),
         _relationships(package.workbook_rels_root), tuple(worksheet_rels), tuple(defined_names),
-        tuple(print_settings),
-        tuple(sorted(name for name in package.data if name.startswith("xl/drawings/") and not "/_rels/" in name)),
-        tuple(sorted(name for name in package.data if name.startswith("xl/media/") and not name.endswith("/"))),
+        tuple(print_settings), drawing_parts, media_parts,
+        _part_digests(package, drawing_parts), _part_digests(package, media_parts),
+        _part_digests(package, drawing_rels), _part_digests(package, worksheet_rels_parts),
     )
 
 
@@ -537,9 +563,17 @@ def patch_workbook(
     known = {cell.item_id: cell for cell in cells}
     if any(not isinstance(item_id, str) for item_id in translations):
         raise ValueError("译文单元格 ID 必须是字符串")
-    unknown = sorted(set(translations) - set(known))
-    if unknown:
-        raise ValueError("译文包含未知单元格 ID：" + "、".join(unknown))
+    provided_ids = set(translations)
+    known_ids = set(known)
+    unknown = sorted(provided_ids - known_ids)
+    missing = sorted(known_ids - provided_ids)
+    if unknown or missing:
+        details = []
+        if missing:
+            details.append("缺少：" + "、".join(missing))
+        if unknown:
+            details.append("未知：" + "、".join(unknown))
+        raise ValueError("译文 ID 集与当前工作簿扫描结果不一致（" + "；".join(details) + "）")
     for item_id, value in translations.items():
         if not isinstance(value, str):
             raise ValueError(f"单元格 {item_id} 的译文必须是字符串")
@@ -604,9 +638,8 @@ def patch_workbook(
                 pass
         raise
 
-    translated_ids = tuple(cell.item_id for cell in cells if cell.item_id in translations)
-    missing_ids = tuple(cell.item_id for cell in cells if cell.item_id not in translations)
-    return PatchResult(translated_ids, missing_ids)
+    translated_ids = tuple(cell.item_id for cell in cells)
+    return PatchResult(translated_ids, ())
 
 
 __all__ = [
