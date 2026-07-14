@@ -27,6 +27,7 @@ from core.ooxml_docx import DocxTextItem, patch_docx, scan_docx
 STAGES = ("解析文档", "识别专业场景", "规划术语", "翻译", "一致性复核", "生成文件", "版式检查")
 ProgressCb = Callable[[str, int, int], None]
 CancelledCb = Callable[[], bool]
+PACKAGE_CANCEL_POLL_SECONDS = 0.25
 _MAX_BATCH = 50
 _MAX_REPORT_IDS = 2_000
 _TERM_CONFIDENCE = 0.85
@@ -47,19 +48,40 @@ def _cancel(callback: CancelledCb) -> None:
 async def _package_io(function: Any, *args: Any, business_cancelled: CancelledCb | None = None, **kwargs: Any) -> Any:
     """Run blocking OPC work off-loop and never leave a writer behind."""
     stop = threading.Event()
-    combined = lambda: stop.is_set() or bool(business_cancelled and business_cancelled())
-    task = asyncio.create_task(asyncio.to_thread(function, *args, cancelled=combined, **kwargs))
+    task = asyncio.create_task(asyncio.to_thread(function, *args, cancelled=stop.is_set, **kwargs))
+
+    async def monitor() -> None:
+        while not task.done():
+            if business_cancelled and await asyncio.to_thread(business_cancelled):
+                stop.set(); return
+            await asyncio.sleep(PACKAGE_CANCEL_POLL_SECONDS)
+
+    monitor_task = asyncio.create_task(monitor()) if business_cancelled else None
     try:
-        return await asyncio.shield(task)
+        result = await asyncio.shield(task)
+        if stop.is_set(): raise asyncio.CancelledError("DOCX 包处理已取消")
+        return result
     except InterruptedError:
         raise asyncio.CancelledError("DOCX 包处理已取消")
     except asyncio.CancelledError:
         # The package functions publish only after validation. Awaiting the
         # worker prevents staging cleanup racing a still-running thread.
         stop.set()
-        try: await asyncio.shield(task)
+        async def finish_thread() -> Any:
+            return await asyncio.shield(task)
+        cleanup = asyncio.create_task(finish_thread())
+        while not cleanup.done():
+            try: await asyncio.shield(cleanup)
+            except asyncio.CancelledError:
+                current = asyncio.current_task()
+                if current is not None and hasattr(current, "uncancel"): current.uncancel()
+        try: cleanup.result()
         except InterruptedError: pass
         raise
+    finally:
+        if monitor_task:
+            monitor_task.cancel()
+            await asyncio.gather(monitor_task, return_exceptions=True)
 
 
 def _business_id(item: DocxTextItem) -> str:

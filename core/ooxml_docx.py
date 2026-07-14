@@ -257,6 +257,24 @@ def _is_bound_sdt(node: ET._Element, paragraph: ET._Element) -> bool:
     return False
 
 
+def _visible_reference(node: ET._Element) -> bool:
+    paragraph = _nearest_paragraph(node)
+    for parent in node.iterancestors():
+        if _lname(parent.tag) in {"del", "moveFrom", "sectPrChange", "fldSimple"}:
+            return False
+        if _lname(parent.tag) == "r":
+            rpr = next((child for child in parent if _lname(child.tag) == "rPr"), None)
+            if rpr is not None and any(_lname(child.tag) in {"vanish", "webHidden"} for child in rpr):
+                return False
+        if _lname(parent.tag) in {"Choice", "Fallback"}:
+            alternate = parent.getparent()
+            if alternate is not None and _lname(alternate.tag) == "AlternateContent":
+                choices = [child for child in alternate if _lname(child.tag) == "Choice"]
+                selected = choices[0] if choices else next((child for child in alternate if _lname(child.tag) == "Fallback"), None)
+                if parent is not selected: return False
+    return not _is_bound_sdt(node, paragraph if paragraph is not None else node)
+
+
 def _nearest_paragraph(node: ET._Element) -> ET._Element | None:
     current = node.getparent()
     while current is not None:
@@ -322,7 +340,15 @@ def _paragraph_segments(paragraph: ET._Element) -> tuple[tuple[ET._Element, ...]
         separated = False
         if previous is not None:
             between = ordered[positions[id(previous)] + 1:positions[id(node)]]
-            separated = any(_lname(value.tag) in boundaries or (_lname(value.tag) == "t" and _is_bound_sdt(value, paragraph)) for value in between)
+            structural = {"r", "rPr", "pPr", "hyperlink", "ins", "moveTo", "sdt", "sdtContent", "t"}
+            # Word extensions add new marker elements regularly. Anything that
+            # is not a known transparent text container is a semantic boundary.
+            separated = any(
+                _lname(value.tag) in boundaries
+                or _lname(value.tag) not in structural
+                or (_lname(value.tag) == "t" and _is_bound_sdt(value, paragraph))
+                for value in between
+            )
         if owner is not last_owner or separated:
             groups.append([]); last_owner = owner
         groups[-1].append(node)
@@ -463,9 +489,10 @@ def scan_docx(path: str | os.PathLike[str], *, cancelled: CancelledCb | None = N
         story_rel_ids = {
             node.get(f"{{{R}}}id") for node in document_root.iter()
             if _lname(node.tag) in {"headerReference", "footerReference"}
+            and _visible_reference(node)
         }
-        footnote_ids = {node.get(f"{{{W}}}id", "") for node in document_root.iter(f"{{{W}}}footnoteReference")}
-        endnote_ids = {node.get(f"{{{W}}}id", "") for node in document_root.iter(f"{{{W}}}endnoteReference")}
+        footnote_ids = {node.get(f"{{{W}}}id", "") for node in document_root.iter(f"{{{W}}}footnoteReference") if _visible_reference(node)}
+        endnote_ids = {node.get(f"{{{W}}}id", "") for node in document_root.iter(f"{{{W}}}endnoteReference") if _visible_reference(node)}
         document_rels = relationship_roots.get("word/_rels/document.xml.rels")
         if document_rels is not None:
             for rel in document_rels:

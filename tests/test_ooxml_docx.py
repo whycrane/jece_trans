@@ -391,3 +391,25 @@ def test_hyperlink_is_a_separate_segment_and_keeps_relationship(layout_docx: Pat
         link = root.find(f".//{{{W}}}hyperlink")
         assert "".join(node.text or "" for node in link.iter(f"{{{W}}}t")) == "项目链接"
         assert link.get("{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id") == "rLink"
+
+
+def test_reference_marker_flushes_segments_and_stays_in_place(layout_docx: Path, tmp_path: Path):
+    path = tmp_path / "marker.docx"
+    with zipfile.ZipFile(layout_docx) as source, zipfile.ZipFile(path, "w") as target:
+        for info in source.infolist():
+            data = source.read(info)
+            if info.filename == "word/document.xml":
+                root = ET.fromstring(data); paragraph = root.find(f".//{{{W}}}body/{{{W}}}p")
+                for child in list(paragraph): paragraph.remove(child)
+                run = ET.SubElement(paragraph, f"{{{W}}}r"); ET.SubElement(run, f"{{{W}}}t").text = "Before"
+                run = ET.SubElement(paragraph, f"{{{W}}}r"); ET.SubElement(run, f"{{{W}}}footnoteReference").set(f"{{{W}}}id", "9")
+                run = ET.SubElement(paragraph, f"{{{W}}}r"); ET.SubElement(run, f"{{{W}}}t").text = "After"
+                data = ET.tostring(root, xml_declaration=True, encoding="UTF-8")
+            target.writestr(info, data)
+    scan = scan_docx(path); segments = [item for item in scan.items if item.part == "word/document.xml" and item.paragraph_index == 0]
+    assert [item.text for item in segments] == ["Before", "After"]
+    output = tmp_path / "marker-zh.docx"; values = {item.id: item.text for item in scan.items}
+    values[segments[0].id] = "之前"; values[segments[1].id] = "之后"; patch_docx(path, output, values)
+    with zipfile.ZipFile(output) as archive:
+        paragraph = ET.fromstring(archive.read("word/document.xml")).find(f".//{{{W}}}body/{{{W}}}p")
+        assert [child[0].tag.rsplit("}", 1)[-1] if len(child) else "" for child in paragraph] == ["t", "footnoteReference", "t"]
