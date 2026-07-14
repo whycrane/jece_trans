@@ -17,6 +17,7 @@ from core.engineering_context import DomainProfile, TaskTerm, TaskTermPlan
 from core.engineering_excel_translator import (
     DefaultEngineeringServices, _TermMatcher, _normalise_phrase,
     async_render_smoke_check, safe_term_observation,
+    select_matching_engineering_terms,
 )
 from core.engineering_protection import protect_engineering_text, restore_engineering_text, validate_placeholders
 from core.ooxml_docx import DocxTextItem, patch_docx, scan_docx
@@ -202,7 +203,10 @@ async def translate_layout_docx(
     for source, target in locked.items():
         planned[source.casefold()] = TaskTerm(source.strip(), target.strip(), "locked", 1.0, protected=True)
     plan = TaskTermPlan(tuple(planned.values()), plan.conflicts)
-    matcher = _TermMatcher(tuple(plan.terms[:500]))
+    selected_terms = select_matching_engineering_terms(
+        plan, (protect_engineering_text(item.text).text for item in items)
+    )
+    matcher = _TermMatcher(selected_terms)
     hit_index = {item.id: matcher.find(item.text) for item in items}
     progress(STAGES[2], 1, 1)
     _cancel(cancelled)

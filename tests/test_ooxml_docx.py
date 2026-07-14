@@ -33,6 +33,7 @@ def layout_docx(tmp_path: Path) -> Path:
     doc.add_paragraph("DESIGN PRESSURE")
     doc.add_paragraph("SERVICE")
     doc.add_paragraph("PIPING")
+    doc.add_paragraph("Critical Service")
     doc.add_paragraph("FC-101")
     doc.add_paragraph("D/P")
     doc.add_paragraph("PAGE ").add_run().add_break()
@@ -311,3 +312,28 @@ def test_shared_term_memory_gate_rejects_context_and_protected_content():
         TaskTerm("one two three four five six seven eight nine", "长术语", "other", 0.99),
         full_values=set(), context_values=set(), conflict_keys=set(), used=True,
     )
+
+
+def test_locked_term_survives_five_hundred_irrelevant_model_terms(layout_docx: Path, tmp_path: Path):
+    class Crowded(FakeServices):
+        def __init__(self): self.prompt_terms = []
+        def locked_terms(self): return {"Critical Service": "关键服务"}
+        async def plan_terms(self, *_args):
+            return TaskTermPlan(tuple(
+                TaskTerm(f"Unrelated Term {index}", f"无关{index}", "other", 0.9)
+                for index in range(500)
+            ), {})
+        async def translate_batch(self, items, **kwargs):
+            self.prompt_terms.extend(kwargs["terms"])
+            return {key: value.replace("Critical Service", "关键服务") for key, value in items.items()}
+
+    services = Crowded()
+    result = asyncio.run(translate_layout_docx(
+        layout_docx, tmp_path / "locked.docx", services=services,
+        soffice="missing", batch_size=50,
+    ))
+    assert any(term.protected and term.source == "Critical Service" for term in services.prompt_terms)
+    assert result.report["failed_paragraphs"] == 0
+    with zipfile.ZipFile(result.output_path) as archive:
+        text = " ".join(node.text or "" for node in ET.fromstring(archive.read("word/document.xml")).iter(f"{{{W}}}t"))
+    assert "关键服务" in text and "Critical Service" not in text

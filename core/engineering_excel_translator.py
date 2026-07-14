@@ -466,6 +466,45 @@ def _select_active_terms(plan: TaskTermPlan) -> tuple[TaskTerm, ...]:
     return tuple(ranked[:_MAX_TASK_TERMS])
 
 
+def select_matching_engineering_terms(
+    plan: TaskTermPlan,
+    texts: Iterable[str],
+    *,
+    limit: int = _MAX_TASK_TERMS,
+    protected_limit: int = _MAX_LOCKED_TERMS,
+) -> tuple[TaskTerm, ...]:
+    """Boundary-match and rank terms without ever displacing locked terms."""
+    values = tuple(str(text) for text in texts)
+    protected = tuple(term for term in plan.terms if term.protected)
+    ordinary = tuple(term for term in plan.terms if not term.protected)
+
+    def matched(terms: tuple[TaskTerm, ...]) -> set[TaskTerm]:
+        if not terms:
+            return set()
+        matcher = _TermMatcher(terms)
+        return {term for text in values for term in matcher.find(text)}
+
+    protected_hits = matched(protected)
+    if len(protected_hits) > protected_limit:
+        raise ValueError(f"当前文件实际命中锁定术语超过 {protected_limit} 条，无法安全翻译")
+    if len(protected_hits) > limit:
+        raise ValueError(f"当前文件实际命中锁定术语超过术语批次上限 {limit} 条")
+    ordinary_hits = matched(ordinary)
+    conflicts = {source.casefold() for source in plan.conflicts}
+    ranked_protected = sorted(
+        protected_hits,
+        key=lambda term: (-term.confidence, -len(term.source), _normalise_phrase(term.source)),
+    )
+    ranked_ordinary = sorted(
+        ordinary_hits,
+        key=lambda term: (
+            term.ambiguous or term.source.casefold() in conflicts,
+            -term.confidence, -len(term.source), _normalise_phrase(term.source),
+        ),
+    )
+    return tuple((ranked_protected + ranked_ordinary)[:limit])
+
+
 class _TermMatcher:
     """One Unicode tokenization plus a bounded trie walk per text."""
 
@@ -1222,7 +1261,9 @@ async def translate_engineering_excel(
     plan = await services.plan_terms(texts, profile, locked, memories)
     if not isinstance(plan, TaskTermPlan):
         raise ValueError("术语规划服务必须返回 TaskTermPlan")
-    active_terms = _select_active_terms(plan)
+    active_terms = select_matching_engineering_terms(
+        plan, (protected.text for protected in protected_texts.values())
+    )
     matcher = _TermMatcher(active_terms)
     hit_index = matcher.index(items, protected_texts)
     _progress(progress, STAGES[2], 1, 1)
@@ -1351,5 +1392,6 @@ __all__ = [
     "async_render_smoke_check",
     "render_smoke_check",
     "safe_term_observation",
+    "select_matching_engineering_terms",
     "translate_engineering_excel",
 ]
