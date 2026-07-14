@@ -80,6 +80,16 @@ def test_reobserving_alternative_increments_usage_not_its_conflicts(db_session):
     assert [row.target for row in lookup_terms(db_session, ["drum"], "process")] == ["汽包", "罐"]
 
 
+def test_observing_conflict_refreshes_preloaded_alternative(db_session):
+    first = _observe(db_session, "drum", "罐", confidence=0.7)
+    assert lookup_terms(db_session, ["drum"], "process")[0] is first
+
+    _observe(db_session, "DRUM", "汽包", confidence=0.7)
+    candidates = lookup_terms(db_session, ["drum"], "process")
+
+    assert next(row for row in candidates if row.target == "罐").conflict_count == 1
+
+
 def test_batch_returns_final_conflict_state_with_nonexpiring_session(db_session):
     rows = observe_terms(
         db_session,

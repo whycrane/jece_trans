@@ -216,6 +216,8 @@ def observe_terms(
     del model_fingerprint
     discipline = _bounded_text(discipline, "discipline", MAX_DISCIPLINE_LENGTH)
     validated = [_validated_observation(item) for item in observations]
+    if len(validated) > MAX_LOOKUP_TERMS:
+        raise ValueError(f"一次最多记录 {MAX_LOOKUP_TERMS} 个术语")
     bind = db.get_bind()
     dialect_name = bind.dialect.name
     if dialect_name not in {"postgresql", "sqlite"}:
@@ -232,7 +234,7 @@ def observe_terms(
             (item["source_key"] for item in validated),
         )
     db.flush()
-    results: list[TermMemory] = []
+    matching_ids: list[str] = []
     for item in validated:
         timestamp = utcnow()
         values = {
@@ -257,20 +259,22 @@ def observe_terms(
             conflict_count=TermMemory.conflict_count + 1,
             updated_at=timestamp,
         ).execution_options(synchronize_session=False))
-        matching = db.scalar(select(TermMemory).where(
-            TermMemory.id == matching_id
-        ).execution_options(populate_existing=True))
-        if matching is None:  # Defensive: RETURNING must identify the upserted row.
-            raise RuntimeError("术语记忆写入后无法读取")
-        results.append(matching)
-    if results:
-        # Core UPDATEs bypass the identity map. Refresh every returned identity only
-        # after the whole batch so early A rows reflect later B contradictions.
-        result_ids = {item.id for item in results}
-        list(db.scalars(select(TermMemory).where(
-            TermMemory.id.in_(result_ids)
-        ).execution_options(populate_existing=True)))
-    return results
+        matching_ids.append(matching_id)
+    if not matching_ids:
+        return []
+
+    # Core UPDATEs bypass the identity map. Refresh every candidate for each
+    # affected source so preloaded alternatives also reflect contradictions.
+    affected_keys = {item["source_key"] for item in validated}
+    refreshed = list(db.scalars(select(TermMemory).where(
+        TermMemory.discipline == discipline,
+        TermMemory.source_key.in_(affected_keys),
+    ).execution_options(populate_existing=True)))
+    refreshed_by_id = {item.id: item for item in refreshed}
+    try:
+        return [refreshed_by_id[matching_id] for matching_id in matching_ids]
+    except KeyError as exc:  # Defensive: RETURNING must identify persisted rows.
+        raise RuntimeError("术语记忆写入后无法读取") from exc
 
 
 def list_terms(
