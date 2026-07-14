@@ -7,9 +7,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import shutil
 import tempfile
-import time
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -34,7 +32,6 @@ from auth import current_admin, current_user
 from database import get_db, init_db
 from document_api import router as document_router
 from engineering_excel_api import (
-    active_engineering_file_names,
     cleanup_expired_engineering_excel,
     router as engineering_excel_router,
 )
@@ -74,34 +71,13 @@ def _spawn(coro, job_id: str | None = None) -> None:
         task.add_done_callback(lambda _t, jid=job_id: _tasks.pop(jid, None))
 
 
-# 定期清理过期的上传/产出，防止磁盘无限增长
+# Database-driven cleanup only.  Persistent document/task storage must never be
+# swept by directory mtime because an old file can still be actively referenced.
 def _clean_old() -> None:
-    cutoff = time.time() - settings.clean_retention_hours * 3600
     try:
-        cleanup_expired_engineering_excel()
-        protected_uploads, protected_outputs = active_engineering_file_names()
+        cleanup_expired_engineering_excel(reason="scheduled")
     except Exception as err:
         logging.getLogger("uvicorn.error").warning("工程 Excel 清理失败：%s", err)
-        # Fail closed: if task state is unavailable, do not let the legacy mtime
-        # cleaner race a persistent engineering worker.
-        protected_uploads, protected_outputs = None, None
-    for base in (UPLOAD_DIR, OUTPUT_DIR):
-        if protected_uploads is None:
-            continue
-        for p in base.iterdir():
-            try:
-                if base == UPLOAD_DIR and p.name in protected_uploads:
-                    continue
-                if base == OUTPUT_DIR and p.name in protected_outputs:
-                    continue
-                if p.stat().st_mtime >= cutoff:
-                    continue
-                if p.is_dir():
-                    shutil.rmtree(p, ignore_errors=True)
-                else:
-                    p.unlink()
-            except OSError:
-                pass
     try:
         from database import SessionLocal
         from document_store import purge_expired_content

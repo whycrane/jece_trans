@@ -257,24 +257,65 @@ async def cancel_engineering_excel(
     return public_task(task)
 
 
-def _remove_task_files(task: TaskRecord) -> None:
-    result = task.result or {}
-    upload = result.get("upload_path")
-    if upload:
-        try:
-            _controlled_path(upload, UPLOAD_DIR).unlink(missing_ok=True)
-        except HTTPException:
-            pass
-    root = _task_output_root(task.id)
-    resolved = root.resolve(strict=False)
+def _stored_path(value: Any) -> Path | None:
+    if not isinstance(value, str) or not value:
+        return None
+    return DATA_DIR / value
+
+
+def _has_symlink(path: Path) -> bool:
+    current = DATA_DIR
     try:
-        resolved.relative_to(OUTPUT_DIR.resolve())
+        parts = path.relative_to(DATA_DIR).parts
     except ValueError:
-        return
+        return True
+    for part in parts:
+        current = current / part
+        if current.is_symlink():
+            return True
+    return False
+
+
+def _remove_task_files(task: TaskRecord) -> tuple[str, ...]:
+    """Delete only paths derived from this task ID, never stored arbitrary paths."""
+    result = task.result or {}
+    mismatches: list[str] = []
+    upload = _stored_path(result.get("upload_path"))
+    expected_upload = UPLOAD_DIR / f"{task.id}.xlsx"
+    if upload is not None:
+        if (
+            upload.resolve(strict=False) == expected_upload.resolve(strict=False)
+            and not _has_symlink(upload)
+        ):
+            expected_upload.unlink(missing_ok=True)
+        else:
+            mismatches.append("upload_path")
+
+    root = _task_output_root(task.id)
+    if root.is_symlink():
+        mismatches.append("output_root")
+    for key in ("output_path", "report_path", "render_check_path"):
+        stored = _stored_path(result.get(key))
+        if stored is None:
+            continue
+        try:
+            stored.resolve(strict=False).relative_to(root.resolve(strict=False))
+        except ValueError:
+            mismatches.append(key)
     if root.is_symlink():
         root.unlink(missing_ok=True)
     elif root.is_dir():
         shutil.rmtree(root)
+    return tuple(mismatches)
+
+
+def _audit_path_mismatches(db: Session, task: TaskRecord, fields: tuple[str, ...], actor_id: str | None) -> None:
+    if fields:
+        db.add(AuditEvent(
+            actor_id=actor_id,
+            action="engineering_excel_path_mismatch",
+            metadata_json={"task_id": task.id, "fields": list(fields)},
+        ))
 
 
 def _cleared_result(task: TaskRecord) -> dict:
@@ -291,7 +332,8 @@ async def delete_engineering_excel(
     task = require_owned_task(db, user, task_id)
     if task.status in {"queued", "running"}:
         raise HTTPException(409, "任务运行中，请先停止并等待任务结束")
-    _remove_task_files(task)
+    mismatches = _remove_task_files(task)
+    _audit_path_mismatches(db, task, mismatches, user.id)
     task.result = _cleared_result(task)
     task.status, task.stage = "deleted", "已删除"
     db.add(AuditEvent(
@@ -301,7 +343,9 @@ async def delete_engineering_excel(
     return {"ok": True}
 
 
-def cleanup_expired_engineering_excel(*, now: datetime | None = None) -> int:
+def cleanup_expired_engineering_excel(
+    *, now: datetime | None = None, actor_id: str | None = None, reason: str = "scheduled",
+) -> int:
     now = now or datetime.now(timezone.utc)
     cutoff = now - timedelta(hours=settings.clean_retention_hours)
     expired = 0
@@ -329,34 +373,33 @@ def cleanup_expired_engineering_excel(*, now: datetime | None = None) -> int:
                     created = created.replace(tzinfo=timezone.utc)
                 if created >= cutoff:
                     continue
-            _remove_task_files(task)
+            mismatches = _remove_task_files(task)
+            _audit_path_mismatches(db, task, mismatches, actor_id)
             task.result = _cleared_result(task)
             task.status, task.stage = "expired", "已过期清理"
             db.add(AuditEvent(
-                actor_id=None, action="engineering_excel_expire",
-                metadata_json={"task_id": task.id},
+                actor_id=actor_id, action="engineering_excel_expire",
+                metadata_json={"task_id": task.id, "reason": reason},
             ))
             expired += 1
     return expired
 
 
 @router.post("/api/admin/engineering-excel/cleanup")
-async def admin_cleanup_engineering_excel(admin: User = Depends(current_admin)):
-    count = await asyncio.to_thread(cleanup_expired_engineering_excel)
+async def admin_cleanup_engineering_excel(
+    admin: User = Depends(current_admin), db: Session = Depends(get_db),
+):
+    count = await asyncio.to_thread(
+        cleanup_expired_engineering_excel, actor_id=admin.id, reason="manual"
+    )
+    db.add(AuditEvent(
+        actor_id=admin.id,
+        action="engineering_excel_cleanup",
+        metadata_json={"expired_count": count, "reason": "manual"},
+    ))
     return {"ok": True, "expired": count, "actor": admin.username}
 
 
-def active_engineering_file_names() -> tuple[set[str], set[str]]:
-    """Paths protected from the legacy mtime cleaner while workers are active."""
-    with SessionLocal() as db:
-        tasks = db.scalars(select(TaskRecord).where(
-            TaskRecord.kind == "engineering_excel",
-            TaskRecord.status.in_(("queued", "running")),
-        )).all()
-        return ({f"{task.id}.xlsx" for task in tasks}, {task.id for task in tasks})
-
-
 __all__ = [
-    "active_engineering_file_names", "cleanup_expired_engineering_excel",
-    "require_owned_task", "router",
+    "cleanup_expired_engineering_excel", "require_owned_task", "router",
 ]

@@ -14,6 +14,8 @@ from sqlalchemy import select
 from sqlalchemy.orm import sessionmaker
 
 import engineering_excel_api as api
+import app as app_module
+import database
 import task_queue
 import worker
 from app import app
@@ -62,6 +64,7 @@ def isolated_paths(tmp_path, monkeypatch, db_session):
     monkeypatch.setattr(api, "SessionLocal", factory)
     monkeypatch.setattr(worker, "SessionLocal", factory)
     monkeypatch.setattr(task_queue, "SessionLocal", factory)
+    monkeypatch.setattr(database, "SessionLocal", factory)
     monkeypatch.setattr(api, "enqueue", lambda *_args: "rq")
     yield SimpleNamespace(data=data, uploads=uploads, outputs=outputs, factory=factory)
     app.dependency_overrides.clear()
@@ -274,4 +277,124 @@ def test_cleanup_expires_only_old_terminal_engineering_tasks(db_session, users, 
     assert db_session.get(TaskRecord, "doc-old").status == "done"
     assert (isolated_paths.outputs / "run-old").exists()
     assert (isolated_paths.outputs / "doc-old").exists()
+    event = db_session.scalar(select(AuditEvent).where(
+        AuditEvent.action == "engineering_excel_expire"
+    ))
+    assert event.actor_id is None and event.metadata_json["reason"] == "scheduled"
     assert api.cleanup_expired_engineering_excel(now=utcnow()) == 0
+
+
+def test_delete_and_expiry_never_follow_cross_task_paths(db_session, users, isolated_paths):
+    alice, *_ = users
+    client = _client(db_session, alice)
+    first_id = _upload(client).json()["task_id"]
+    second_id = _upload(client).json()["task_id"]
+    first, _, _ = _finish(db_session, first_id, isolated_paths)
+    second, victim_output, victim_report = _finish(db_session, second_id, isolated_paths)
+    victim_upload = isolated_paths.data / second.result["upload_path"]
+    first.result = {
+        **first.result,
+        "upload_path": second.result["upload_path"],
+        "output_path": second.result["output_path"],
+        "report_path": second.result["report_path"],
+    }
+    db_session.commit()
+    assert client.delete(f"/api/engineering-excel/tasks/{first.id}").status_code == 200
+    assert victim_upload.exists() and victim_output.exists() and victim_report.exists()
+    mismatch = db_session.scalar(select(AuditEvent).where(
+        AuditEvent.action == "engineering_excel_path_mismatch",
+        AuditEvent.metadata_json["task_id"].as_string() == first.id,
+    ))
+    assert mismatch is not None
+    assert set(mismatch.metadata_json["fields"]) >= {"upload_path", "output_path", "report_path"}
+
+    expired = TaskRecord(
+        id="expired-corrupt", kind="engineering_excel", user_id=alice.id,
+        status="done", created_at=utcnow() - timedelta(hours=48),
+        result={
+            "upload_path": second.result["upload_path"],
+            "output_path": second.result["output_path"],
+            "expires_at": (utcnow() - timedelta(hours=1)).isoformat(),
+        },
+    )
+    db_session.add(expired)
+    db_session.commit()
+    assert api.cleanup_expired_engineering_excel(now=utcnow()) == 1
+    assert victim_upload.exists() and victim_output.exists()
+
+
+def test_app_cleanup_preserves_all_nonexpired_and_document_storage(
+    db_session, users, isolated_paths,
+):
+    alice, *_ = users
+    old = utcnow() - timedelta(hours=48)
+    document_output = isolated_paths.outputs / "document-old" / "translated.pdf"
+    document_output.parent.mkdir()
+    document_output.write_bytes(b"document")
+    running_output = isolated_paths.outputs / "running-eng" / "partial.xlsx"
+    running_output.parent.mkdir()
+    running_output.write_bytes(b"partial")
+    running_upload = isolated_paths.uploads / "running-eng.xlsx"
+    running_upload.write_bytes(b"upload")
+    content = isolated_paths.data / "content" / "asset.pdf"
+    content.parent.mkdir()
+    content.write_bytes(b"long term")
+    expired_upload = isolated_paths.uploads / "expired-eng.xlsx"
+    expired_upload.write_bytes(b"expired")
+    expired_output = isolated_paths.outputs / "expired-eng" / "translated.xlsx"
+    expired_output.parent.mkdir()
+    expired_output.write_bytes(b"expired")
+    db_session.add_all([
+        TaskRecord(
+            id="document-old", kind="document_translation", user_id=alice.id,
+            status="done", created_at=old,
+            result={"output_path": document_output.relative_to(isolated_paths.data).as_posix()},
+        ),
+        TaskRecord(
+            id="running-eng", kind="engineering_excel", user_id=alice.id,
+            status="running", created_at=old,
+            result={"upload_path": "uploads/running-eng.xlsx"},
+        ),
+        TaskRecord(
+            id="expired-eng", kind="engineering_excel", user_id=alice.id,
+            status="done", created_at=old,
+            result={
+                "upload_path": "uploads/expired-eng.xlsx",
+                "output_path": "outputs/expired-eng/translated.xlsx",
+                "expires_at": (old + timedelta(hours=24)).isoformat(),
+            },
+        ),
+    ])
+    db_session.commit()
+    app_module._clean_old()
+    db_session.expire_all()
+    assert document_output.exists() and content.exists()
+    assert running_upload.exists() and running_output.exists()
+    assert not expired_upload.exists() and not expired_output.exists()
+    assert db_session.get(TaskRecord, "expired-eng").status == "expired"
+
+
+def test_admin_cleanup_is_attributed_to_admin(db_session, users, isolated_paths):
+    *_, admin = users
+    old = utcnow() - timedelta(hours=48)
+    upload = isolated_paths.uploads / "manual-expired.xlsx"
+    upload.write_bytes(b"expired")
+    task = TaskRecord(
+        id="manual-expired", kind="engineering_excel", user_id=admin.id,
+        status="done", created_at=old,
+        result={
+            "upload_path": "uploads/manual-expired.xlsx",
+            "expires_at": (old + timedelta(hours=24)).isoformat(),
+        },
+    )
+    db_session.add(task)
+    db_session.commit()
+    response = _client(db_session, admin).post("/api/admin/engineering-excel/cleanup")
+    assert response.status_code == 200 and response.json()["expired"] == 1
+    db_session.expire_all()
+    events = db_session.scalars(select(AuditEvent).where(AuditEvent.actor_id == admin.id)).all()
+    by_action = {event.action: event for event in events}
+    assert by_action["engineering_excel_expire"].metadata_json["reason"] == "manual"
+    assert by_action["engineering_excel_cleanup"].metadata_json == {
+        "expired_count": 1, "reason": "manual",
+    }
