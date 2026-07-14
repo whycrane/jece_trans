@@ -79,6 +79,23 @@
     </div>
     <div class="msg" id="msg"></div>
   </section>
+  <section class="card form admin-tool-card" style="margin-top:18px">
+    <div class="form-section" style="margin-top:0;padding-top:0;border:0">
+      <h2>自动术语记忆</h2>
+      <p class="note">自动记忆是模型一致性参考，不代表专家审核。默认优先显示高冲突和锁定项，无需逐条确认大批词。</p>
+      <div class="admin-toolbar"><input id="term-search" placeholder="搜索英文或中文术语"><button type="button" class="btn ghost" id="btn-term-search">搜索</button><button type="button" class="btn" id="btn-term-create">创建锁定术语</button><a class="btn ghost" href="/api/admin/term-memory/export.xlsx">导出 XLSX</a></div>
+      <div class="admin-toolbar"><input type="file" id="term-import-file" accept=".xlsx"><input id="term-import-discipline" value="process" aria-label="导入专业"><button type="button" class="btn ghost" id="btn-term-import">导入 XLSX</button></div>
+      <div id="term-memory-list" class="admin-data"></div>
+      <div class="admin-pager"><button type="button" class="btn ghost compact" id="term-prev">上一页</button><span id="term-page"></span><button type="button" class="btn ghost compact" id="term-next">下一页</button></div>
+    </div>
+  </section>
+  <section class="card form admin-tool-card" style="margin-top:18px">
+    <div class="form-section" style="margin-top:0;padding-top:0;border:0">
+      <h2>LDAP 管理员</h2><p class="note">按 LDAP 用户名搜索并授权。启动配置管理员不可撤销。</p>
+      <div class="admin-toolbar"><input id="ldap-search" placeholder="LDAP 用户名"><button type="button" class="btn ghost" id="btn-ldap-search">搜索</button></div>
+      <div id="ldap-admin-list" class="admin-data"></div><h3>最近授权审计</h3><div id="ldap-audit-list" class="admin-data compact-data"></div>
+    </div>
+  </section>
   <section class="card form" style="margin-top:18px">
     <div class="form-section" style="margin-top:0;padding-top:0;border:0"><h2>文档与审计</h2>
       <p class="note">核实上传者、上传时间、翻译版本和访问操作。物理删除不可恢复。</p>
@@ -125,6 +142,7 @@
   const PROFILE_LABELS = {
     mineru_api:"MinerU 解析服务", mineru_vlm:"MinerU2.5 视觉模型", paddle_ocr_vl:"PaddleOCR-VL 区域识别",
     unlimited_ocr:"Unlimited-OCR 扫描兜底", translation_model:"翻译模型",
+    engineering_context_model:"专业识别与术语规划模型（空则复用翻译模型）",
     vision_review_model:"视觉复核模型（可选）", text_review_model:"文本复核模型（可选）"
   };
   function renderProfiles(profiles) {
@@ -249,6 +267,13 @@
     } catch (e) { msg("保存失败：" + e.message, false); }
   };
   const htmlEsc=s=>String(s??"").replace(/[&<>\"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+  let termOffset=0,termCount=0;const termLimit=20;
+  async function loadTerms(){const root=$("term-memory-list");root.textContent="加载中…";try{const r=await fetch(`/api/admin/term-memory?search=${encodeURIComponent($("term-search").value.trim())}&limit=${termLimit}&offset=${termOffset}`);if(!r.ok)throw new Error((await r.json()).detail||r.status);const d=await r.json();termCount=d.count||0;root.innerHTML=(d.terms||[]).map(t=>`<div class="admin-row term-row"><div><b>${htmlEsc(t.source)} → ${htmlEsc(t.target)}</b> ${t.has_conflict?'<span class="term-badge conflict">有冲突</span>':''}${t.locked?'<span class="term-badge locked">已锁定</span>':''}</div><small>${htmlEsc(t.discipline)} · ${htmlEsc(t.category)} · 使用 ${t.usage_count} · 冲突 ${t.conflict_count}</small><div class="actions"><button class="btn ghost compact term-edit" data-id="${t.id}" data-source="${htmlEsc(t.source)}" data-target="${htmlEsc(t.target)}">编辑</button><button class="btn ghost compact term-lock" data-id="${t.id}" data-locked="${t.locked}">${t.locked?'解锁':'锁定'}</button><button class="btn ghost compact term-delete" data-id="${t.id}">删除</button></div></div>`).join("")||"暂无术语";$("term-page").textContent=`${termCount?termOffset+1:0}-${Math.min(termOffset+termLimit,termCount)} / ${termCount}`;root.querySelectorAll(".term-lock").forEach(b=>b.onclick=async()=>{await fetch(`/api/admin/term-memory/${b.dataset.id}/lock`,{method:"PUT",headers:{"Content-Type":"application/json"},body:JSON.stringify({locked:b.dataset.locked!=="true"})});loadTerms();});root.querySelectorAll(".term-edit").forEach(b=>b.onclick=async()=>{const source=prompt("英文术语",b.dataset.source);if(source===null)return;const target=prompt("中文术语",b.dataset.target);if(target===null)return;const r=await fetch(`/api/admin/term-memory/${b.dataset.id}`,{method:"PUT",headers:{"Content-Type":"application/json"},body:JSON.stringify({source,target})});if(!r.ok)return alert((await r.json()).detail||r.status);loadTerms();});root.querySelectorAll(".term-delete").forEach(b=>b.onclick=async()=>{if(confirm("确认删除该术语记忆？")){await fetch(`/api/admin/term-memory/${b.dataset.id}`,{method:"DELETE"});loadTerms();}});}catch(e){root.textContent=e.message;}}
+  $("btn-term-search").onclick=()=>{termOffset=0;loadTerms();};$("term-prev").onclick=()=>{termOffset=Math.max(0,termOffset-termLimit);loadTerms();};$("term-next").onclick=()=>{if(termOffset+termLimit<termCount){termOffset+=termLimit;loadTerms();}};
+  $("btn-term-create").onclick=async()=>{const source=prompt("英文术语");if(!source)return;const target=prompt("中文术语");if(!target)return;const discipline=prompt("专业","process");if(!discipline)return;try{await post("/api/admin/term-memory",{source,target,discipline,category:"other"});termOffset=0;loadTerms();}catch(e){alert(e.message);}};
+  $("btn-term-import").onclick=async()=>{const file=$("term-import-file").files[0];if(!file)return alert("请选择 XLSX 文件");const fd=new FormData();fd.append("file",file);const r=await fetch(`/api/admin/term-memory/import?discipline=${encodeURIComponent($("term-import-discipline").value.trim()||"process")}`,{method:"POST",body:fd});const d=await r.json();if(!r.ok)return alert(d.detail||r.status);alert(`已导入 ${d.created} 条，发现 ${d.conflicts} 个冲突`);loadTerms();};
+  async function loadAdmins(){const root=$("ldap-admin-list");root.textContent="加载中…";try{const r=await fetch(`/api/admin/users?search=${encodeURIComponent($("ldap-search").value.trim())}`);if(!r.ok)throw new Error((await r.json()).detail||r.status);const d=await r.json();root.innerHTML=(d.users||[]).map(u=>`<div class="admin-row"><b>${htmlEsc(u.display_name||u.username)} <small>${htmlEsc(u.username)}</small></b><span>${u.bootstrap_admin?'启动配置管理员':(u.is_admin?'管理员':'普通员工')}</span><button class="btn ghost compact ldap-toggle" data-user="${htmlEsc(u.username)}" data-admin="${u.is_admin}" ${u.bootstrap_admin?'disabled':''}>${u.is_admin?'撤销管理员':'授予管理员'}</button></div>`).join("")||"未找到用户";root.querySelectorAll(".ldap-toggle").forEach(b=>b.onclick=async()=>{const r=await fetch(`/api/admin/users/${encodeURIComponent(b.dataset.user)}/admin`,{method:b.dataset.admin==="true"?"DELETE":"POST"});if(!r.ok)return alert((await r.json()).detail||r.status);loadAdmins();});$("ldap-audit-list").innerHTML=(d.recent_authorizations||[]).map(e=>`<div class="admin-row"><b>${htmlEsc(e.action)}</b><small>${new Date(e.created_at).toLocaleString()} · ${htmlEsc(e.actor_username||"系统")} → ${htmlEsc(e.target_username||"-")}</small></div>`).join("")||"暂无授权记录";}catch(e){root.textContent=e.message;}}
+  $("btn-ldap-search").onclick=loadAdmins;loadTerms();loadAdmins();
   $("btn-admin-docs").onclick=async()=>{const root=$("admin-content-list");root.textContent="加载中…";try{const d=await(await fetch("/api/admin/documents")).json();root.innerHTML=(d.assets||[]).map(a=>`<div class="admin-row"><b>${htmlEsc(a.uploads?.[0]?.filename||a.sha256_short)}</b><small>${htmlEsc(a.sha256_short)} · ${a.size_bytes} B · ${a.translation_count} 个版本</small>${(a.uploads||[]).map(u=>`<span>${htmlEsc(u.username)} · ${new Date(u.uploaded_at).toLocaleString()}${u.deleted?" · 已删除":""}</span>`).join("")}<button class="btn ghost compact purge" data-id="${a.asset_id}">物理删除</button></div>`).join("")||"暂无文档";root.querySelectorAll(".purge").forEach(b=>b.onclick=async()=>{if(!confirm("确认永久删除底层文件、解析结果和所有用户入口？此操作不可恢复。"))return;const r=await fetch(`/api/admin/assets/${b.dataset.id}?confirm=true`,{method:"DELETE"});if(!r.ok)alert((await r.json()).detail||r.status);else $("btn-admin-docs").click();});}catch(e){root.textContent=e.message;}};
   $("btn-admin-audit").onclick=async()=>{const root=$("admin-content-list");root.textContent="加载中…";try{const d=await(await fetch("/api/admin/audit")).json();root.innerHTML=(d.events||[]).map(e=>`<div class="admin-row"><b>${htmlEsc(e.action)}</b><small>${new Date(e.created_at).toLocaleString()} · 操作者 ${htmlEsc(e.actor_id||"系统")}</small><span>资源 ${htmlEsc(e.asset_id||"-")}</span></div>`).join("")||"暂无审计记录";}catch(e){root.textContent=e.message;}};
 </script>

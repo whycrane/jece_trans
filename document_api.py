@@ -1,17 +1,20 @@
 """Authenticated enterprise document library API and pages."""
 from __future__ import annotations
 
+import asyncio
 import hashlib
+import io
 import json
 import logging
 import os
 import stat
+import tempfile
 from pathlib import Path
 from urllib.parse import quote
 
 from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
-from sqlalchemy import select
+from sqlalchemy import func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -19,6 +22,11 @@ import config_store
 from config import OUTPUT_DIR, PARSE_DIR, settings
 from auth import authenticate, current_admin, current_user, find_directory_user, normalize_username
 from core.document_ir import DocumentIR
+from core.ooxml_excel import scan_workbook
+from core.term_memory import (
+    MAX_CATEGORY_LENGTH, MAX_DISCIPLINE_LENGTH, MAX_RESULT_LIMIT, MAX_SOURCE_LENGTH,
+    MAX_TARGET_LENGTH, normalize_term_source,
+)
 from core.versioned_translation import (
     DOCX_PIPELINE_VERSION, DOCX_PROMPT_VERSION, PROMPT_VERSION,
     docx_model_fingerprint, glossary_fingerprint, model_fingerprint,
@@ -28,12 +36,13 @@ from document_store import (
     StoredDocumentUpload, execute_asset_purge, register_document, require_document,
     soft_delete_document, store_document_upload,
 )
-from models import Asset, AuditEvent, DocumentGrant, ReadingState, TaskRecord, TranslationVersion, User, UserDocument, new_id, utcnow
+from models import Asset, AuditEvent, DocumentGrant, ReadingState, TaskRecord, TermMemory, TranslationVersion, User, UserDocument, new_id, utcnow
 from task_queue import create_task, enqueue, public_task, request_cancel
 from worker import run_document_task_async
 
 
 router = APIRouter()
+_TERM_IMPORT_LIMIT = 500
 
 
 def _templates(request: Request):
@@ -576,6 +585,271 @@ async def admin_documents(db: Session = Depends(get_db)):
     return {"assets": rows}
 
 
+def _term_text(value, field: str, limit: int) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise HTTPException(400, f"{field} 必须是非空字符串")
+    value = value.strip()
+    if len(value) > limit:
+        raise HTTPException(400, f"{field} 最长为 {limit} 个字符")
+    return value
+
+
+def _public_term(term: TermMemory) -> dict:
+    """Expose aggregate term evidence only; never source business context."""
+    return {
+        "id": term.id, "source": term.source, "target": term.target,
+        "discipline": term.discipline, "category": term.category,
+        "confidence": term.confidence, "usage_count": term.usage_count,
+        "conflict_count": term.conflict_count, "has_conflict": term.conflict_count > 0,
+        "locked": term.locked, "updated_at": term.updated_at.isoformat(),
+    }
+
+
+def _term_query(search: str = "", discipline: str = ""):
+    statement = select(TermMemory)
+    if discipline:
+        statement = statement.where(TermMemory.discipline == _term_text(
+            discipline, "discipline", MAX_DISCIPLINE_LENGTH,
+        ))
+    if search:
+        search = _term_text(search, "search", MAX_SOURCE_LENGTH)
+        statement = statement.where(or_(
+            TermMemory.source_key.contains(normalize_term_source(search)),
+            TermMemory.target.contains(search),
+        ))
+    return statement
+
+
+@router.get("/api/admin/term-memory", dependencies=[Depends(current_admin)])
+async def admin_list_term_memory(
+    search: str = "", discipline: str = "", limit: int = 50, offset: int = 0,
+    db: Session = Depends(get_db),
+):
+    if not 1 <= limit <= MAX_RESULT_LIMIT or offset < 0:
+        raise HTTPException(400, "分页参数无效")
+    query = _term_query(search, discipline)
+    count = db.scalar(select(func.count()).select_from(query.subquery())) or 0
+    terms = db.scalars(query.order_by(
+        (TermMemory.conflict_count > 0).desc(), TermMemory.locked.desc(),
+        TermMemory.conflict_count.desc(), TermMemory.usage_count.desc(),
+        TermMemory.updated_at.desc(), TermMemory.id.asc(),
+    ).offset(offset).limit(limit)).all()
+    return {"terms": [_public_term(term) for term in terms], "count": count,
+            "limit": limit, "offset": offset}
+
+
+def _new_locked_term(db: Session, body: dict, admin: User) -> TermMemory:
+    source = _term_text(body.get("source"), "source", MAX_SOURCE_LENGTH)
+    target = _term_text(body.get("target"), "target", MAX_TARGET_LENGTH)
+    discipline = _term_text(body.get("discipline", "process"), "discipline", MAX_DISCIPLINE_LENGTH)
+    category = _term_text(body.get("category", "other"), "category", MAX_CATEGORY_LENGTH)
+    source_key = normalize_term_source(source)
+    if len(source_key) > MAX_SOURCE_LENGTH:
+        raise HTTPException(400, f"source_key 最长为 {MAX_SOURCE_LENGTH} 个字符")
+    existing = db.scalar(select(TermMemory).where(
+        TermMemory.source_key == source_key, TermMemory.target == target,
+        TermMemory.discipline == discipline,
+    ))
+    if existing:
+        raise HTTPException(409, "该术语映射已存在")
+    alternatives = db.scalars(select(TermMemory).where(
+        TermMemory.source_key == source_key, TermMemory.discipline == discipline,
+    )).all()
+    term = TermMemory(
+        source=source, source_key=source_key, target=target, discipline=discipline,
+        category=category, confidence=1.0, usage_count=0, conflict_count=len(alternatives),
+        locked=True, created_by_id=admin.id,
+    )
+    for alternative in alternatives:
+        alternative.conflict_count += 1
+    db.add(term)
+    db.flush()
+    db.add(AuditEvent(actor_id=admin.id, action="term_create",
+                      metadata_json={"term_id": term.id, "locked": True}))
+    return term
+
+
+@router.post("/api/admin/term-memory", status_code=201)
+async def admin_create_term_memory(
+    body: dict, db: Session = Depends(get_db), admin: User = Depends(current_admin),
+):
+    return {"term": _public_term(_new_locked_term(db, body, admin))}
+
+
+def _require_term(db: Session, term_id: str) -> TermMemory:
+    term = db.get(TermMemory, term_id)
+    if not term:
+        raise HTTPException(404, "术语不存在")
+    return term
+
+
+@router.put("/api/admin/term-memory/{term_id}")
+async def admin_update_term_memory(
+    term_id: str, body: dict, db: Session = Depends(get_db), admin: User = Depends(current_admin),
+):
+    term = _require_term(db, term_id)
+    allowed = {"source", "target", "discipline", "category"}
+    if not body or set(body) - allowed:
+        raise HTTPException(400, "更新字段无效")
+    if "source" in body:
+        term.source = _term_text(body["source"], "source", MAX_SOURCE_LENGTH)
+        term.source_key = normalize_term_source(term.source)
+        if len(term.source_key) > MAX_SOURCE_LENGTH:
+            raise HTTPException(400, f"source_key 最长为 {MAX_SOURCE_LENGTH} 个字符")
+    for field, limit in (("target", MAX_TARGET_LENGTH), ("discipline", MAX_DISCIPLINE_LENGTH),
+                         ("category", MAX_CATEGORY_LENGTH)):
+        if field in body:
+            setattr(term, field, _term_text(body[field], field, limit))
+    term.updated_at = utcnow()
+    try:
+        db.flush()
+    except IntegrityError as err:
+        raise HTTPException(409, "该术语映射已存在") from err
+    db.add(AuditEvent(actor_id=admin.id, action="term_update",
+                      metadata_json={"term_id": term.id, "fields": sorted(body)}))
+    return {"term": _public_term(term)}
+
+
+@router.put("/api/admin/term-memory/{term_id}/lock")
+async def admin_lock_term_memory(
+    term_id: str, body: dict, db: Session = Depends(get_db), admin: User = Depends(current_admin),
+):
+    if type(body.get("locked")) is not bool:
+        raise HTTPException(400, "locked 必须是布尔值")
+    term = _require_term(db, term_id)
+    term.locked = body["locked"]
+    term.updated_at = utcnow()
+    db.add(AuditEvent(actor_id=admin.id, action="term_lock",
+                      metadata_json={"term_id": term.id, "locked": term.locked}))
+    return {"term": _public_term(term)}
+
+
+@router.delete("/api/admin/term-memory/{term_id}")
+async def admin_delete_term_memory(
+    term_id: str, db: Session = Depends(get_db), admin: User = Depends(current_admin),
+):
+    term = _require_term(db, term_id)
+    db.add(AuditEvent(actor_id=admin.id, action="term_delete",
+                      metadata_json={"term_id": term.id, "locked": term.locked}))
+    db.delete(term)
+    return {"ok": True}
+
+
+async def _term_import_path(file: UploadFile) -> Path:
+    if Path(file.filename or "").suffix.lower() != ".xlsx":
+        raise HTTPException(400, "请上传 .xlsx 文件")
+    limit = settings.max_upload_mb * 1024 * 1024
+    handle = tempfile.NamedTemporaryFile(prefix="term-import-", suffix=".xlsx", delete=False)
+    path = Path(handle.name)
+    total = 0
+    try:
+        with handle:
+            while chunk := await file.read(1024 * 1024):
+                total += len(chunk)
+                if total > limit:
+                    raise HTTPException(413, f"文件超过 {settings.max_upload_mb} MB 上限")
+                handle.write(chunk)
+        if total == 0:
+            raise HTTPException(400, "上传文件为空")
+        await asyncio.to_thread(scan_workbook, path)
+        return path
+    except HTTPException:
+        path.unlink(missing_ok=True)
+        raise
+    except Exception as err:
+        path.unlink(missing_ok=True)
+        raise HTTPException(400, "文件不是有效且受支持的 XLSX 工作簿") from err
+    finally:
+        await file.close()
+
+
+@router.post("/api/admin/term-memory/import")
+async def admin_import_term_memory(
+    file: UploadFile = File(...), discipline: str = "process",
+    db: Session = Depends(get_db), admin: User = Depends(current_admin),
+):
+    from openpyxl import load_workbook
+
+    discipline = _term_text(discipline, "discipline", MAX_DISCIPLINE_LENGTH)
+    path = await _term_import_path(file)
+    created = conflicts = 0
+    try:
+        book = load_workbook(path, read_only=True, data_only=False)
+        if len(book.worksheets) != 1:
+            raise HTTPException(400, "术语表必须且只能包含一个工作表")
+        sheet = book.active
+        if sheet.max_row > _TERM_IMPORT_LIMIT + 1:
+            raise HTTPException(400, f"一次最多导入 {_TERM_IMPORT_LIMIT} 条术语")
+        if sheet.max_column > 2:
+            raise HTTPException(400, "术语表必须只有英文、中文两列")
+        values = []
+        for row in sheet.iter_rows(max_col=2):
+            if any(cell.data_type == "f" for cell in row):
+                raise HTTPException(400, "术语表不得包含公式")
+            value_row = [cell.value for cell in row]
+            if any(value not in (None, "") for value in value_row):
+                values.append(value_row)
+            if len(values) > _TERM_IMPORT_LIMIT + 1:
+                raise HTTPException(400, f"一次最多导入 {_TERM_IMPORT_LIMIT} 条术语")
+        if not values:
+            raise HTTPException(400, "术语表为空")
+        if values and tuple(str(v or "").strip() for v in values[0][:2]) in {
+            ("英文", "中文"), ("source", "target"), ("English", "Chinese"),
+        }:
+            values = values[1:]
+        if len(values) > _TERM_IMPORT_LIMIT:
+            raise HTTPException(400, f"一次最多导入 {_TERM_IMPORT_LIMIT} 条术语")
+        for row in values:
+            if len(row) < 2 or any(value not in (None, "") for value in row[2:]):
+                raise HTTPException(400, "术语表必须只有英文、中文两列")
+            source = _term_text(row[0], "source", MAX_SOURCE_LENGTH)
+            target = _term_text(row[1], "target", MAX_TARGET_LENGTH)
+            source_key = normalize_term_source(source)
+            alternatives = db.scalars(select(TermMemory).where(
+                TermMemory.source_key == source_key, TermMemory.discipline == discipline,
+            )).all()
+            existing = next((item for item in alternatives if item.target == target), None)
+            if existing:
+                if not existing.locked:
+                    existing.locked = True
+                    db.add(AuditEvent(actor_id=admin.id, action="term_lock",
+                                      metadata_json={"term_id": existing.id, "locked": True, "origin": "xlsx_import"}))
+                continue
+            term = _new_locked_term(db, {"source": source, "target": target,
+                                         "discipline": discipline, "category": "other"}, admin)
+            created += 1
+            if alternatives:
+                conflicts += 1
+        db.flush()
+    finally:
+        path.unlink(missing_ok=True)
+    return {"created": created, "conflicts": conflicts}
+
+
+def _safe_sheet_text(value: str) -> str:
+    return "'" + value if value.startswith(("=", "+", "-", "@")) else value
+
+
+@router.get("/api/admin/term-memory/export.xlsx", dependencies=[Depends(current_admin)])
+async def admin_export_term_memory(db: Session = Depends(get_db)):
+    from openpyxl import Workbook
+
+    book = Workbook()
+    sheet = book.active
+    sheet.title = "自动术语记忆"
+    sheet.append(["英文", "中文", "专业", "分类", "锁定", "使用次数", "冲突次数"])
+    terms = db.scalars(select(TermMemory).order_by(TermMemory.source_key, TermMemory.target)).all()
+    for term in terms:
+        sheet.append([_safe_sheet_text(term.source), _safe_sheet_text(term.target), term.discipline,
+                      term.category, "是" if term.locked else "否", term.usage_count, term.conflict_count])
+    stream = io.BytesIO()
+    book.save(stream)
+    stream.seek(0)
+    headers = {"Content-Disposition": "attachment; filename=term-memory.xlsx"}
+    return StreamingResponse(stream, headers=headers,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+
+
 @router.post("/api/admin/users/{username}/admin")
 async def grant_admin(username: str, db: Session = Depends(get_db), admin: User = Depends(current_admin)):
     target = find_directory_user(db, normalize_username(username))
@@ -585,6 +859,46 @@ async def grant_admin(username: str, db: Session = Depends(get_db), admin: User 
     db.add(AuditEvent(actor_id=admin.id, action="admin_grant", target_user_id=target.id))
     return {"ok": True, "user": {"username": target.username, "display_name": target.display_name,
                                   "is_admin": target.is_admin}}
+
+
+@router.get("/api/admin/users")
+async def admin_search_users(
+    search: str = "", db: Session = Depends(get_db), admin: User = Depends(current_admin),
+):
+    del admin
+    query = normalize_username(search)
+    if len(query) > 255:
+        raise HTTPException(400, "用户名过长")
+    if query:
+        # Exact resolution reaches LDAP through the existing service-account path;
+        # local contains matching makes repeated administration convenient.
+        try:
+            find_directory_user(db, query)
+        except Exception as err:
+            logging.getLogger("uvicorn.error").info("LDAP管理员搜索失败 type=%s", type(err).__name__)
+        statement = select(User).where(or_(
+            func.lower(User.username).contains(query),
+            func.lower(User.display_name).contains(query),
+        ))
+    else:
+        statement = select(User).where(User.is_admin.is_(True))
+    users = db.scalars(statement.order_by(User.username).limit(50)).all()
+    bootstrap = set(settings.ldap_admin_users)
+    rows = [{
+        "username": user.username, "display_name": user.display_name,
+        "is_admin": user.is_admin,
+        "bootstrap_admin": normalize_username(user.username) in bootstrap,
+    } for user in users]
+    events = db.scalars(select(AuditEvent).where(
+        AuditEvent.action.in_(("admin_grant", "admin_revoke")),
+    ).order_by(AuditEvent.created_at.desc()).limit(20)).all()
+    user_ids = {value for event in events for value in (event.actor_id, event.target_user_id) if value}
+    usernames = {user.id: user.username for user in db.scalars(select(User).where(User.id.in_(user_ids))).all()}
+    return {"users": rows, "recent_authorizations": [{
+        "action": event.action, "actor_username": usernames.get(event.actor_id, ""),
+        "target_username": usernames.get(event.target_user_id, ""),
+        "created_at": event.created_at.isoformat(),
+    } for event in events]}
 
 
 @router.delete("/api/admin/users/{username}/admin")

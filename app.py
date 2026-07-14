@@ -22,6 +22,7 @@ import jobs
 from config import BASE_DIR, OUTPUT_DIR, UPLOAD_DIR, settings
 from core.doc_translator import SUPPORTED as DOC_EXTS
 from core.doc_translator import translate_document
+from core.engineering_context import DomainProfile, TaskTermPlan
 from core.excel_translator import translate_excel
 from core.bbox_client import detect_text_boxes
 from core.llm_client import llm
@@ -679,6 +680,30 @@ async def admin_test_profile(role: str, body: dict):
             if not result.get("summary"):
                 raise RuntimeError("视觉复核未返回结构化说明")
             sample = result["summary"][:500]
+        elif role == "translation_model":
+            domain_raw = await llm.structured_json(
+                "你是化工工程专业识别器，只输出严格 JSON。",
+                "识别样例 control valve datasheet 的行业、专业、文档类型、子领域、置信度、证据和提示画像。",
+                cfg=cfg, role="translation_model",
+            )
+            DomainProfile.from_dict(domain_raw)
+            terms_raw = await llm.structured_json(
+                "你是化工工程术语规划器，只输出严格 JSON。",
+                "为 control valve 制定含 source、target、category、confidence、protected、ambiguous 的 terms 数组。",
+                cfg=cfg, role="translation_model",
+            )
+            plan = TaskTermPlan.from_dict(terms_raw)
+            if not plan.terms:
+                raise RuntimeError("术语计划未返回术语")
+            expected = {"cap-001", "cap-009"}
+            pairs = await llm.translate_engineering_batch({
+                "cap-001": "control valve",
+                "cap-009": "design pressure 2.5 MPa",
+            }, cfg=cfg)
+            keys = [key for key, value in pairs if isinstance(key, str) and isinstance(value, str) and value.strip()]
+            if len(keys) != len(expected) or len(set(keys)) != len(keys) or set(keys) != expected:
+                raise RuntimeError("结构化翻译 ID 被修改、遗漏、增加、重复或译文为空")
+            sample = "专业识别 JSON、术语计划 JSON、稳定 ID 结构化翻译均通过"
         else:
             from openai import AsyncOpenAI
             client = AsyncOpenAI(base_url=profile["base_url"], api_key=profile.get("api_key") or "EMPTY", timeout=30)

@@ -1,6 +1,13 @@
 import asyncio
 
+from fastapi.testclient import TestClient
+
+import app as app_module
+from app import app
+from auth import current_user
 from core.model_profiles import get_profile, public_profiles, resolve_profile, role_limit
+from database import get_db
+from models import User
 
 
 def test_profile_secret_is_masked():
@@ -64,3 +71,73 @@ def test_context_fallback_shares_translation_semaphore_but_explicit_profile_is_i
     }}
     assert resolve_profile("engineering_context_model", explicit_cfg)[0] == "engineering_context_model"
     assert asyncio.run(peak_concurrency(explicit_cfg)) == 2
+
+
+class _CapabilityLLM:
+    def __init__(self, *, bad_stage=""):
+        self.bad_stage = bad_stage
+        self.structured_calls = 0
+
+    async def structured_json(self, system, user, cfg=None, role="engineering_context_model"):
+        self.structured_calls += 1
+        if self.bad_stage == "domain" and self.structured_calls == 1:
+            return {"industry": "chemical"}
+        if self.structured_calls == 1:
+            return {"industry": "chemical", "disciplines": ["process"], "document_type": "datasheet",
+                    "subdomains": [], "confidence": 0.9, "evidence": ["control valve"], "prompt_profile": "process"}
+        if self.bad_stage == "terms":
+            return {"terms": [{"source": "control valve"}]}
+        return {"terms": [{"source": "control valve", "target": "调节阀", "category": "instrument",
+                            "confidence": 0.9, "protected": False, "ambiguous": False}]}
+
+    async def translate_engineering_batch(self, items, context_prompt="", cfg=None):
+        if self.bad_stage == "ids":
+            return [("changed-id", "控制阀"), ("cap-009", "设计压力 2.5 MPa")]
+        return [("cap-001", "控制阀"), ("cap-009", "设计压力 2.5 MPa")]
+
+
+def _profile_client(db_session, fake):
+    admin = db_session.query(User).filter_by(username="profile.admin").one_or_none()
+    if admin is None:
+        admin = User(username="profile.admin", display_name="管理员", is_admin=True)
+        db_session.add(admin)
+        db_session.flush()
+    app.dependency_overrides[get_db] = lambda: db_session
+    app.dependency_overrides[current_user] = lambda: admin
+    original = app_module.llm
+    app_module.llm = fake
+    return TestClient(app), original
+
+
+def _profile_body():
+    return {"use_mock": False, "model_profiles": {"translation_model": {
+        "enabled": True, "base_url": "http://intranet/v1", "api_key": "secret", "model": "translation"
+    }}}
+
+
+def test_translation_profile_test_checks_domain_terms_and_stable_ids(db_session):
+    fake = _CapabilityLLM()
+    client, original = _profile_client(db_session, fake)
+    try:
+        response = client.post("/api/admin/profile-test/translation_model", json=_profile_body())
+    finally:
+        app_module.llm = original
+        app.dependency_overrides.clear()
+
+    assert response.status_code == 200
+    assert response.json()["ok"] is True
+    assert "专业识别" in response.json()["sample"]
+    assert fake.structured_calls == 2
+
+
+def test_translation_profile_test_rejects_missing_schema_fields_and_changed_ids(db_session):
+    for stage in ("domain", "terms", "ids"):
+        fake = _CapabilityLLM(bad_stage=stage)
+        client, original = _profile_client(db_session, fake)
+        try:
+            response = client.post("/api/admin/profile-test/translation_model", json=_profile_body())
+        finally:
+            app_module.llm = original
+            app.dependency_overrides.clear()
+        assert response.status_code == 200
+        assert response.json()["ok"] is False, stage

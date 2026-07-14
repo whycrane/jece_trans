@@ -196,6 +196,37 @@ def test_ordinary_user_cannot_grant_admin(db_session, monkeypatch):
     assert target.is_admin is False
 
 
+def test_admin_user_search_marks_bootstrap_and_hides_sensitive_fields(db_session, monkeypatch):
+    monkeypatch.setattr(document_api, "settings", _auth_settings())
+    admin = User(username="wangheyao", display_name="王鹤尧", email="private@example.test", is_admin=True)
+    target = User(username="employee.one", display_name="Employee One", email="employee@example.test")
+    db_session.add_all([admin, target])
+    db_session.flush()
+    client = _client_as(db_session, admin)
+    try:
+        response = client.get("/api/admin/users?search=wangheyao")
+    finally:
+        app.dependency_overrides.clear()
+
+    assert response.status_code == 200
+    user = response.json()["users"][0]
+    assert user == {"username": "wangheyao", "display_name": "王鹤尧", "is_admin": True,
+                    "bootstrap_admin": True}
+    assert "private@example.test" not in response.text
+
+
+def test_ordinary_user_cannot_search_admin_users(db_session):
+    ordinary = User(username="employee.one", display_name="Employee One", is_admin=False)
+    db_session.add(ordinary)
+    db_session.flush()
+    client = _client_as(db_session, ordinary)
+    try:
+        response = client.get("/api/admin/users?search=employee")
+    finally:
+        app.dependency_overrides.clear()
+    assert response.status_code == 403
+
+
 def test_app_admin_api_uses_live_database_admin_permission(db_session):
     ordinary = User(username="employee.one", display_name="Employee One", is_admin=False)
     db_session.add(ordinary)

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import inspect
+import io
 from dataclasses import replace
 from datetime import datetime, timezone
 
@@ -9,7 +10,12 @@ from alembic import command
 from alembic.config import Config
 from sqlalchemy import create_engine, inspect as sa_inspect, select
 from sqlalchemy.dialects import postgresql
+from fastapi.testclient import TestClient
+from openpyxl import Workbook, load_workbook
 
+from app import app
+from auth import current_user
+from database import get_db
 from core.term_memory import (
     _acquire_source_locks,
     _postgresql_advisory_lock_statement,
@@ -20,7 +26,7 @@ from core.term_memory import (
     normalize_term_source,
     observe_terms,
 )
-from models import TermMemory, TranslationVersion
+from models import AuditEvent, TermMemory, TranslationVersion, User
 
 
 def _observe(db_session, source: str, target: str, *, discipline: str = "process", **extra):
@@ -325,3 +331,122 @@ def test_migration_round_trip_uses_disposable_database(tmp_path, monkeypatch):
         column["name"] for column in inspector.get_columns("translation_versions")
     }
     engine.dispose()
+
+
+def _client_as(db_session, user):
+    app.dependency_overrides[get_db] = lambda: db_session
+    app.dependency_overrides[current_user] = lambda: user
+    return TestClient(app)
+
+
+def _admin_and_employee(db_session):
+    admin = User(username="term.admin", display_name="术语管理员", is_admin=True)
+    employee = User(username="term.employee", display_name="普通员工", is_admin=False)
+    db_session.add_all([admin, employee])
+    db_session.flush()
+    return admin, employee
+
+
+def test_term_admin_api_permissions_crud_ranking_and_audit(db_session):
+    admin, employee = _admin_and_employee(db_session)
+    conflict = _observe(db_session, "drum", "汽包", confidence=0.4)
+    conflict.conflict_count = 8
+    quiet = _observe(db_session, "pump", "泵", confidence=0.99)
+    db_session.flush()
+
+    client = _client_as(db_session, employee)
+    try:
+        assert client.put(f"/api/admin/term-memory/{conflict.id}/lock", json={"locked": True}).status_code == 403
+    finally:
+        app.dependency_overrides.clear()
+
+    client = _client_as(db_session, admin)
+    try:
+        listing = client.get("/api/admin/term-memory?limit=1").json()
+        assert listing["count"] == 2
+        assert listing["terms"][0]["id"] == conflict.id
+        assert "context" not in listing["terms"][0]
+        assert "sentence" not in listing["terms"][0]
+
+        created = client.post("/api/admin/term-memory", json={
+            "source": "control valve", "target": "调节阀", "discipline": "process", "category": "instrument",
+        })
+        assert created.status_code == 201
+        created_id = created.json()["term"]["id"]
+        assert created.json()["term"]["locked"] is True
+
+        assert client.put(f"/api/admin/term-memory/{created_id}", json={"target": "控制阀", "category": "valve"}).status_code == 200
+        locked = client.put(f"/api/admin/term-memory/{created_id}/lock", json={"locked": False})
+        assert locked.status_code == 200 and locked.json()["term"]["locked"] is False
+        assert client.get("/api/admin/term-memory?search=CONTROL%20VALVE").json()["count"] == 1
+        assert client.delete(f"/api/admin/term-memory/{created_id}").status_code == 200
+    finally:
+        app.dependency_overrides.clear()
+
+    events = db_session.scalars(select(AuditEvent).where(AuditEvent.actor_id == admin.id)).all()
+    assert [event.action for event in events] == ["term_create", "term_update", "term_lock", "term_delete"]
+    assert events[2].metadata_json == {"term_id": created_id, "locked": False}
+    assert all("source" not in event.metadata_json and "target" not in event.metadata_json for event in events)
+
+
+def _term_xlsx(rows):
+    book = Workbook()
+    sheet = book.active
+    sheet.append(["英文", "中文"])
+    for row in rows:
+        sheet.append(row)
+    stream = io.BytesIO()
+    book.save(stream)
+    return stream.getvalue()
+
+
+def test_term_admin_xlsx_import_export_is_bounded_safe_and_audited(db_session):
+    admin, _ = _admin_and_employee(db_session)
+    client = _client_as(db_session, admin)
+    try:
+        imported = client.post(
+            "/api/admin/term-memory/import?discipline=process",
+            files={"file": ("terms.xlsx", _term_xlsx([("pump", "泵"), ("valve", "阀")]),
+                            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
+        )
+        assert imported.status_code == 200
+        assert imported.json()["created"] == 2
+        assert imported.json()["conflicts"] == 0
+
+        exported = client.get("/api/admin/term-memory/export.xlsx")
+        assert exported.status_code == 200
+        book = load_workbook(io.BytesIO(exported.content), read_only=True, data_only=False)
+        values = list(book.active.values)
+        assert values[0][:2] == ("英文", "中文")
+        assert ("pump", "泵") in [row[:2] for row in values[1:]]
+
+        formula = client.post(
+            "/api/admin/term-memory/import?discipline=process",
+            files={"file": ("terms.xlsx", _term_xlsx([("=WEBSERVICE(\"http://bad\")", "恶意")]), "application/octet-stream")},
+        )
+        assert formula.status_code == 400
+        malformed = client.post(
+            "/api/admin/term-memory/import?discipline=process",
+            files={"file": ("terms.xlsx", b"not-a-zip", "application/octet-stream")},
+        )
+        assert malformed.status_code == 400
+    finally:
+        app.dependency_overrides.clear()
+
+    actions = [event.action for event in db_session.scalars(select(AuditEvent)).all()]
+    assert actions.count("term_create") == 2
+
+
+def test_term_export_neutralizes_spreadsheet_formulas(db_session):
+    admin, _ = _admin_and_employee(db_session)
+    row = _observe(db_session, "+CMD", "@SUM(1,1)")
+    row.locked = True
+    db_session.flush()
+    client = _client_as(db_session, admin)
+    try:
+        response = client.get("/api/admin/term-memory/export.xlsx")
+    finally:
+        app.dependency_overrides.clear()
+    values = list(load_workbook(io.BytesIO(response.content), read_only=True, data_only=False).active.values)
+    exported = next(item for item in values[1:] if "CMD" in item[0])
+    assert exported[0].startswith("'") and exported[1].startswith("'")
