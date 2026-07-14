@@ -180,7 +180,7 @@ def test_translation_batch_failure_preserves_previous_complete_directory(
         if spec.kind == "xlsx":
             payload = {"failed_cells": 0, "structural_changes": [], "formula_changes": 0, "render_check": {"status": "ok"}}
             return translate.EngineeringExcelResult(output, report, payload)
-        payload = {"failed_segments": 0, "structural_changes": [], "textboxes_before": 42, "textboxes_after": 42, "render_check": {"status": "ok"}}
+        payload = {"failed_segments": 0, "structural_changes": [], "textboxes_before": 0, "textboxes_after": 0, "render_check": {"status": "ok"}}
         return translate.LayoutDocxResult(output, report, payload)
     monkeypatch.setattr(translate, "_translate_sample", fake)
     with pytest.raises(RuntimeError):
@@ -256,8 +256,8 @@ def test_qa_recovers_render_old_moved_before_soffice_failure(tmp_path: Path, mon
 @pytest.mark.parametrize("kind,bad_report", [
     ("xlsx", {"failed_cells": 1, "structural_changes": [], "formula_changes": 0, "render_check": {"status": "ok"}}),
     ("xlsx", {"failed_cells": 0, "structural_changes": ["merge"], "formula_changes": 0, "render_check": {"status": "ok"}}),
-    ("docx", {"failed_segments": 1, "structural_changes": [], "textboxes_before": 42, "textboxes_after": 42, "render_check": {"status": "ok"}}),
-    ("docx", {"failed_segments": 0, "structural_changes": ["part"], "textboxes_before": 42, "textboxes_after": 42, "render_check": {"status": "ok"}}),
+    ("docx", {"failed_segments": 1, "structural_changes": [], "textboxes_before": 0, "textboxes_after": 0, "render_check": {"status": "ok"}}),
+    ("docx", {"failed_segments": 0, "structural_changes": ["part"], "textboxes_before": 0, "textboxes_after": 0, "render_check": {"status": "ok"}}),
 ])
 def test_translation_quality_gate_rejects_fallback_or_structure_before_publish(
     tmp_path: Path, monkeypatch, kind: str, bad_report: dict,
@@ -279,6 +279,48 @@ def test_translation_quality_gate_rejects_fallback_or_structure_before_publish(
     monkeypatch.setattr(translate, "_translate_sample", fake)
     with pytest.raises(translate.TranslationQualityBlocked): asyncio.run(translate.run(final))
     assert {path.name for path in final.iterdir()} == {"old"}
+
+
+def test_docx_result_quality_gate_accepts_real_visible_textbox_zero_count(tmp_path: Path):
+    spec = translate.SampleSpec("docx", tmp_path / "source.docx", "out.docx", "quality.json", "docx")
+    output, report_path = tmp_path / "out.docx", tmp_path / "quality.json"
+    result = translate.LayoutDocxResult(output, report_path, {
+        "failed_segments": 0,
+        "structural_changes": [],
+        "textboxes_before": 0,
+        "textboxes_after": 0,
+        "render_check": {"status": "ok"},
+    })
+    translate._validate_translation_result(spec, result)
+
+
+def test_docx_result_quality_gate_rejects_visible_textbox_count_change(tmp_path: Path):
+    spec = translate.SampleSpec("docx", tmp_path / "source.docx", "out.docx", "quality.json", "docx")
+    result = translate.LayoutDocxResult(tmp_path / "out.docx", tmp_path / "quality.json", {
+        "failed_segments": 0,
+        "structural_changes": [],
+        "textboxes_before": 0,
+        "textboxes_after": 1,
+        "render_check": {"status": "ok"},
+    })
+    with pytest.raises(translate.TranslationQualityBlocked):
+        translate._validate_translation_result(spec, result)
+
+
+@pytest.mark.parametrize("before,after", [(-1, -1), ("0", "0"), (None, None), (True, True)])
+def test_docx_result_quality_gate_requires_present_nonnegative_integer_textbox_counts(
+    tmp_path: Path, before, after,
+):
+    spec = translate.SampleSpec("docx", tmp_path / "source.docx", "out.docx", "quality.json", "docx")
+    result = translate.LayoutDocxResult(tmp_path / "out.docx", tmp_path / "quality.json", {
+        "failed_segments": 0,
+        "structural_changes": [],
+        "textboxes_before": before,
+        "textboxes_after": after,
+        "render_check": {"status": "ok"},
+    })
+    with pytest.raises(translate.TranslationQualityBlocked):
+        translate._validate_translation_result(spec, result)
 
 
 def _xlsx(path: Path) -> None:

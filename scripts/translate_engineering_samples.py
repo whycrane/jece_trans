@@ -466,11 +466,19 @@ def _validate_translation_result(spec: SampleSpec, result: object) -> None:
             and structural_ok and render_ok
         )
     else:
+        textboxes_before = report.get("textboxes_before")
+        textboxes_after = report.get("textboxes_after")
+        textboxes_ok = (
+            type(textboxes_before) is int
+            and type(textboxes_after) is int
+            and textboxes_before >= 0
+            and textboxes_after >= 0
+            and textboxes_before == textboxes_after
+        )
         passed = (
             int(report.get("failed_segments", -1)) == 0
             and structural_ok and render_ok
-            and int(report.get("textboxes_before", -1)) == 42
-            and int(report.get("textboxes_after", -1)) == 42
+            and textboxes_ok
         )
     if not passed:
         raise TranslationQualityBlocked("翻译质量门未通过，拒绝发布")
