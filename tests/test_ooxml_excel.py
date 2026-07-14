@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import hashlib
 import zipfile
 from pathlib import Path
 
 import pytest
 
+import core.ooxml_excel as ooxml_excel
 from core.ooxml_excel import patch_workbook, scan_workbook, workbook_snapshot
 
 
@@ -51,6 +53,10 @@ def _texts(path: Path) -> dict[str, str]:
     return {item.id: item.text for item in scan_workbook(path).items}
 
 
+def _source_id(prefix: str, text: str) -> str:
+    return f"{prefix}#source={hashlib.sha256(text.encode('utf-8')).hexdigest()}"
+
+
 def _cell_texts(path: Path) -> dict[tuple[str, str], str]:
     return {(item.sheet_name, item.cell_ref): item.text for item in scan_workbook(path).items}
 
@@ -80,12 +86,12 @@ def test_scan_returns_only_text_constants_and_structural_snapshot(tmp_path: Path
     scan = scan_workbook(source)
 
     assert _texts(source) == {
-        "Process!A1#shared=0": "Header",
-        "Process!B1#shared=1": "Repeated",
-        "Process!C1#shared=1": "Repeated",
-        "Process!A2#inline": "Inline Value",
-        "Process!C3#shared=2": " Rich Text",
-        "'Hidden ! Sheet'!A1#shared=1": "Repeated",
+        _source_id("Process!A1#shared=0", "Header"): "Header",
+        _source_id("Process!B1#shared=1", "Repeated"): "Repeated",
+        _source_id("Process!C1#shared=1", "Repeated"): "Repeated",
+        _source_id("Process!A2#inline", "Inline Value"): "Inline Value",
+        _source_id("Process!C3#shared=2", " Rich Text"): " Rich Text",
+        _source_id("'Hidden ! Sheet'!A1#shared=1", "Repeated"): "Repeated",
     }
     assert all(len(item.row_context) <= 4 for item in scan.items)
     assert all(len(item.column_context) <= 4 for item in scan.items)
@@ -173,13 +179,13 @@ def test_missing_or_unknown_translation_is_rejected_atomically(tmp_path: Path):
     _fixture(source)
 
     with pytest.raises(ValueError, match="缺少"):
-        patch_workbook(source, output, {"Process!B1#shared=1": "仅此一格"})
+        patch_workbook(source, output, {_source_id("Process!B1#shared=1", "Repeated"): "仅此一格"})
     assert not output.exists()
 
     sentinel = b"existing-output"
     output.write_bytes(sentinel)
     translations = _translations(source)
-    translations["Process!Z99#inline"] = "bad"
+    translations[_source_id("Process!Z99#inline", "bad")] = "bad"
     with pytest.raises(ValueError, match="未知"):
         patch_workbook(source, output, translations)
     assert output.read_bytes() == sentinel
@@ -200,6 +206,158 @@ def test_stale_scan_ids_are_rejected_atomically(tmp_path: Path):
     with pytest.raises(ValueError, match="缺少|未知"):
         patch_workbook(changed, output, stale_translations)
     assert not output.exists()
+
+
+def test_source_text_change_with_same_shared_id_rejects_stale_scan(tmp_path: Path):
+    source = tmp_path / "input.xlsx"
+    changed = tmp_path / "changed.xlsx"
+    output = tmp_path / "output.xlsx"
+    _fixture(source)
+    stale_translations = _translations(source)
+    with zipfile.ZipFile(source) as archive:
+        shared = archive.read("xl/sharedStrings.xml").replace(b">Header<", b">Changed<")
+    _rewrite_member(source, changed, "xl/sharedStrings.xml", shared)
+
+    with pytest.raises(ValueError, match="缺少|未知"):
+        patch_workbook(changed, output, stale_translations)
+    assert not output.exists()
+
+
+def test_patch_preserves_ignorable_namespace_prefix_declarations(tmp_path: Path):
+    source = tmp_path / "namespaces.xlsx"
+    output = tmp_path / "output.xlsx"
+    members = _fixture(source)
+    members["xl/worksheets/sheet1.xml"] = members["xl/worksheets/sheet1.xml"].replace(
+        b'<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"',
+        b'<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:x14ac="http://schemas.microsoft.com/office/spreadsheetml/2009/9/ac" mc:Ignorable="x14ac"',
+    )
+    with zipfile.ZipFile(source, "w") as archive:
+        for name, data in members.items():
+            archive.writestr(name, data)
+
+    patch_workbook(source, output, _translations(source, **{"Process!A2": "命名空间"}))
+
+    with zipfile.ZipFile(output) as archive:
+        sheet = archive.read("xl/worksheets/sheet1.xml")
+    assert b'mc:Ignorable="x14ac"' in sheet
+    assert b'xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"' in sheet
+    assert b'xmlns:x14ac="http://schemas.microsoft.com/office/spreadsheetml/2009/9/ac"' in sheet
+    ooxml_excel._parse_xml(sheet, "sheet1.xml")
+
+
+def test_context_building_uses_cached_coordinates(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    source = tmp_path / "large.xlsx"
+    members = _fixture(source)
+    cells = b"".join(
+        f'<row r="{row}"><c r="A{row}" t="s"><v>0</v></c></row>'.encode() for row in range(1, 1501)
+    )
+    members["xl/worksheets/sheet1.xml"] = (
+        b'<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>'
+        + cells
+        + b"</sheetData></worksheet>"
+    )
+    members["xl/worksheets/sheet2.xml"] = b'<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData/></worksheet>'
+    with zipfile.ZipFile(source, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        for name, data in members.items():
+            archive.writestr(name, data)
+    calls = 0
+    original = ooxml_excel._coordinates
+
+    def counted(ref: str) -> tuple[int, int]:
+        nonlocal calls
+        calls += 1
+        return original(ref)
+
+    monkeypatch.setattr(ooxml_excel, "_coordinates", counted)
+    scan = scan_workbook(source)
+
+    assert len(scan.items) == 1500
+    assert calls <= 1510
+
+
+def test_scan_does_not_read_opaque_parts_into_memory(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    source = tmp_path / "input.xlsx"
+    _fixture(source)
+    read_names: list[str] = []
+    original = zipfile.ZipFile.read
+
+    def tracked_read(self, name, *args, **kwargs):
+        read_names.append(name.filename if isinstance(name, zipfile.ZipInfo) else name)
+        return original(self, name, *args, **kwargs)
+
+    monkeypatch.setattr(zipfile.ZipFile, "read", tracked_read)
+    scan_workbook(source)
+
+    assert "xl/media/image1.png" not in read_names
+    assert "xl/drawings/drawing1.xml" not in read_names
+
+
+def test_patch_streams_opaque_parts_instead_of_zipfile_read(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    source = tmp_path / "input.xlsx"
+    output = tmp_path / "output.xlsx"
+    _fixture(source)
+    translations = _translations(source, **{"Process!A2": "流式"})
+    read_names: list[str] = []
+    original = zipfile.ZipFile.read
+
+    def tracked_read(self, name, *args, **kwargs):
+        read_names.append(name.filename if isinstance(name, zipfile.ZipInfo) else name)
+        return original(self, name, *args, **kwargs)
+
+    monkeypatch.setattr(zipfile.ZipFile, "read", tracked_read)
+    patch_workbook(source, output, translations)
+
+    assert "xl/media/image1.png" not in read_names
+    assert "xl/drawings/drawing1.xml" not in read_names
+    with zipfile.ZipFile(output) as archive:
+        assert archive.read("xl/media/image1.png") == b"not-a-real-png-but-an-opaque-part"
+
+
+@pytest.mark.parametrize(
+    ("limit_name", "limit"),
+    [("_MAX_ZIP_MEMBERS", 2), ("_MAX_ZIP_MEMBER_SIZE", 10), ("_MAX_ZIP_TOTAL_SIZE", 100)],
+)
+def test_zip_metadata_limits_reject_before_reading(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, limit_name: str, limit: int
+):
+    source = tmp_path / "input.xlsx"
+    _fixture(source)
+    monkeypatch.setattr(ooxml_excel, limit_name, limit)
+
+    with pytest.raises(ValueError, match="ZIP|大小|成员"):
+        scan_workbook(source)
+
+
+def test_zip_compression_ratio_limit_rejects_bomb(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    source = tmp_path / "bomb.xlsx"
+    with zipfile.ZipFile(source, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("huge.xml", b"A" * 100_000)
+    monkeypatch.setattr(ooxml_excel, "_MAX_ZIP_COMPRESSION_RATIO", 5)
+
+    with pytest.raises(ValueError, match="压缩比|ZIP"):
+        scan_workbook(source)
+
+
+@pytest.mark.parametrize(
+    ("encoding", "declaration"),
+    [
+        ("utf-16", '<?xml version="1.0" encoding="UTF-16"?>'),
+        ("utf-16-le", '<?xml version="1.0" encoding="UTF-16"?>'),
+        ("utf-16-be", '<?xml version="1.0" encoding="UTF-16"?>'),
+        ("utf-16-le", ""),
+        ("utf-16-be", ""),
+    ],
+)
+def test_rejects_utf16_dtd_and_entity(tmp_path: Path, encoding: str, declaration: str):
+    source = tmp_path / "unsafe.xlsx"
+    xml = declaration + '<!DOCTYPE Types [<!ENTITY x "boom">]><Types>&x;</Types>'
+    payload = xml.encode(encoding)
+    with zipfile.ZipFile(source, "w") as archive:
+        archive.writestr("[Content_Types].xml", payload)
+        archive.writestr("_rels/.rels", b"<Relationships/>")
+
+    with pytest.raises(ValueError, match="不安全|DTD|实体"):
+        scan_workbook(source)
 
 
 def test_formula_reference_prevents_shared_string_translation_leak(tmp_path: Path):

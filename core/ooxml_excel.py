@@ -8,23 +8,32 @@ unchanged.
 
 from __future__ import annotations
 
+import bisect
 import copy
 import hashlib
+import io
 import os
 import posixpath
 import re
+import shutil
 import tempfile
+import unicodedata
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Mapping
 from xml.etree import ElementTree as ET
+from xml.sax.saxutils import quoteattr
 
 
 _XML_SPACE = "{http://www.w3.org/XML/1998/namespace}space"
 _MAIN_NS = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
 _MAX_CONTEXT_ITEMS = 4
 _MAX_CONTEXT_CHARS = 120
+_MAX_ZIP_MEMBERS = 10_000
+_MAX_ZIP_MEMBER_SIZE = 256 * 1024 * 1024
+_MAX_ZIP_TOTAL_SIZE = 1024 * 1024 * 1024
+_MAX_ZIP_COMPRESSION_RATIO = 1_000
 _CELL_RE = re.compile(r"^\$?([A-Za-z]{1,3})\$?([1-9][0-9]*)$")
 _SAFE_SHEET_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.]*$")
 
@@ -98,14 +107,17 @@ class _CellText:
     @property
     def item_id(self) -> str:
         reference = f"shared={self.shared_id}" if self.shared_id is not None else "inline"
-        return f"{_escape_sheet_name(self.sheet_name)}!{self.cell_ref}#{reference}"
+        source_text = unicodedata.normalize("NFC", self.text)
+        source_digest = hashlib.sha256(source_text.encode("utf-8")).hexdigest()
+        return f"{_escape_sheet_name(self.sheet_name)}!{self.cell_ref}#{reference}#source={source_digest}"
 
 
 @dataclass
 class _Package:
     path: Path
     infos: tuple[zipfile.ZipInfo, ...]
-    data: dict[str, bytes]
+    parts: dict[str, bytes]
+    namespaces: dict[str, tuple[tuple[str, str], ...]]
     comment: bytes
     workbook_part: str
     workbook_root: ET.Element
@@ -146,13 +158,45 @@ def _relationship_id(element: ET.Element) -> str | None:
     return None
 
 
-def _parse_xml(data: bytes, part: str) -> ET.Element:
-    if b"<!DOCTYPE" in data.upper() or b"<!ENTITY" in data.upper():
-        raise ValueError(f"工作簿 XML 不安全：{part}")
+def _xml_security_text(data: bytes, part: str) -> str:
+    if data.startswith((b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff")):
+        encoding = "utf-32"
+    elif data.startswith((b"\xff\xfe", b"\xfe\xff")):
+        encoding = "utf-16"
+    elif len(data) >= 4 and data[0] == 0 and data[1] != 0 and data[2] == 0:
+        encoding = "utf-16-be"
+    elif len(data) >= 4 and data[0] != 0 and data[1] == 0 and data[2] != 0 and data[3] == 0:
+        encoding = "utf-16-le"
+    elif data.startswith(b"\xef\xbb\xbf"):
+        encoding = "utf-8-sig"
+    else:
+        declaration = data[:256].decode("ascii", errors="ignore")
+        match = re.search(r"encoding\s*=\s*['\"]([^'\"]+)", declaration, re.IGNORECASE)
+        encoding = match.group(1) if match else "utf-8"
     try:
-        return ET.fromstring(data)
-    except ET.ParseError as exc:
+        return data.decode(encoding)
+    except (LookupError, UnicodeDecodeError) as exc:
+        raise ValueError(f"工作簿 XML 编码无效：{part}") from exc
+
+
+def _parse_xml_details(data: bytes, part: str) -> tuple[ET.Element, tuple[tuple[str, str], ...]]:
+    security_text = _xml_security_text(data, part).upper()
+    if "<!DOCTYPE" in security_text or "<!ENTITY" in security_text:
+        raise ValueError(f"工作簿 XML 不安全（禁止 DTD/实体）：{part}")
+    namespaces: list[tuple[str, str]] = []
+    try:
+        parser = ET.iterparse(io.BytesIO(data), events=("start-ns", "end"))
+        for event, value in parser:
+            if event == "start-ns" and value not in namespaces:
+                namespaces.append(value)
+        root = parser.root
+    except (ET.ParseError, ValueError) as exc:
         raise ValueError(f"工作簿 XML 损坏：{part}") from exc
+    return root, tuple(namespaces)
+
+
+def _parse_xml(data: bytes, part: str) -> ET.Element:
+    return _parse_xml_details(data, part)[0]
 
 
 def _normalise_target(source_part: str, target: str) -> str:
@@ -204,8 +248,9 @@ def _load_package(path: str | os.PathLike[str]) -> _Package:
     if source.suffix.lower() != ".xlsx":
         raise ValueError("仅支持未加密的 .xlsx 文件，不支持 .xls/.xlsm")
     try:
-        raw_package = source.read_bytes()
-        if raw_package.startswith(b"\xd0\xcf\x11\xe0"):
+        with source.open("rb") as raw_file:
+            signature = raw_file.read(8)
+        if signature.startswith(b"\xd0\xcf\x11\xe0"):
             raise ValueError("文件可能已加密，或不是有效的 .xlsx 文件")
         archive = zipfile.ZipFile(source, "r")
     except ValueError:
@@ -214,91 +259,117 @@ def _load_package(path: str | os.PathLike[str]) -> _Package:
         raise ValueError("XLSX 文件损坏或不是有效的 ZIP/OOXML 文件") from exc
     with archive:
         infos = tuple(archive.infolist())
+        if len(infos) > _MAX_ZIP_MEMBERS:
+            raise ValueError("XLSX ZIP 成员数量超过安全限制")
         names = [info.filename for info in infos]
         if len(names) != len(set(names)):
             raise ValueError("XLSX 包含重复的 ZIP 成员")
-        for info in infos:
-            _validate_member_name(info.filename)
-            local_encrypted = False
-            offset = info.header_offset
-            if raw_package[offset : offset + 4] == b"PK\x03\x04" and offset + 8 <= len(raw_package):
-                local_encrypted = bool(int.from_bytes(raw_package[offset + 6 : offset + 8], "little") & 1)
-            if info.flag_bits & 1 or local_encrypted:
-                raise ValueError("XLSX 文件已加密，无法读取")
-        try:
-            bad_member = archive.testzip()
-            if bad_member:
-                raise ValueError(f"XLSX 文件损坏，成员校验失败：{bad_member}")
-            data = {info.filename: archive.read(info) for info in infos}
-        except (RuntimeError, zipfile.BadZipFile, OSError) as exc:
-            message = "XLSX 文件已加密，无法读取" if "password" in str(exc).lower() else "XLSX 文件损坏，无法完整读取"
-            raise ValueError(message) from exc
+        total_size = 0
+        with source.open("rb") as raw_file:
+            for info in infos:
+                _validate_member_name(info.filename)
+                total_size += info.file_size
+                if info.file_size > _MAX_ZIP_MEMBER_SIZE:
+                    raise ValueError(f"XLSX ZIP 成员大小超过安全限制：{info.filename}")
+                if total_size > _MAX_ZIP_TOTAL_SIZE:
+                    raise ValueError("XLSX ZIP 解压后总大小超过安全限制")
+                if info.file_size and (
+                    info.compress_size == 0 or info.file_size / info.compress_size > _MAX_ZIP_COMPRESSION_RATIO
+                ):
+                    raise ValueError(f"XLSX ZIP 成员压缩比超过安全限制：{info.filename}")
+                raw_file.seek(info.header_offset)
+                local_header = raw_file.read(8)
+                local_encrypted = (
+                    local_header[:4] == b"PK\x03\x04"
+                    and len(local_header) == 8
+                    and bool(int.from_bytes(local_header[6:8], "little") & 1)
+                )
+                if info.flag_bits & 1 or local_encrypted:
+                    raise ValueError("XLSX 文件已加密，无法读取")
+        name_set = set(names)
+        parts: dict[str, bytes] = {}
+        namespaces: dict[str, tuple[tuple[str, str], ...]] = {}
+
+        def read_part(part: str) -> bytes:
+            if part not in name_set:
+                raise ValueError(f"XLSX OOXML 部件缺失：{part}")
+            if part not in parts:
+                try:
+                    parts[part] = archive.read(part)
+                except (RuntimeError, zipfile.BadZipFile, OSError) as exc:
+                    raise ValueError(f"XLSX 文件损坏，无法读取部件：{part}") from exc
+            return parts[part]
+
+        def read_xml(part: str) -> ET.Element:
+            root, prefix_map = _parse_xml_details(read_part(part), part)
+            namespaces[part] = prefix_map
+            return root
+
+        if "[Content_Types].xml" not in name_set or "_rels/.rels" not in name_set:
+            raise ValueError("XLSX OOXML 结构不完整")
+        content_types = read_xml("[Content_Types].xml")
+        root_rels = read_xml("_rels/.rels")
+        office_rel = _find_rel(root_rels, type_suffix="officeDocument")
+        if office_rel is None or office_rel.attrib.get("TargetMode") == "External":
+            raise ValueError("XLSX 缺少工作簿关系")
+        workbook_part = _normalise_target("", office_rel.attrib.get("Target", ""))
+        workbook_content_type = None
+        for override in _children(content_types, "Override"):
+            if override.attrib.get("PartName", "").lstrip("/") == workbook_part:
+                workbook_content_type = override.attrib.get("ContentType", "")
+                break
+        if workbook_content_type is None:
+            raise ValueError("XLSX 内容类型未声明工作簿主部件")
+        if "macroEnabled" in workbook_content_type:
+            raise ValueError("不支持含宏的工作簿（.xlsm），仅支持 .xlsx")
+        if not workbook_content_type.endswith("spreadsheetml.sheet.main+xml"):
+            raise ValueError("文件不是标准 .xlsx 工作簿")
+        workbook_rels_part = _rels_part(workbook_part)
+        workbook_root = read_xml(workbook_part)
+        workbook_rels_root = read_xml(workbook_rels_part)
+
+        sheet_rows: list[tuple[str, str, str]] = []
+        seen_names: set[str] = set()
+        seen_parts: set[str] = set()
+        for sheet in _descendants(workbook_root, "sheet"):
+            name = sheet.attrib.get("name", "")
+            if not name or name in seen_names:
+                raise ValueError("工作簿包含空白或重复工作表名称")
+            seen_names.add(name)
+            sheet_rel_id = _relationship_id(sheet)
+            if not sheet_rel_id:
+                raise ValueError(f"工作表关系无效：{name}")
+            rel = _find_rel(workbook_rels_root, rel_id=sheet_rel_id)
+            if rel is None or not rel.attrib.get("Type", "").rstrip("/").endswith("/worksheet"):
+                raise ValueError(f"工作表关系无效：{name}")
+            part = _normalise_target(workbook_part, rel.attrib.get("Target", ""))
+            if part not in name_set:
+                raise ValueError(f"工作表部件缺失：{name}")
+            if part in seen_parts:
+                raise ValueError(f"多个工作表引用同一部件：{name}")
+            seen_parts.add(part)
+            sheet_rows.append((name, sheet.attrib.get("state", "visible"), part))
+
+        shared_rel = _find_rel(workbook_rels_root, type_suffix="sharedStrings")
+        shared_part = None
+        shared_root = None
+        if shared_rel is not None:
+            if shared_rel.attrib.get("TargetMode") == "External":
+                raise ValueError("共享字符串关系不能指向外部资源")
+            shared_part = _normalise_target(workbook_part, shared_rel.attrib.get("Target", ""))
+            shared_root = read_xml(shared_part)
+        elif "xl/sharedStrings.xml" in name_set:
+            shared_part = "xl/sharedStrings.xml"
+            shared_root = read_xml(shared_part)
+
+        worksheet_roots = {part: read_xml(part) for _, _, part in sheet_rows}
+        for _, _, part in sheet_rows:
+            rel_part = _rels_part(part)
+            if rel_part in name_set:
+                read_part(rel_part)
         comment = archive.comment
-
-    if "[Content_Types].xml" not in data or "_rels/.rels" not in data:
-        raise ValueError("XLSX OOXML 结构不完整")
-    content_types = _parse_xml(data["[Content_Types].xml"], "[Content_Types].xml")
-    root_rels = _parse_xml(data["_rels/.rels"], "_rels/.rels")
-    office_rel = _find_rel(root_rels, type_suffix="officeDocument")
-    if office_rel is None or office_rel.attrib.get("TargetMode") == "External":
-        raise ValueError("XLSX 缺少工作簿关系")
-    workbook_part = _normalise_target("", office_rel.attrib.get("Target", ""))
-    workbook_content_type = None
-    for override in _children(content_types, "Override"):
-        if override.attrib.get("PartName", "").lstrip("/") == workbook_part:
-            workbook_content_type = override.attrib.get("ContentType", "")
-            break
-    if workbook_content_type is None:
-        raise ValueError("XLSX 内容类型未声明工作簿主部件")
-    if "macroEnabled" in workbook_content_type:
-        raise ValueError("不支持含宏的工作簿（.xlsm），仅支持 .xlsx")
-    if not workbook_content_type.endswith("spreadsheetml.sheet.main+xml"):
-        raise ValueError("文件不是标准 .xlsx 工作簿")
-    workbook_rels_part = _rels_part(workbook_part)
-    if workbook_part not in data or workbook_rels_part not in data:
-        raise ValueError("XLSX 工作簿主部件或关系部件缺失")
-    workbook_root = _parse_xml(data[workbook_part], workbook_part)
-    workbook_rels_root = _parse_xml(data[workbook_rels_part], workbook_rels_part)
-
-    sheet_rows: list[tuple[str, str, str]] = []
-    seen_names: set[str] = set()
-    seen_parts: set[str] = set()
-    for sheet in _descendants(workbook_root, "sheet"):
-        name = sheet.attrib.get("name", "")
-        if not name or name in seen_names:
-            raise ValueError("工作簿包含空白或重复工作表名称")
-        seen_names.add(name)
-        sheet_rel_id = _relationship_id(sheet)
-        if not sheet_rel_id:
-            raise ValueError(f"工作表关系无效：{name}")
-        rel = _find_rel(workbook_rels_root, rel_id=sheet_rel_id)
-        if rel is None or not rel.attrib.get("Type", "").rstrip("/").endswith("/worksheet"):
-            raise ValueError(f"工作表关系无效：{name}")
-        part = _normalise_target(workbook_part, rel.attrib.get("Target", ""))
-        if part not in data:
-            raise ValueError(f"工作表部件缺失：{name}")
-        if part in seen_parts:
-            raise ValueError(f"多个工作表引用同一部件：{name}")
-        seen_parts.add(part)
-        sheet_rows.append((name, sheet.attrib.get("state", "visible"), part))
-
-    shared_rel = _find_rel(workbook_rels_root, type_suffix="sharedStrings")
-    shared_part = None
-    shared_root = None
-    if shared_rel is not None:
-        if shared_rel.attrib.get("TargetMode") == "External":
-            raise ValueError("共享字符串关系不能指向外部资源")
-        shared_part = _normalise_target(workbook_part, shared_rel.attrib.get("Target", ""))
-        if shared_part not in data:
-            raise ValueError("共享字符串部件缺失")
-        shared_root = _parse_xml(data[shared_part], shared_part)
-    elif "xl/sharedStrings.xml" in data:
-        shared_part = "xl/sharedStrings.xml"
-        shared_root = _parse_xml(data[shared_part], shared_part)
-
-    worksheet_roots = {part: _parse_xml(data[part], part) for _, _, part in sheet_rows}
     return _Package(
-        source, infos, data, comment, workbook_part, workbook_root,
+        source, infos, parts, namespaces, comment, workbook_part, workbook_root,
         workbook_rels_part, workbook_rels_root, tuple(sheet_rows),
         shared_part, shared_root, worksheet_roots,
     )
@@ -420,21 +491,36 @@ def _context_value(cell: _CellText) -> str:
 def scan_workbook(path: str | os.PathLike[str]) -> WorkbookScan:
     package = _load_package(path)
     cells = _collect_cells(package)
-    by_sheet: dict[str, list[_CellText]] = {}
+    coordinates = {id(cell): _coordinates(cell.cell_ref) for cell in cells}
+    rows: dict[tuple[str, int], list[tuple[int, _CellText]]] = {}
+    columns: dict[tuple[str, int], list[tuple[int, _CellText]]] = {}
     for cell in cells:
-        by_sheet.setdefault(cell.sheet_name, []).append(cell)
+        row, col = coordinates[id(cell)]
+        rows.setdefault((cell.sheet_name, row), []).append((col, cell))
+        columns.setdefault((cell.sheet_name, col), []).append((row, cell))
+    for entries in rows.values():
+        entries.sort(key=lambda entry: entry[0])
+    for entries in columns.values():
+        entries.sort(key=lambda entry: entry[0])
     items: list[ExcelTextItem] = []
     for cell in cells:
-        row, col = _coordinates(cell.cell_ref)
-        peers = by_sheet[cell.sheet_name]
-        row_peers = sorted(
-            (other for other in peers if other is not cell and _coordinates(other.cell_ref)[0] == row),
-            key=lambda other: _coordinates(other.cell_ref)[1],
-        )[:_MAX_CONTEXT_ITEMS]
-        column_peers = sorted(
-            (other for other in peers if other is not cell and _coordinates(other.cell_ref)[1] == col),
-            key=lambda other: (abs(_coordinates(other.cell_ref)[0] - row), _coordinates(other.cell_ref)[0]),
-        )[:_MAX_CONTEXT_ITEMS]
+        row, col = coordinates[id(cell)]
+        row_candidates = rows[(cell.sheet_name, row)][:_MAX_CONTEXT_ITEMS + 1]
+        row_peers = [other for _, other in row_candidates if other is not cell][:_MAX_CONTEXT_ITEMS]
+        column_entries = columns[(cell.sheet_name, col)]
+        position = bisect.bisect_left(column_entries, row, key=lambda entry: entry[0])
+        left = position - 1
+        right = position + 1
+        column_peers: list[_CellText] = []
+        while len(column_peers) < _MAX_CONTEXT_ITEMS and (left >= 0 or right < len(column_entries)):
+            left_distance = row - column_entries[left][0] if left >= 0 else float("inf")
+            right_distance = column_entries[right][0] - row if right < len(column_entries) else float("inf")
+            if left_distance <= right_distance:
+                column_peers.append(column_entries[left][1])
+                left -= 1
+            else:
+                column_peers.append(column_entries[right][1])
+                right += 1
         items.append(
             ExcelTextItem(
                 cell.item_id, cell.sheet_name, cell.cell_ref, cell.text, cell.shared_id,
@@ -464,7 +550,15 @@ def _freeze_xml_element(element: ET.Element) -> tuple[object, ...]:
 
 
 def _part_digests(package: _Package, names: tuple[str, ...]) -> tuple[tuple[str, str], ...]:
-    return tuple((name, hashlib.sha256(package.data[name]).hexdigest()) for name in names)
+    result = []
+    with zipfile.ZipFile(package.path, "r") as archive:
+        for name in names:
+            digest = hashlib.sha256()
+            with archive.open(name, "r") as member:
+                for chunk in iter(lambda: member.read(1024 * 1024), b""):
+                    digest.update(chunk)
+            result.append((name, digest.hexdigest()))
+    return tuple(result)
 
 
 def _snapshot(package: _Package) -> WorkbookSnapshot:
@@ -492,7 +586,7 @@ def _snapshot(package: _Package) -> WorkbookSnapshot:
         merge_refs = tuple(node.attrib.get("ref", "") for node in _descendants(root, "mergeCell"))
         merges.append((sheet_name, merge_refs))
         rel_part = _rels_part(part)
-        rels = _relationships(_parse_xml(package.data[rel_part], rel_part)) if rel_part in package.data else ()
+        rels = _relationships(_parse_xml(package.parts[rel_part], rel_part)) if rel_part in package.parts else ()
         worksheet_rels.append((sheet_name, rels))
         print_settings.append((sheet_name, tuple(_freeze_element(child) for child in root if _local_name(child.tag) in printable)))
 
@@ -500,11 +594,12 @@ def _snapshot(package: _Package) -> WorkbookSnapshot:
     for node in _descendants(package.workbook_root, "definedName"):
         attrs = tuple(sorted((key, value) for key, value in node.attrib.items()))
         defined_names.append(attrs + (("#text", node.text or ""),))
-    drawing_parts = tuple(sorted(name for name in package.data if name.startswith("xl/drawings/") and "/_rels/" not in name))
-    media_parts = tuple(sorted(name for name in package.data if name.startswith("xl/media/") and not name.endswith("/")))
-    drawing_rels = tuple(sorted(name for name in package.data if name.startswith("xl/drawings/_rels/") and not name.endswith("/")))
+    package_names = {info.filename for info in package.infos}
+    drawing_parts = tuple(sorted(name for name in package_names if name.startswith("xl/drawings/") and "/_rels/" not in name))
+    media_parts = tuple(sorted(name for name in package_names if name.startswith("xl/media/") and not name.endswith("/")))
+    drawing_rels = tuple(sorted(name for name in package_names if name.startswith("xl/drawings/_rels/") and not name.endswith("/")))
     worksheet_rels_parts = tuple(
-        sorted(_rels_part(part) for _, _, part in package.sheets if _rels_part(part) in package.data)
+        sorted(_rels_part(part) for _, _, part in package.sheets if _rels_part(part) in package_names)
     )
     return WorkbookSnapshot(
         tuple(name for name, _, _ in package.sheets),
@@ -548,9 +643,29 @@ def _convert_shared_cell_to_inline(cell: _CellText, source_si: ET.Element, trans
     _set_translation(inline, translation)
 
 
-def _serialise(root: ET.Element) -> bytes:
-    ET.register_namespace("", _MAIN_NS)
-    return ET.tostring(root, encoding="utf-8", xml_declaration=True)
+def _serialise(root: ET.Element, namespaces: tuple[tuple[str, str], ...]) -> bytes:
+    for prefix, uri in namespaces:
+        if prefix == "xml" or re.fullmatch(r"ns\d+", prefix or ""):
+            continue
+        try:
+            ET.register_namespace(prefix, uri)
+        except ValueError:
+            continue
+    payload = ET.tostring(root, encoding="utf-8", xml_declaration=True)
+    declaration_end = payload.find(b"?>")
+    root_start = payload.find(b"<", declaration_end + 2)
+    root_end = payload.find(b">", root_start)
+    if root_start < 0 or root_end < 0:
+        raise ValueError("无法序列化工作表 XML")
+    opening_tag = payload[root_start:root_end]
+    declarations = []
+    for prefix, uri in namespaces:
+        attribute = b"xmlns" + ((b":" + prefix.encode("utf-8")) if prefix else b"") + b"="
+        if attribute not in opening_tag:
+            declarations.append(b" " + attribute + quoteattr(uri).encode("utf-8"))
+    if declarations:
+        payload = payload[:root_end] + b"".join(declarations) + payload[root_end:]
+    return payload
 
 
 def patch_workbook(
@@ -614,9 +729,9 @@ def patch_workbook(
     for part in changed_parts:
         if package.shared_part == part:
             assert package.shared_root is not None
-            replacements[part] = _serialise(package.shared_root)
+            replacements[part] = _serialise(package.shared_root, package.namespaces.get(part, ()))
         else:
-            replacements[part] = _serialise(package.worksheet_roots[part])
+            replacements[part] = _serialise(package.worksheet_roots[part], package.namespaces.get(part, ()))
 
     destination = Path(out)
     destination.parent.mkdir(parents=True, exist_ok=True)
@@ -624,10 +739,15 @@ def patch_workbook(
     try:
         with tempfile.NamedTemporaryFile(prefix=f".{destination.name}.", suffix=".tmp", dir=destination.parent, delete=False) as temp:
             temp_name = temp.name
-        with zipfile.ZipFile(temp_name, "w") as target:
+        with zipfile.ZipFile(package.path, "r") as source_archive, zipfile.ZipFile(temp_name, "w") as target:
             target.comment = package.comment
             for info in package.infos:
-                target.writestr(copy.copy(info), replacements.get(info.filename, package.data[info.filename]))
+                output_info = copy.copy(info)
+                if info.filename in replacements:
+                    target.writestr(output_info, replacements[info.filename])
+                else:
+                    with source_archive.open(info, "r") as source_member, target.open(output_info, "w") as target_member:
+                        shutil.copyfileobj(source_member, target_member, length=1024 * 1024)
         os.replace(temp_name, destination)
         temp_name = None
     except Exception:
