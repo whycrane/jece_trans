@@ -12,10 +12,20 @@ _semaphores: dict[tuple[int, str, int], asyncio.Semaphore] = {}
 
 
 def get_profile(role: str, cfg: dict | None = None) -> dict:
+    return resolve_profile(role, cfg)[1]
+
+
+def resolve_profile(role: str, cfg: dict | None = None) -> tuple[str, dict]:
+    """Return the canonical runtime role and profile without mutating public config."""
     cfg = cfg or config_store.get()
     profile = copy.deepcopy((cfg.get("model_profiles") or {}).get(role) or {})
     if role == "engineering_context_model" and not _complete(profile):
-        profile = get_profile("translation_model", cfg)
+        return "translation_model", _profile_for_role("translation_model", cfg)
+    return role, _profile_for_role(role, cfg, profile)
+
+
+def _profile_for_role(role: str, cfg: dict, profile: dict | None = None) -> dict:
+    profile = copy.deepcopy((cfg.get("model_profiles") or {}).get(role) or {}) if profile is None else profile
     if role == "translation_model" and not profile.get("base_url"):
         profile.update(enabled=not cfg.get("use_mock"), base_url=cfg.get("base_url", ""),
                        api_key=cfg.get("api_key", ""), model=cfg.get("model", ""))
@@ -48,10 +58,10 @@ def public_profiles(cfg: dict | None = None) -> dict:
 @asynccontextmanager
 async def role_limit(role: str, cfg: dict | None = None):
     """Enforce each role's configured process-local concurrency limit."""
-    profile = get_profile(role, cfg)
+    canonical_role, profile = resolve_profile(role, cfg)
     limit = max(1, int(profile.get("concurrency") or 1))
     loop = asyncio.get_running_loop()
-    key = (id(loop), role, limit)
+    key = (id(loop), canonical_role, limit)
     sem = _semaphores.setdefault(key, asyncio.Semaphore(limit))
     async with sem:
         yield

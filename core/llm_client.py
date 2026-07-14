@@ -16,7 +16,7 @@ from copy import deepcopy
 
 import config_store
 from config import settings
-from core.model_profiles import get_profile, role_limit
+from core.model_profiles import resolve_profile, role_limit
 
 SYSTEM_PROMPT = (
     "你是石油化工领域 PID 工艺图纸的专业翻译，把英文术语/短句准确译为简体中文。"
@@ -107,7 +107,7 @@ class LLMClient:
         cfg = cfg or config_store.get()
         if cfg.get("use_mock"):
             raise RuntimeError("mock 模式不提供结构化模型响应；请注入确定性的测试 LLM")
-        profile = get_profile(role, cfg)
+        resolved_role, profile = resolve_profile(role, cfg)
         if not profile.get("enabled") or not profile.get("base_url") or not profile.get("model"):
             raise RuntimeError(f"模型角色 {role} 未配置")
 
@@ -122,7 +122,7 @@ class LLMClient:
         )
         messages = [{"role": "system", "content": system}, {"role": "user", "content": user}]
         response_format = {"type": "json_object"} if call_cfg["json_mode"] else None
-        async with role_limit(role, cfg):
+        async with role_limit(resolved_role, cfg):
             content = await self._call(messages, call_cfg["model"], call_cfg, response_format)
         return _require_json_object(content)
 
