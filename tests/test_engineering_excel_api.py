@@ -16,6 +16,7 @@ from sqlalchemy.orm import sessionmaker
 import engineering_excel_api as api
 import app as app_module
 import database
+import legacy_cleanup
 import task_queue
 import worker
 from app import app
@@ -60,11 +61,15 @@ def isolated_paths(tmp_path, monkeypatch, db_session):
     monkeypatch.setattr(api, "OUTPUT_DIR", outputs)
     monkeypatch.setattr(worker, "DATA_DIR", data)
     monkeypatch.setattr(worker, "OUTPUT_DIR", outputs)
+    monkeypatch.setattr(legacy_cleanup, "DATA_DIR", data)
+    monkeypatch.setattr(legacy_cleanup, "UPLOAD_DIR", uploads)
+    monkeypatch.setattr(legacy_cleanup, "OUTPUT_DIR", outputs)
     factory = sessionmaker(bind=db_session.bind, expire_on_commit=False)
     monkeypatch.setattr(api, "SessionLocal", factory)
     monkeypatch.setattr(worker, "SessionLocal", factory)
     monkeypatch.setattr(task_queue, "SessionLocal", factory)
     monkeypatch.setattr(database, "SessionLocal", factory)
+    monkeypatch.setattr(legacy_cleanup, "SessionLocal", factory)
     monkeypatch.setattr(api, "enqueue", lambda *_args: "rq")
     yield SimpleNamespace(data=data, uploads=uploads, outputs=outputs, factory=factory)
     app.dependency_overrides.clear()

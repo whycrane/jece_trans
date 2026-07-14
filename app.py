@@ -35,6 +35,7 @@ from engineering_excel_api import (
     cleanup_expired_engineering_excel,
     router as engineering_excel_router,
 )
+from legacy_cleanup import cleanup_legacy_jobs
 
 MASK = "********"
 
@@ -73,11 +74,15 @@ def _spawn(coro, job_id: str | None = None) -> None:
 
 # Database-driven cleanup only.  Persistent document/task storage must never be
 # swept by directory mtime because an old file can still be actively referenced.
-def _clean_old() -> None:
+def _clean_old(active_legacy_ids: tuple[str, ...] | None = None) -> None:
     try:
         cleanup_expired_engineering_excel(reason="scheduled")
     except Exception as err:
         logging.getLogger("uvicorn.error").warning("工程 Excel 清理失败：%s", err)
+    try:
+        cleanup_legacy_jobs(active_ids=active_legacy_ids if active_legacy_ids is not None else tuple(_tasks))
+    except Exception as err:
+        logging.getLogger("uvicorn.error").warning("旧临时任务清理失败：%s", type(err).__name__)
     try:
         from database import SessionLocal
         from document_store import purge_expired_content
@@ -91,7 +96,9 @@ def _clean_old() -> None:
 
 async def _cleanup_loop() -> None:
     while True:
-        await asyncio.to_thread(_clean_old)
+        # Snapshot on the event-loop thread; the cleanup worker never iterates a
+        # dict concurrently mutated by asyncio task callbacks.
+        await asyncio.to_thread(_clean_old, tuple(_tasks))
         await asyncio.sleep(300)
 
 
