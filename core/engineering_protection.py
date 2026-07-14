@@ -82,7 +82,7 @@ _CHEMICAL = re.compile(
     r"(?=[A-Za-z0-9]*[a-z0-9])(?:[A-Z][a-z]?\d*){2,})(?![A-Za-z0-9])"
 )
 _ABBREVIATION = re.compile(
-    r"(?<!\w)(?:DCS|SIS|ESD|PLC|HMI|TSO|FC|FO|NO|NC|LO|LC)(?!\w)"
+    r"(?<!\w)(?:D/P|DCS|SIS|ESD|PLC|HMI|TSO|FC|FO|NO|NC|LO|LC)(?!\w)"
 )
 
 # Earlier entries are higher priority. Length breaks ties within a class.

@@ -1,0 +1,448 @@
+"""Secure, lossless discovery and patching of visible DOCX text.
+
+Only WordprocessingML text nodes in explicitly supported visible story parts are
+changed.  Every other OPC member is copied byte-for-byte and structural
+fingerprints make accidental layout changes a hard failure.
+"""
+from __future__ import annotations
+
+import codecs
+import copy
+import hashlib
+import os
+import posixpath
+import re
+import tempfile
+import unicodedata
+import zipfile
+import zlib
+from dataclasses import dataclass
+from pathlib import Path, PurePosixPath
+from typing import Mapping
+
+from lxml import etree as ET
+
+from core.engineering_protection import protect_engineering_text
+
+
+W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+R = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+PKG_R = "http://schemas.openxmlformats.org/package/2006/relationships"
+XML_SPACE = "{http://www.w3.org/XML/1998/namespace}space"
+NS = {"w": W, "r": R}
+_STORY = re.compile(r"^word/(?:document|header[^/]*|footer[^/]*|footnotes|endnotes)\.xml$")
+_PURE_CODE = re.compile(r"^[\s\W_]*(?:[A-Z][A-Z0-9]*(?:[/.-][A-Z0-9]+)*|\d+(?:[./-]\d+)*)(?:[\s,;:+()/-]+(?:[A-Z][A-Z0-9]*(?:[/.-][A-Z0-9]+)*|\d+(?:[./-]\d+)*))*[\s\W_]*$")
+_MAX_MEMBERS = 10_000
+_MAX_MEMBER = 256 * 1024 * 1024
+_MAX_TOTAL = 1024 * 1024 * 1024
+_MAX_RATIO = 1_000
+_MAX_XML = 32 * 1024 * 1024
+_MAX_XML_TOTAL = 128 * 1024 * 1024
+_READ_ERRORS = (zipfile.BadZipFile, RuntimeError, EOFError, zlib.error)
+
+
+@dataclass(frozen=True)
+class DocxTextItem:
+    id: str
+    part: str
+    paragraph_index: int
+    text: str
+    in_textbox: bool
+    run_count: int
+    context: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class DocxSnapshot:
+    parts: tuple[str, ...]
+    non_text_member_hashes: tuple[tuple[str, str], ...]
+    story_structure_hashes: tuple[tuple[str, str], ...]
+    preserved_text_hashes: tuple[tuple[str, str], ...]
+    textbox_count: int
+    image_relationships: tuple[tuple[str, str, str, str, str], ...]
+    section_break_count: int
+    page_break_count: int
+    non_text_xml_node_count: int
+    paragraph_count: int
+    run_count: int
+
+
+@dataclass(frozen=True)
+class DocxScan:
+    items: tuple[DocxTextItem, ...]
+    snapshot: DocxSnapshot
+
+
+def _lname(tag: object) -> str:
+    return tag.rsplit("}", 1)[-1] if isinstance(tag, str) else ""
+
+
+def _xml_encoding(data: bytes) -> str:
+    if data.startswith((b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff")):
+        return "utf-32"
+    if data.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return "utf-16"
+    if data.startswith(b"\x00\x00\x00<"):
+        return "utf-32-be"
+    if data.startswith(b"<\x00\x00\x00"):
+        return "utf-32-le"
+    if len(data) >= 4 and data[0] == 0 and data[2] == 0:
+        return "utf-16-be"
+    if len(data) >= 4 and data[1] == 0 and data[3] == 0:
+        return "utf-16-le"
+    head = data[:256].decode("ascii", "ignore")
+    match = re.search(r"encoding\s*=\s*['\"]([^'\"]+)", head, re.I)
+    return match.group(1) if match else "utf-8-sig" if data.startswith(b"\xef\xbb\xbf") else "utf-8"
+
+
+def _reject_dtd(data: bytes, part: str) -> None:
+    try:
+        decoder = codecs.getincrementaldecoder(_xml_encoding(data))(errors="strict")
+        tail = ""
+        for offset in range(0, len(data), 65536):
+            value = tail + decoder.decode(data[offset:offset + 65536], final=False)
+            if "<!DOCTYPE" in value.upper() or "<!ENTITY" in value.upper():
+                raise ValueError(f"DOCX XML 不安全（禁止 DTD/实体）：{part}")
+            tail = value[-16:]
+        value = tail + decoder.decode(b"", final=True)
+        if "<!DOCTYPE" in value.upper() or "<!ENTITY" in value.upper():
+            raise ValueError(f"DOCX XML 不安全（禁止 DTD/实体）：{part}")
+    except (LookupError, UnicodeDecodeError) as exc:
+        raise ValueError(f"DOCX XML 编码无效：{part}") from exc
+
+
+def _parse(data: bytes, part: str) -> ET._Element:
+    _reject_dtd(data, part)
+    try:
+        root = ET.fromstring(data, parser=ET.XMLParser(resolve_entities=False, load_dtd=False, no_network=True, huge_tree=False))
+    except ET.XMLSyntaxError as exc:
+        raise ValueError(f"DOCX XML 损坏：{part}") from exc
+    info = root.getroottree().docinfo
+    dtds = (info.internalDTD, info.externalDTD)
+    if info.doctype or any(d is not None for d in dtds) or any(d is not None and tuple(d.iterentities()) for d in dtds):
+        raise ValueError(f"DOCX XML 不安全（禁止 DOCTYPE/实体声明）：{part}")
+    return root
+
+
+def _member_name(name: str) -> None:
+    path = PurePosixPath(name.replace("\\", "/"))
+    if not name or name.startswith(("/", "\\")) or "\\" in name or ".." in path.parts:
+        raise ValueError("DOCX 包含非法成员路径")
+
+
+def _open_checked(path: Path) -> tuple[zipfile.ZipFile, tuple[zipfile.ZipInfo, ...]]:
+    if path.suffix.lower() != ".docx":
+        raise ValueError("仅支持 .docx 文件（禁止 .docm/宏文档）")
+    try:
+        archive = zipfile.ZipFile(path)
+        infos = tuple(archive.infolist())
+    except _READ_ERRORS as exc:
+        raise ValueError("DOCX 文件损坏或已加密") from exc
+    names: set[str] = set()
+    total = 0
+    if len(infos) > _MAX_MEMBERS:
+        archive.close(); raise ValueError("DOCX 成员数量超过安全上限")
+    for info in infos:
+        _member_name(info.filename)
+        if info.filename in names:
+            archive.close(); raise ValueError("DOCX 包含重复成员")
+        names.add(info.filename)
+        if info.flag_bits & 0x1:
+            archive.close(); raise ValueError("DOCX 已加密，无法处理")
+        if info.file_size > _MAX_MEMBER:
+            archive.close(); raise ValueError("DOCX 成员超过安全上限")
+        total += info.file_size
+        if total > _MAX_TOTAL:
+            archive.close(); raise ValueError("DOCX 展开大小超过安全上限")
+        if info.file_size and info.compress_size == 0:
+            archive.close(); raise ValueError("DOCX 压缩信息异常")
+        if info.compress_size and info.file_size / info.compress_size > _MAX_RATIO:
+            archive.close(); raise ValueError("DOCX 压缩比超过安全上限")
+    if "[Content_Types].xml" not in names or "word/document.xml" not in names:
+        archive.close(); raise ValueError("不是有效的 DOCX 文件")
+    if any(name.lower().endswith("vbaproject.bin") for name in names):
+        archive.close(); raise ValueError("禁止处理含宏的 DOCX")
+    return archive, infos
+
+
+def _read_member(archive: zipfile.ZipFile, info: zipfile.ZipInfo) -> tuple[bytes, str]:
+    digest = hashlib.sha256()
+    chunks: list[bytes] = []
+    try:
+        with archive.open(info) as stream:
+            while chunk := stream.read(65536):
+                digest.update(chunk); chunks.append(chunk)
+    except _READ_ERRORS as exc:
+        raise ValueError(f"DOCX 成员校验失败：{info.filename}") from exc
+    data = b"".join(chunks)
+    if len(data) != info.file_size:
+        raise ValueError(f"DOCX 成员长度不一致：{info.filename}")
+    return data, digest.hexdigest()
+
+
+def _hash_member(archive: zipfile.ZipFile, info: zipfile.ZipInfo) -> str:
+    digest = hashlib.sha256()
+    size = 0
+    try:
+        with archive.open(info) as stream:
+            while chunk := stream.read(65536):
+                size += len(chunk); digest.update(chunk)
+    except _READ_ERRORS as exc:
+        raise ValueError(f"DOCX 成员校验失败：{info.filename}") from exc
+    if size != info.file_size:
+        raise ValueError(f"DOCX 成员长度不一致：{info.filename}")
+    return digest.hexdigest()
+
+
+def _copy_member(archive: zipfile.ZipFile, target: zipfile.ZipFile, info: zipfile.ZipInfo) -> None:
+    size = 0
+    try:
+        with archive.open(info) as source, target.open(copy.copy(info), "w") as destination:
+            while chunk := source.read(65536):
+                size += len(chunk); destination.write(chunk)
+    except _READ_ERRORS as exc:
+        raise ValueError(f"DOCX 成员校验失败：{info.filename}") from exc
+    if size != info.file_size:
+        raise ValueError(f"DOCX 成员长度不一致：{info.filename}")
+
+
+def _is_hidden_or_deleted(node: ET._Element, paragraph: ET._Element) -> bool:
+    current = node.getparent()
+    while current is not None and current is not paragraph:
+        name = _lname(current.tag)
+        if name in {"del", "moveFrom", "fldSimple"}:
+            return True
+        if name == "r":
+            rpr = next((child for child in current if _lname(child.tag) == "rPr"), None)
+            if rpr is not None:
+                for child in rpr:
+                    if _lname(child.tag) in {"vanish", "webHidden"} and child.get(f"{{{W}}}val", "true").lower() not in {"0", "false", "off", "no"}:
+                        return True
+        current = current.getparent()
+    return False
+
+
+def _nearest_paragraph(node: ET._Element) -> ET._Element | None:
+    current = node.getparent()
+    while current is not None:
+        if _lname(current.tag) == "p":
+            return current
+        current = current.getparent()
+    return None
+
+
+def _text_nodes(paragraph: ET._Element) -> tuple[ET._Element, ...]:
+    result: list[ET._Element] = []
+    field_depth = 0
+    field_result = False
+    for node in paragraph.iter():
+        if node is paragraph or _nearest_paragraph(node) is not paragraph:
+            continue
+        name = _lname(node.tag)
+        if name == "fldChar":
+            kind = node.get(f"{{{W}}}fldCharType", "")
+            if kind == "begin": field_depth += 1; field_result = False
+            elif kind == "separate" and field_depth: field_result = True
+            elif kind == "end" and field_depth: field_depth -= 1; field_result = False
+        elif name == "t" and not field_depth and not field_result and not _is_hidden_or_deleted(node, paragraph):
+            result.append(node)
+    return tuple(result)
+
+
+def _in_textbox(paragraph: ET._Element) -> bool:
+    return any(_lname(parent.tag) == "txbxContent" for parent in paragraph.iterancestors())
+
+
+def _source_id(part: str, index: int, textbox: bool, text: str) -> str:
+    digest = hashlib.sha256(unicodedata.normalize("NFC", text).encode()).hexdigest()
+    return f"{part}#p={index}#textbox={int(textbox)}#source={digest}"
+
+
+def _is_translatable(text: str) -> bool:
+    stripped = text.strip()
+    if not stripped or not re.search(r"[A-Za-z]", stripped):
+        return False
+    if _PURE_CODE.fullmatch(stripped):
+        return False
+    protected = protect_engineering_text(stripped)
+    return bool(re.search(r"[A-Za-z]", protected.text))
+
+
+def _story_items(part: str, root: ET._Element) -> tuple[DocxTextItem, ...]:
+    raw: list[tuple[int, str, bool, int]] = []
+    for index, paragraph in enumerate(root.iter(f"{{{W}}}p")):
+        nodes = _text_nodes(paragraph)
+        text = "".join(node.text or "" for node in nodes)
+        if _is_translatable(text):
+            runs = {node.getparent() for node in nodes if node.getparent() is not None}
+            raw.append((index, text, _in_textbox(paragraph), len(runs)))
+    items: list[DocxTextItem] = []
+    for pos, (index, text, textbox, runs) in enumerate(raw):
+        context = tuple(value[1][:120] for value in raw[max(0, pos - 1):pos] + raw[pos + 1:pos + 2])
+        items.append(DocxTextItem(_source_id(part, index, textbox, text), part, index, text, textbox, runs, context))
+    return tuple(items)
+
+
+def _structure_digest(root: ET._Element) -> str:
+    clone = copy.deepcopy(root)
+    for node in clone.iter(f"{{{W}}}t"):
+        node.text = None
+        node.attrib.pop(XML_SPACE, None)
+    return hashlib.sha256(ET.tostring(clone, method="c14n", with_comments=True)).hexdigest()
+
+
+def _rel_source(part: str) -> str:
+    if "/_rels/" not in part or not part.endswith(".rels"):
+        return ""
+    directory, filename = part.rsplit("/_rels/", 1)
+    return posixpath.join(directory, filename[:-5])
+
+
+def _snapshot(
+    parts: tuple[str, ...], digests: Mapping[str, str],
+    roots: Mapping[str, ET._Element], relationship_roots: Mapping[str, ET._Element],
+) -> DocxSnapshot:
+    story = tuple(sorted(roots))
+    opaque = tuple(sorted((name, value) for name, value in digests.items() if name not in story))
+    structure = tuple((name, _structure_digest(roots[name])) for name in story)
+    preserved: list[tuple[str, str]] = []
+    for name in story:
+        root = roots[name]
+        mutable: set[ET._Element] = set()
+        for paragraph in root.iter(f"{{{W}}}p"):
+            nodes = _text_nodes(paragraph)
+            # Eligibility can change after English becomes Chinese, so the
+            # structural gate identifies mutable locations by visibility, not
+            # by their current language. Hidden/deleted/field-result text is
+            # absent from ``_text_nodes`` and remains fingerprinted below.
+            mutable.update(nodes)
+        values = tuple(
+            (node.text or "", node.get(XML_SPACE, ""))
+            for node in root.iter(f"{{{W}}}t") if node not in mutable
+        )
+        preserved.append((name, hashlib.sha256(repr(values).encode("utf-8")).hexdigest()))
+    paragraphs = sum(len(root.findall(f".//{{{W}}}p")) for root in roots.values())
+    runs = sum(len(root.findall(f".//{{{W}}}r")) for root in roots.values())
+    textboxes = sum(len(root.findall(f".//{{{W}}}txbxContent")) for root in roots.values())
+    sections = sum(len(root.findall(f".//{{{W}}}sectPr")) for root in roots.values())
+    page_breaks = sum(1 for root in roots.values() for br in root.findall(f".//{{{W}}}br") if br.get(f"{{{W}}}type") == "page")
+    non_text = sum(1 for root in roots.values() for node in root.iter() if _lname(node.tag) != "t")
+    images: list[tuple[str, str, str, str, str]] = []
+    for name, root in relationship_roots.items():
+        for rel in root:
+            if _lname(rel.tag) == "Relationship" and rel.get("Type", "").rstrip("/").endswith("/image"):
+                images.append((_rel_source(name), rel.get("Id", ""), rel.get("Type", ""), rel.get("Target", ""), rel.get("TargetMode", "")))
+    return DocxSnapshot(tuple(parts), opaque, structure, tuple(preserved), textboxes, tuple(sorted(images)), sections, page_breaks, non_text, paragraphs, runs)
+
+
+def scan_docx(path: str | os.PathLike[str]) -> DocxScan:
+    source = Path(path)
+    archive, infos = _open_checked(source)
+    roots: dict[str, ET._Element] = {}
+    relationship_roots: dict[str, ET._Element] = {}
+    digests: dict[str, str] = {}
+    xml_total = 0
+    items: list[DocxTextItem] = []
+    valid_main_content_type = False
+    try:
+        for info in infos:
+            is_xml = info.filename.endswith((".xml", ".rels"))
+            if is_xml:
+                data, digest = _read_member(archive, info)
+            else:
+                data = b""
+                digest = _hash_member(archive, info)
+            digests[info.filename] = digest
+            if is_xml:
+                if info.file_size > _MAX_XML: raise ValueError("DOCX XML 部件超过安全上限")
+                xml_total += info.file_size
+                if xml_total > _MAX_XML_TOTAL: raise ValueError("DOCX XML 总大小超过安全上限")
+                root = _parse(data, info.filename)
+                if _STORY.fullmatch(info.filename):
+                    roots[info.filename] = root
+                elif info.filename.endswith(".rels"):
+                    relationship_roots[info.filename] = root
+                if info.filename == "[Content_Types].xml":
+                    content_values = [value for node in (root, *root) for value in node.attrib.values()]
+                    if any("macroEnabled" in value for value in content_values):
+                        raise ValueError("禁止处理含宏的 DOCX")
+                    valid_main_content_type = any(
+                        node.get("PartName") == "/word/document.xml"
+                        and "wordprocessingml.document.main+xml" in node.get("ContentType", "")
+                        for node in root
+                    )
+            if _STORY.fullmatch(info.filename):
+                root = roots[info.filename]
+                items.extend(_story_items(info.filename, root))
+        if not valid_main_content_type:
+            raise ValueError("DOCX 主文档内容类型无效")
+        return DocxScan(tuple(items), _snapshot(tuple(info.filename for info in infos), digests, roots, relationship_roots))
+    finally:
+        archive.close()
+
+
+def docx_snapshot(path: str | os.PathLike[str]) -> DocxSnapshot:
+    return scan_docx(path).snapshot
+
+
+def _serialize(root: ET._Element) -> bytes:
+    info = root.getroottree().docinfo
+    return ET.tostring(root, encoding=info.encoding or "UTF-8", xml_declaration=True, standalone=info.standalone if info.standalone in (True, False) else None)
+
+
+def patch_docx(source: str | os.PathLike[str], output: str | os.PathLike[str], translations: Mapping[str, str]) -> None:
+    source_path, output_path = Path(source), Path(output)
+    if source_path.resolve() == output_path.resolve():
+        raise ValueError("DOCX 输出不能覆盖源文件")
+    if not isinstance(translations, Mapping) or any(not isinstance(k, str) or not isinstance(v, str) for k, v in translations.items()):
+        raise ValueError("DOCX 翻译必须是 ID 到字符串的映射")
+    scan = scan_docx(source_path)
+    expected = {item.id for item in scan.items}
+    if set(translations) != expected or len(translations) != len(expected):
+        raise ValueError("DOCX 翻译 ID 集与扫描结果不一致")
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    temp: Path | None = None
+    archive, infos = _open_checked(source_path)
+    by_part: dict[str, list[DocxTextItem]] = {}
+    for item in scan.items: by_part.setdefault(item.part, []).append(item)
+    try:
+        with tempfile.NamedTemporaryFile(prefix=f".{output_path.name}.", suffix=".docx", dir=output_path.parent, delete=False) as handle:
+            temp = Path(handle.name)
+        with zipfile.ZipFile(temp, "w") as target:
+            target.comment = archive.comment
+            for info in infos:
+                if info.filename in by_part:
+                    data, _ = _read_member(archive, info)
+                    root = _parse(data, info.filename)
+                    paragraphs = list(root.iter(f"{{{W}}}p"))
+                    for item in by_part[info.filename]:
+                        if item.paragraph_index >= len(paragraphs): raise ValueError("DOCX 源文结构已变化")
+                        paragraph = paragraphs[item.paragraph_index]
+                        nodes = _text_nodes(paragraph)
+                        current = "".join(node.text or "" for node in nodes)
+                        if _source_id(item.part, item.paragraph_index, item.in_textbox, current) != item.id:
+                            raise ValueError("DOCX 源文已变化，拒绝回填")
+                        if not nodes: raise ValueError("DOCX 源文结构已变化")
+                        value = translations[item.id]
+                        nodes[0].text = value
+                        if value[:1].isspace() or value[-1:].isspace(): nodes[0].set(XML_SPACE, "preserve")
+                        else: nodes[0].attrib.pop(XML_SPACE, None)
+                        for node in nodes[1:]:
+                            node.text = None; node.attrib.pop(XML_SPACE, None)
+                    data = _serialize(root)
+                    target.writestr(copy.copy(info), data)
+                else:
+                    _copy_member(archive, target, info)
+        after = docx_snapshot(temp)
+        if scan.snapshot != after:
+            changed = [field for field in scan.snapshot.__dataclass_fields__ if getattr(scan.snapshot, field) != getattr(after, field)]
+            raise ValueError("DOCX 结构校验失败：" + ", ".join(changed))
+        os.replace(temp, output_path); temp = None
+    except _READ_ERRORS as exc:
+        raise ValueError("DOCX 文件损坏或已加密") from exc
+    finally:
+        archive.close()
+        if temp is not None: temp.unlink(missing_ok=True)
+
+
+__all__ = ["DocxScan", "DocxSnapshot", "DocxTextItem", "docx_snapshot", "patch_docx", "scan_docx"]
