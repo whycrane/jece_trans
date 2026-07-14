@@ -1,24 +1,27 @@
 """Authenticated enterprise document library API and pages."""
 from __future__ import annotations
 
-import asyncio
 import hashlib
+import json
+import os
+import stat
 import shutil
 from pathlib import Path
+from urllib.parse import quote
 
 from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, HTTPException, Request, UploadFile
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
-from sqlalchemy import or_, select
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 import config_store
-from config import PARSE_DIR, settings
+from config import OUTPUT_DIR, PARSE_DIR, settings
 from auth import authenticate, current_admin, current_user, find_directory_user, normalize_username
 from core.document_ir import DocumentIR
 from core.versioned_translation import PROMPT_VERSION, glossary_fingerprint, model_fingerprint
 from database import get_db
-from document_store import can_read_asset, register_document, require_document, soft_delete_document, store_upload
-from models import Asset, AuditEvent, DocumentGrant, ReadingState, TaskRecord, TranslationVersion, User, UserDocument
+from document_store import register_document, require_document, soft_delete_document, store_document_upload
+from models import Asset, AuditEvent, DocumentGrant, ReadingState, TaskRecord, TranslationVersion, User, UserDocument, new_id
 from task_queue import create_task, enqueue, public_task, request_cancel
 from worker import run_document_task_async
 
@@ -63,10 +66,10 @@ async def library_page(request: Request, user: User = Depends(current_user)):
 async def upload_document(
     file: UploadFile = File(...), db: Session = Depends(get_db), user: User = Depends(current_user)
 ):
-    if Path(file.filename or "").suffix.lower() != ".pdf":
-        raise HTTPException(400, "企业文档库第一阶段仅支持PDF；其他格式请暂用原文档翻译入口。")
-    sha, size, path = await store_upload(file)
-    doc, reused = register_document(db, user, file.filename or "document.pdf", sha, size, path)
+    sha, size, path, suffix = await store_document_upload(file)
+    original = Path(file.filename or f"document{suffix}").name
+    filename = f"{Path(original).stem or 'document'}{suffix}"
+    doc, reused = register_document(db, user, filename, sha, size, path)
     versions = db.scalars(select(TranslationVersion).where(
         TranslationVersion.asset_id == doc.asset_id, TranslationVersion.deleted_at.is_(None)
     ).order_by(TranslationVersion.created_at.desc())).all()
@@ -110,10 +113,34 @@ async def document_detail(document_id: str, db: Session = Depends(get_db), user:
             "can_manage": user.is_admin or doc.user_id == user.id, "versions": [_version(v) for v in versions]}
 
 
-def _provisional_signature(asset: Asset) -> str:
+DOCX_PIPELINE_VERSION = "layout_docx:1"
+DOCX_PROMPT_VERSION = "layout-docx-v1"
+
+
+def _docx_model_fingerprint(cfg: dict) -> str:
+    profiles = cfg.get("model_profiles") if isinstance(cfg.get("model_profiles"), dict) else {}
+    selected = {}
+    for role in ("translation_model", "engineering_context_model"):
+        profile = profiles.get(role) if isinstance(profiles.get(role), dict) else {}
+        selected[role] = {key: value for key, value in profile.items() if key != "api_key"}
+    selected["runtime"] = {
+        "base_url": cfg.get("base_url"), "model": cfg.get("model"),
+        "temperature": cfg.get("temperature"), "json_mode": cfg.get("json_mode"),
+        "use_mock": cfg.get("use_mock"),
+    }
+    return hashlib.sha256(json.dumps(selected, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+
+
+def _provisional_signature(asset: Asset) -> tuple[str, str, str]:
     cfg = config_store.get()
-    raw = "|".join([asset.sha256, "mineru-hybrid-high", model_fingerprint(cfg), glossary_fingerprint(), PROMPT_VERSION])
-    return hashlib.sha256(raw.encode()).hexdigest()
+    glossary = glossary_fingerprint()
+    if asset.suffix == ".docx":
+        model = _docx_model_fingerprint(cfg)
+        raw = "|".join([asset.sha256, DOCX_PIPELINE_VERSION, model, glossary, DOCX_PROMPT_VERSION])
+    else:
+        model = model_fingerprint(cfg)
+        raw = "|".join([asset.sha256, "mineru-hybrid-high", model, glossary, PROMPT_VERSION])
+    return hashlib.sha256(raw.encode()).hexdigest(), model, glossary
 
 
 @router.post("/api/documents/{document_id}/translations")
@@ -123,18 +150,20 @@ async def create_translation(
 ):
     doc = require_document(db, user, document_id)
     asset = db.get(Asset, doc.asset_id)
-    signature = _provisional_signature(asset)
+    signature, model_fp, glossary_fp = _provisional_signature(asset)
     existing = db.scalar(select(TranslationVersion).where(
         TranslationVersion.asset_id == asset.id, TranslationVersion.signature == signature,
         TranslationVersion.deleted_at.is_(None),
     ))
-    if existing and not force:
+    if existing and not force and existing.status in {"queued", "running", "done"}:
+        db.add(AuditEvent(actor_id=user.id, action="translation_reuse", asset_id=asset.id,
+                          metadata_json={"version_id": existing.id}))
         return {"reused": True, "version": _version(existing)}
-    if force:
-        signature = hashlib.sha256(f"{signature}:{user.id}:{asyncio.get_running_loop().time()}".encode()).hexdigest()
+    if force or existing:
+        signature = hashlib.sha256(f"{signature}:{user.id}:{new_id()}".encode()).hexdigest()
     version = TranslationVersion(
         asset_id=asset.id, created_by_id=user.id, signature=signature, status="queued",
-        model_fingerprint=model_fingerprint(), glossary_version=glossary_fingerprint(),
+        model_fingerprint=model_fp, glossary_version=glossary_fp,
     )
     db.add(version)
     db.flush()
@@ -248,6 +277,9 @@ async def cancel_task(task_id: str, db: Session = Depends(get_db), user: User = 
 async def reader_page(request: Request, document_id: str, version_id: str,
                       db: Session = Depends(get_db), user: User = Depends(current_user)):
     doc = require_document(db, user, document_id)
+    asset = db.get(Asset, doc.asset_id)
+    if asset and asset.suffix == ".docx":
+        raise HTTPException(409, "DOCX 翻译保留 Word 版式，请下载译文阅读。")
     version = db.get(TranslationVersion, version_id)
     if not version or version.asset_id != doc.asset_id or version.status != "done":
         raise HTTPException(404, "翻译版本不存在")
@@ -262,6 +294,9 @@ async def reader_page(request: Request, document_id: str, version_id: str,
 @router.get("/api/documents/{document_id}/read/{version_id}")
 async def reader_data(document_id: str, version_id: str, db: Session = Depends(get_db), user: User = Depends(current_user)):
     doc = require_document(db, user, document_id)
+    asset = db.get(Asset, doc.asset_id)
+    if asset and asset.suffix == ".docx":
+        raise HTTPException(409, "DOCX 不提供网页重排阅读数据，请下载译文。")
     version = db.get(TranslationVersion, version_id)
     if not version or version.asset_id != doc.asset_id or not version.translated_ir_path:
         raise HTTPException(404, "阅读数据不存在")
@@ -276,7 +311,92 @@ async def source_document(document_id: str, db: Session = Depends(get_db), user:
     if not path or not path.is_file():
         raise HTTPException(404, "原文件已被物理清理")
     db.add(AuditEvent(actor_id=user.id, action="source_view", asset_id=doc.asset_id))
-    return FileResponse(path, media_type="application/pdf", content_disposition_type="inline")
+    media = "application/vnd.openxmlformats-officedocument.wordprocessingml.document" if asset.suffix == ".docx" else "application/pdf"
+    return FileResponse(path, media_type=media, filename=Path(doc.filename).name,
+                        content_disposition_type="attachment" if asset.suffix == ".docx" else "inline")
+
+
+def _open_controlled_version_file(path_value: str, root: Path) -> tuple[int, int]:
+    """Open a regular file below root without following a final symlink."""
+    if not path_value:
+        raise HTTPException(404, "译文文件不存在")
+    unresolved = Path(path_value)
+    try:
+        current = Path(os.path.abspath(root))
+        while True:
+            if current.is_symlink():
+                raise ValueError
+            if current.parent == current:
+                break
+            current = current.parent
+        root_resolved = root.resolve(strict=True)
+        path = unresolved.resolve(strict=True)
+        path.relative_to(root_resolved)
+    except (OSError, ValueError):
+        raise HTTPException(404, "译文文件不存在") from None
+    current = root_resolved
+    for part in path.relative_to(root_resolved).parts:
+        current = current / part
+        try:
+            if current.is_symlink():
+                raise HTTPException(404, "译文文件不存在")
+        except OSError:
+            raise HTTPException(404, "译文文件不存在") from None
+    flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        descriptor = os.open(path, flags)
+        info = os.fstat(descriptor)
+        if not stat.S_ISREG(info.st_mode):
+            os.close(descriptor)
+            raise HTTPException(404, "译文文件不存在")
+        return descriptor, info.st_size
+    except HTTPException:
+        raise
+    except OSError:
+        raise HTTPException(404, "译文文件不存在") from None
+
+
+def _download_response(descriptor: int, size: int, filename: str, media_type: str) -> StreamingResponse:
+    def body():
+        with os.fdopen(descriptor, "rb") as stream:
+            while chunk := stream.read(1024 * 1024):
+                yield chunk
+
+    ascii_fallback = "translated" + Path(filename).suffix.lower()
+    disposition = f"attachment; filename=\"{ascii_fallback}\"; filename*=UTF-8''{quote(filename, safe='')}"
+    return StreamingResponse(body(), media_type=media_type, headers={
+        "Content-Disposition": disposition, "Content-Length": str(size),
+        "X-Content-Type-Options": "nosniff",
+    })
+
+
+@router.get("/api/documents/{document_id}/translations/{version_id}/download")
+async def download_translation(document_id: str, version_id: str,
+                               db: Session = Depends(get_db), user: User = Depends(current_user)):
+    doc = require_document(db, user, document_id)
+    version = db.get(TranslationVersion, version_id)
+    if not version or version.asset_id != doc.asset_id or version.deleted_at is not None:
+        raise HTTPException(404, "翻译版本不存在")
+    if version.status != "done":
+        raise HTTPException(409, "翻译尚未完成")
+    asset = db.get(Asset, doc.asset_id)
+    if not asset:
+        raise HTTPException(404, "翻译版本不存在")
+    if asset.suffix == ".docx":
+        root = OUTPUT_DIR / "documents" / asset.id / version.id
+        descriptor, size = _open_controlled_version_file(version.output_path, root)
+        filename = f"{Path(doc.filename).stem}_中文.docx"
+        media = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+    elif asset.suffix == ".pdf":
+        root = PARSE_DIR / asset.id
+        descriptor, size = _open_controlled_version_file(version.pdf_path, root)
+        filename = f"{Path(doc.filename).stem}_中文.pdf"
+        media = "application/pdf"
+    else:
+        raise HTTPException(409, "该文档类型暂不支持下载译文")
+    db.add(AuditEvent(actor_id=user.id, action="translation_download", asset_id=doc.asset_id,
+                      metadata_json={"version_id": version.id}))
+    return _download_response(descriptor, size, filename, media)
 
 
 @router.get("/api/documents/{document_id}/assets/{version_id}/{name:path}")
@@ -284,7 +404,7 @@ async def reader_asset(document_id: str, version_id: str, name: str,
                        db: Session = Depends(get_db), user: User = Depends(current_user)):
     doc = require_document(db, user, document_id)
     version = db.get(TranslationVersion, version_id)
-    if not version or version.asset_id != doc.asset_id:
+    if not version or version.asset_id != doc.asset_id or not version.translated_ir_path:
         raise HTTPException(404, "资源不存在")
     root = Path(version.translated_ir_path).parent.resolve()
     path = (root / name).resolve()
@@ -296,8 +416,11 @@ async def reader_asset(document_id: str, version_id: str, name: str,
 @router.get("/api/documents/{document_id}/exports/{version_id}/pdf")
 async def download_pdf(document_id: str, version_id: str, db: Session = Depends(get_db), user: User = Depends(current_user)):
     doc = require_document(db, user, document_id)
+    asset = db.get(Asset, doc.asset_id)
+    if asset and asset.suffix == ".docx":
+        raise HTTPException(409, "DOCX 版本请下载 Word 译文。")
     version = db.get(TranslationVersion, version_id)
-    if not version or version.asset_id != doc.asset_id or not Path(version.pdf_path).is_file():
+    if not version or version.asset_id != doc.asset_id or not version.pdf_path or not Path(version.pdf_path).is_file():
         raise HTTPException(404, "PDF尚未生成")
     db.add(AuditEvent(actor_id=user.id, action="download_pdf", asset_id=doc.asset_id,
                       metadata_json={"version_id": version.id}))
@@ -308,6 +431,9 @@ async def download_pdf(document_id: str, version_id: str, db: Session = Depends(
 async def create_export(document_id: str, body: dict, db: Session = Depends(get_db),
                         user: User = Depends(current_user)):
     doc = require_document(db, user, document_id)
+    asset = db.get(Asset, doc.asset_id)
+    if asset and asset.suffix == ".docx":
+        raise HTTPException(409, "DOCX 暂不支持 PDF 导出，请下载 Word 译文。")
     version = db.get(TranslationVersion, str(body.get("version_id") or ""))
     if not version or version.asset_id != doc.asset_id or version.status != "done":
         raise HTTPException(404, "翻译版本不存在")
@@ -343,9 +469,33 @@ async def save_reading_state(document_id: str, body: dict, db: Session = Depends
 def _version(v: TranslationVersion | None) -> dict | None:
     if not v:
         return None
+    stats = v.stats if isinstance(v.stats, dict) else {}
+    count_fields = (
+        "total", "failed", "total_visible_paragraphs", "translatable_segments",
+        "translated_paragraphs", "failed_paragraphs", "translated_segments",
+        "failed_segments", "skipped_paragraphs", "english_residual_paragraph_count",
+        "low_confidence_paragraph_count", "term_issue_count", "textbox_count",
+        "image_relationship_count", "section_break_count", "page_break_count",
+    )
+    public_stats = {
+        key: stats[key] for key in count_fields
+        if type(stats.get(key)) is int and stats[key] >= 0
+    }
+    if stats.get("export_error"):
+        public_stats["export_failed"] = True
+    for section, allowed in (
+        ("render_check", ("status", "pages", "reason")),
+        ("domain", ("industry", "disciplines", "document_type", "confidence", "evidence_count")),
+    ):
+        source = stats.get(section) if isinstance(stats.get(section), dict) else {}
+        public_stats[section] = {
+            key: source[key] for key in allowed
+            if isinstance(source.get(key), (str, int, float, bool, list))
+        }
     return {"id": v.id, "status": v.status, "created_at": v.created_at.isoformat(),
-            "stats": v.stats, "error": v.error, "parser_version": v.parser_version,
-            "pdf_ready": bool(v.pdf_path)}
+            "stats": public_stats, "error": "翻译失败，请联系管理员查看任务记录" if v.error else "",
+            "parser_version": v.parser_version,
+            "pdf_ready": bool(v.pdf_path), "download_ready": bool(v.output_path or v.pdf_path)}
 
 
 @router.get("/api/admin/documents", dependencies=[Depends(current_admin)])
@@ -411,6 +561,7 @@ async def admin_purge_asset(asset_id: str, confirm: bool = False, db: Session = 
     if asset.storage_path:
         Path(asset.storage_path).unlink(missing_ok=True)
     shutil.rmtree(PARSE_DIR / asset.id, ignore_errors=True)
+    shutil.rmtree(OUTPUT_DIR / "documents" / asset.id, ignore_errors=True)
     from models import utcnow
     for doc in db.scalars(select(UserDocument).where(UserDocument.asset_id == asset.id)).all():
         doc.deleted_at = doc.deleted_at or utcnow()

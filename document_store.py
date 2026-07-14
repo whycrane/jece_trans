@@ -1,6 +1,7 @@
 """Content-addressed storage and document access helpers."""
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import os
 import tempfile
@@ -9,10 +10,10 @@ from datetime import timedelta
 from pathlib import Path
 
 from fastapi import HTTPException, UploadFile
-from sqlalchemy import or_, select, text
+from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
-from config import CONTENT_DIR, PARSE_DIR, settings
+from config import CONTENT_DIR, OUTPUT_DIR, PARSE_DIR, settings
 from models import Asset, AuditEvent, DocumentGrant, TranslationVersion, User, UserDocument, utcnow
 
 
@@ -44,6 +45,65 @@ async def store_upload(upload: UploadFile) -> tuple[str, int, Path]:
     except Exception:
         Path(temp_name).unlink(missing_ok=True)
         raise
+
+
+async def store_document_upload(upload: UploadFile) -> tuple[str, int, Path, str]:
+    """Validate the actual document container before publishing its content blob.
+
+    The client filename and content type are hints only.  A staged upload is
+    identified and fully validated first, so a rejected DOCX cannot leave a
+    content-addressed orphan behind.
+    """
+    digest = hashlib.sha256()
+    size = 0
+    limit = settings.max_upload_mb * 1024 * 1024
+    fd, temp_name = tempfile.mkstemp(prefix="document-upload-", suffix=".staged", dir=CONTENT_DIR)
+    staged = Path(temp_name)
+    try:
+        with os.fdopen(fd, "wb") as out:
+            while chunk := await upload.read(1024 * 1024):
+                size += len(chunk)
+                if size > limit:
+                    raise HTTPException(413, f"文件超过 {settings.max_upload_mb} MB 上限。")
+                digest.update(chunk)
+                out.write(chunk)
+            out.flush()
+            os.fsync(out.fileno())
+        with staged.open("rb") as source:
+            magic = source.read(8)
+        if magic.startswith(b"%PDF-"):
+            suffix = ".pdf"
+            def validate_pdf() -> None:
+                import fitz
+                try:
+                    with fitz.open(staged) as document:
+                        if document.needs_pass or document.page_count < 1:
+                            raise ValueError
+                except Exception as exc:
+                    raise HTTPException(400, "PDF 文件已加密或损坏。") from exc
+            await asyncio.to_thread(validate_pdf)
+        elif magic.startswith(b"PK\x03\x04"):
+            suffix = ".docx"
+            docx_staged = staged.with_suffix(".docx")
+            os.replace(staged, docx_staged)
+            staged = docx_staged
+            from core.ooxml_docx import scan_docx
+            try:
+                await asyncio.to_thread(scan_docx, staged)
+            except ValueError as exc:
+                raise HTTPException(400, str(exc)) from exc
+        else:
+            raise HTTPException(400, "仅支持未加密的 PDF 或 DOCX 文件。")
+        sha = digest.hexdigest()
+        dst = CONTENT_DIR / sha[:2] / f"{sha}{suffix}"
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        if dst.exists():
+            staged.unlink(missing_ok=True)
+        else:
+            os.replace(staged, dst)
+        return sha, size, dst, suffix
+    finally:
+        staged.unlink(missing_ok=True)
 
 
 def register_document(
@@ -101,7 +161,8 @@ def require_document(db: Session, user: User, document_id: str, *, write: bool =
         raise HTTPException(404, "文档不存在")
     allowed = user.is_admin or (doc.user_id == user.id if write else can_read_asset(db, user, doc.asset_id))
     if not allowed:
-        raise HTTPException(403, "无权访问该文档")
+        # Do not reveal whether a guessed document ID exists.
+        raise HTTPException(404, "文档不存在")
     return doc
 
 
@@ -144,6 +205,7 @@ def purge_expired_content(db: Session) -> int:
         if asset.storage_path:
             Path(asset.storage_path).unlink(missing_ok=True)
         shutil.rmtree(PARSE_DIR / asset.id, ignore_errors=True)
+        shutil.rmtree(OUTPUT_DIR / "documents" / asset.id, ignore_errors=True)
         asset.storage_path = ""
         asset.purge_after = None
         purged += 1

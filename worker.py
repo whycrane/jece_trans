@@ -7,45 +7,194 @@ import json
 import logging
 import shutil
 import fcntl
+import os
+import tempfile
+import time
 from pathlib import Path
 
 from sqlalchemy import update
 
 import config_store
-from config import DATA_DIR, OUTPUT_DIR, PARSE_DIR
+from config import CONTENT_DIR, DATA_DIR, OUTPUT_DIR, PARSE_DIR
 from core.engineering_context import DOMAIN_OVERRIDE_PROFILES
 from core.engineering_excel_translator import DefaultEngineeringServices, translate_engineering_excel
 from core.document_export import export_pdf
 from core.document_ir import DocumentIR
 from core.document_pipeline import build_document_ir
+from core.layout_docx_translator import translate_layout_docx
 from core.versioned_translation import translate_ir
 from database import SessionLocal
 from models import Asset, AuditEvent, TaskRecord, TranslationVersion, utcnow
 from task_queue import is_cancelled, update_task
 
 
-async def run_document_task_async(task_id: str) -> None:
-    with SessionLocal() as db:
+def _claim_document_task(task_id: str) -> dict | None:
+    """Claim a queued persistent delivery once; duplicate deliveries are no-ops."""
+    with SessionLocal.begin() as db:
         task = db.get(TaskRecord, task_id)
-        if not task or not task.version_id:
-            return
+        if not task or task.kind != "document_translation" or not task.version_id:
+            return None
         version = db.get(TranslationVersion, task.version_id)
         asset = db.get(Asset, version.asset_id) if version else None
         if not version or not asset:
-            update_task(task_id, status="error", error="文档或翻译版本不存在")
-            return
-        version_id, asset_id, document_id = version.id, asset.id, task.document_id
-        src, source_hash = Path(asset.storage_path), asset.sha256
+            task.status, task.stage, task.error = "error", "失败", "文档或翻译版本不存在"
+            return None
+        result = {"document_id": task.document_id, "version_id": version.id}
+        if task.status != "queued":
+            return None
+        if version.status == "done":
+            task.status, task.stage, task.done, task.total = "done", "完成", 1, 1
+            task.result = {**dict(task.result or {}), **result}
+            return None
+        if task.cancel_requested and task.status == "queued":
+            task.status, task.stage, version.status = "cancelled", "已停止", "cancelled"
+            return None
+        claimed = db.execute(
+            update(TaskRecord).where(
+                TaskRecord.id == task_id,
+                TaskRecord.kind == "document_translation",
+                TaskRecord.status == "queued",
+                TaskRecord.cancel_requested.is_(False),
+            ).values(status="running", stage="准备文档翻译…", updated_at=utcnow())
+        ).rowcount
+        if claimed != 1:
+            return None
+        version.status, version.error = "running", ""
+        return {
+            **result, "asset_id": asset.id, "source_hash": asset.sha256,
+            "source_path": asset.storage_path, "suffix": asset.suffix,
+        }
+
+
+def _document_source_path(value: str, suffix: str) -> Path:
+    unresolved = Path(value)
+    try:
+        current = Path(os.path.abspath(CONTENT_DIR))
+        while True:
+            if current.is_symlink():
+                raise ValueError
+            if current.parent == current:
+                break
+            current = current.parent
+        root = CONTENT_DIR.resolve(strict=True)
+        resolved = unresolved.resolve(strict=True)
+        resolved.relative_to(root)
+    except (OSError, ValueError):
+        raise ValueError("文档源文件路径无效") from None
+    current = root
+    for part in resolved.relative_to(root).parts:
+        current = current / part
+        if current.is_symlink():
+            raise ValueError("文档源文件路径无效")
+    if not resolved.is_file() or resolved.suffix.lower() != suffix:
+        raise ValueError("文档源文件类型无效")
+    return resolved
+
+
+def _throttled_cancel(task_id: str, interval: float = 0.25):
+    checked = 0.0
+    value = False
+
+    def cancelled() -> bool:
+        nonlocal checked, value
+        now = time.monotonic()
+        if not value and (checked == 0.0 or now - checked >= interval):
+            checked, value = now, is_cancelled(task_id)
+        return value
+    return cancelled
+
+
+def _docx_report_summary(report: dict) -> dict:
+    integer_fields = (
+        "total_visible_paragraphs", "translatable_segments", "translated_paragraphs",
+        "failed_paragraphs", "translated_segments", "failed_segments", "skipped_paragraphs",
+        "english_residual_paragraph_count", "low_confidence_paragraph_count",
+        "term_issue_count", "textbox_count", "image_relationship_count",
+        "section_break_count", "page_break_count",
+    )
+    summary = {key: report[key] for key in integer_fields if type(report.get(key)) is int and report[key] >= 0}
+    render = report.get("render_check") if isinstance(report.get("render_check"), dict) else {}
+    summary["render_check"] = {
+        key: render[key] for key in ("status", "pages", "reason")
+        if isinstance(render.get(key), (str, int, float, bool))
+    }
+    domain = report.get("domain") if isinstance(report.get("domain"), dict) else {}
+    summary["domain"] = {
+        key: domain[key] for key in ("industry", "disciplines", "document_type", "confidence", "evidence_count")
+        if isinstance(domain.get(key), (str, int, float, bool, list))
+    }
+    return summary
+
+
+def _atomic_json(path: Path, payload: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temporary = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".json", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(payload, stream, ensure_ascii=False, sort_keys=True)
+            stream.flush(); os.fsync(stream.fileno())
+        os.replace(temporary, path)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
+
+
+async def run_document_task_async(task_id: str) -> None:
+    seed = _claim_document_task(task_id)
+    if seed is None:
+        return
+    version_id = seed["version_id"]
+    asset_id = seed["asset_id"]
+    document_id = seed["document_id"]
+    suffix = seed["suffix"]
+    source_hash = seed["source_hash"]
+    cancel = _throttled_cancel(task_id)
     cfg = config_store.get()
     parse_key = _parse_fingerprint(cfg)
     parse_dir = PARSE_DIR / asset_id / f"parse-{parse_key[:16]}"
-    out_dir = PARSE_DIR / asset_id / "versions" / version_id
+    out_dir = (OUTPUT_DIR / "documents" / asset_id / version_id) if suffix == ".docx" else (PARSE_DIR / asset_id / "versions" / version_id)
     out_dir.mkdir(parents=True, exist_ok=True)
 
     def progress(stage, done, total):
         update_task(task_id, status="running", stage=stage, done=done, total=total)
 
     try:
+        src = _document_source_path(seed["source_path"], suffix)
+        if suffix == ".docx":
+            update_task(task_id, status="running", stage="准备 DOCX 翻译…")
+            output = out_dir / "translated.docx"
+            report_path = out_dir / "quality-report.json"
+            services = DefaultEngineeringServices(session_factory=SessionLocal)
+            result = await translate_layout_docx(
+                src, output, report_path=report_path, services=services,
+                progress=progress, cancelled=cancel,
+            )
+            summary = _docx_report_summary(result.report)
+            render_summary_path = out_dir / "render-summary.json"
+            _atomic_json(render_summary_path, summary.get("render_check", {}))
+            with SessionLocal.begin() as db:
+                version = db.get(TranslationVersion, version_id)
+                if not version or version.status != "running":
+                    raise RuntimeError("翻译版本状态已变更")
+                version.status = "done"
+                version.parser_version = "layout_docx:1"
+                version.ir_path = ""
+                version.translated_ir_path = ""
+                version.pdf_path = ""
+                version.output_path = str(output)
+                version.stats = summary
+                version.error = ""
+            update_task(
+                task_id, status="done", stage="完成", done=1, total=1, error="",
+                result={
+                    "document_id": document_id, "version_id": version_id,
+                    "download_url": f"/api/documents/{document_id}/translations/{version_id}/download",
+                    "output_path": str(output), "report_path": str(report_path),
+                    "render_summary_path": str(render_summary_path),
+                },
+            )
+            return
+        if suffix != ".pdf":
+            raise ValueError("不支持的文档类型")
         update_task(task_id, status="running", stage="准备解析…")
         parse_dir.mkdir(parents=True, exist_ok=True)
         lock = (parse_dir / ".lock").open("a+b")
@@ -56,16 +205,16 @@ async def run_document_task_async(task_id: str) -> None:
                 progress("复用已有解析结果…", 1, 1)
                 ir = DocumentIR.load(cached)
             else:
-                ir = await build_document_ir(src, parse_dir, source_hash, cfg, progress, lambda: is_cancelled(task_id))
+                ir = await build_document_ir(src, parse_dir, source_hash, cfg, progress, cancel)
         finally:
             fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
             lock.close()
-        if is_cancelled(task_id):
+        if cancel():
             raise asyncio.CancelledError
         if (parse_dir / "assets").is_dir():
             shutil.copytree(parse_dir / "assets", out_dir / "assets", dirs_exist_ok=True)
         translated, stats = await translate_ir(
-            ir, progress, lambda: is_cancelled(task_id), out_dir / "raw_responses"
+            ir, progress, cancel, out_dir / "raw_responses"
         )
         ir_path = parse_dir / "document_ir.json"
         translated_path = out_dir / "translated_ir.json"
@@ -88,18 +237,26 @@ async def run_document_task_async(task_id: str) -> None:
         update_task(task_id, status="done", stage="完成（PDF导出失败，仍可网页阅读）" if stats.get("export_error") else "完成", done=1, total=1,
                     result={"document_id": document_id, "version_id": version_id})
     except asyncio.CancelledError:
+        if suffix == ".docx":
+            shutil.rmtree(out_dir, ignore_errors=True)
         with SessionLocal.begin() as db:
             version = db.get(TranslationVersion, version_id)
             if version:
                 version.status = "cancelled"
         update_task(task_id, status="cancelled", stage="已停止")
     except Exception as err:
+        if suffix == ".docx":
+            shutil.rmtree(out_dir, ignore_errors=True)
+        logging.getLogger("uvicorn.error").warning(
+            "文档翻译任务失败 task_id=%s type=%s", task_id, type(err).__name__
+        )
+        public_error = "DOCX 翻译失败，请检查文件或模型配置后重试" if suffix == ".docx" else str(err)
         with SessionLocal.begin() as db:
             version = db.get(TranslationVersion, version_id)
             if version:
                 version.status = "error"
-                version.error = str(err)
-        update_task(task_id, status="error", stage="失败", error=str(err))
+                version.error = public_error
+        update_task(task_id, status="error", stage="失败", error=public_error)
 
 
 def run_document_task(task_id: str) -> None:

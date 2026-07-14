@@ -11,19 +11,18 @@ from __future__ import annotations
 
 import asyncio
 import json
+import shutil
 from pathlib import Path
 from typing import Awaitable, Callable
 
 import fitz  # PyMuPDF
-from docx import Document
-from docx.oxml import OxmlElement
-from docx.text.paragraph import Paragraph
 
 import config_store
 from config import settings
 from core.bbox_client import detect_text_boxes
 from core.glossary import build_glossary_prompt, load_glossary
 from core.llm_client import global_sem, llm
+from core.layout_docx_translator import translate_layout_docx
 from core.pdf_classify import mark_repeated_artifacts
 from core.pdf_extract import extract_pdf_structure
 from core.pdf_group import group_body_paragraphs
@@ -88,30 +87,6 @@ async def _report(cb: ProgressCb | None, stage: str, done: int, total: int) -> N
         await res
 
 
-# ---------------- docx 辅助 ----------------
-def _iter_paragraphs(doc: Document):
-    yield from doc.paragraphs
-    for table in doc.tables:
-        for row in table.rows:
-            for cell in row.cells:
-                yield from cell.paragraphs
-
-
-def _set_text(p: Paragraph, text: str) -> None:
-    if p.runs:
-        p.runs[0].text = text
-        for r in p.runs[1:]:
-            r.text = ""
-    else:
-        p.add_run(text)
-
-
-def _insert_after(p: Paragraph, text: str) -> None:
-    new_p = OxmlElement("w:p")
-    p._p.addnext(new_p)
-    Paragraph(new_p, p._parent).add_run(text)
-
-
 # ---------------- 各格式入口 ----------------
 async def translate_document(
     src: Path, out_dir: Path, modes=("reader",), progress: ProgressCb | None = None
@@ -142,41 +117,39 @@ async def translate_document(
 
 # 同步的文件读写一律经 asyncio.to_thread 调用，避免阻塞事件循环（大文件不卡全服务）
 async def _do_docx(src, out_dir, stem, want_pure, want_bi, progress) -> dict:
+    """Legacy endpoint adapter for the single lossless layout DOCX pipeline."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    primary = out_dir / (f"{stem}_zh.docx" if want_pure else f"{stem}_bilingual.docx")
+    report_path = out_dir / f"{stem}_quality-report.json"
+    queue: asyncio.Queue[tuple[str, int, int] | None] = asyncio.Queue()
+
+    def sync_progress(stage: str, done: int, total: int) -> None:
+        queue.put_nowait((stage, done, total))
+
+    async def forward_progress() -> None:
+        while True:
+            item = await queue.get()
+            if item is None:
+                return
+            await _report(progress, *item)
+
+    forwarder = asyncio.create_task(forward_progress())
     try:
-        texts = await asyncio.to_thread(_read_docx_texts, src)
-    except Exception as e:  # noqa: BLE001
-        raise ValueError(
-            "无法打开该 Word 文档：文件可能被加密或已损坏，请使用解密后的文件重新上传。"
-        ) from e
-    translations = await translate_segments(texts, progress)
-    out: dict = {"total": len(texts)}
+        result = await translate_layout_docx(
+            src, primary, report_path=report_path, progress=sync_progress,
+        )
+    finally:
+        queue.put_nowait(None)
+        await forwarder
+    out: dict = {"total": int(result.report.get("translatable_segments", 0))}
     if want_pure:
-        path = out_dir / f"{stem}_zh.docx"
-        await asyncio.to_thread(_build_docx_inplace, src, path, translations, False)
-        out["pure"] = path
+        out["pure"] = primary
     if want_bi:
-        path = out_dir / f"{stem}_bilingual.docx"
-        await asyncio.to_thread(_build_docx_inplace, src, path, translations, True)
-        out["bilingual"] = path
+        bilingual = out_dir / f"{stem}_bilingual.docx"
+        if bilingual != primary:
+            await asyncio.to_thread(shutil.copy2, primary, bilingual)
+        out["bilingual"] = bilingual
     return out
-
-
-def _read_docx_texts(src) -> list[str]:
-    doc = Document(src)
-    return [p.text.strip() for p in _iter_paragraphs(doc) if p.text.strip()]
-
-
-def _build_docx_inplace(src, path, translations, bilingual: bool) -> None:
-    doc = Document(src)
-    idx = 0
-    for p in list(_iter_paragraphs(doc)):
-        if p.text.strip():
-            if bilingual:
-                _insert_after(p, translations[idx])
-            else:
-                _set_text(p, translations[idx])
-            idx += 1
-    doc.save(path)
 
 
 async def _emit_pdf(src, out_dir, stem, modes: set, progress) -> dict:

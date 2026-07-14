@@ -62,10 +62,10 @@ def public_task(task: TaskRecord) -> dict:
     total = task.total or 0
     percent = int(task.done / total * 100) if total else (100 if task.status == "done" else 0)
     result = dict(task.result or {})
-    if task.kind == "engineering_excel":
+    if task.kind in {"engineering_excel", "document_translation"}:
         # Storage locations are server implementation details.  Clients use the
         # authenticated download/report routes and never receive filesystem paths.
-        for key in ("upload_path", "output_path", "report_path", "render_check_path"):
+        for key in ("upload_path", "output_path", "report_path", "render_check_path", "render_summary_path"):
             result.pop(key, None)
     created_at = task.created_at
     if created_at is not None and created_at.tzinfo is None:
