@@ -1,10 +1,11 @@
 """Repository operations for the company-wide memory of engineering term pairs."""
 from __future__ import annotations
 
+import hashlib
 from collections.abc import Iterable, Mapping
 from typing import Any
 
-from sqlalchemy import Select, case, or_, select, update
+from sqlalchemy import BigInteger, Select, case, func, literal, or_, select, update
 from sqlalchemy.dialects.postgresql import insert as postgresql_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
@@ -157,6 +158,50 @@ def _term_upsert_statement(dialect_name: str, values: Mapping[str, Any]):
     ).returning(TermMemory.id)
 
 
+def _term_lock_key(discipline: str, source_key: str) -> int:
+    """Map a discipline/source pair to a stable signed PostgreSQL lock key."""
+    discipline_bytes = discipline.encode("utf-8")
+    source_bytes = source_key.encode("utf-8")
+    payload = (
+        len(discipline_bytes).to_bytes(2, "big")
+        + discipline_bytes
+        + len(source_bytes).to_bytes(2, "big")
+        + source_bytes
+    )
+    digest = hashlib.blake2b(
+        payload,
+        digest_size=8,
+        person=b"JCECterms",
+    ).digest()
+    return int.from_bytes(digest, "big", signed=True)
+
+
+def _postgresql_advisory_lock_statement(lock_key: int):
+    return select(func.pg_advisory_xact_lock(literal(lock_key, type_=BigInteger())))
+
+
+def _acquire_source_locks(
+    db: Session,
+    dialect_name: str,
+    discipline: str,
+    source_keys: Iterable[str],
+) -> tuple[int, ...]:
+    """Acquire every transaction lock in one global order before term writes."""
+    if dialect_name == "sqlite":
+        # SQLite serializes writers at the database level; no process lock is used.
+        return ()
+    if dialect_name != "postgresql":
+        raise RuntimeError(
+            f"术语记忆仅支持 PostgreSQL 和 SQLite，当前数据库为 {dialect_name!r}"
+        )
+    lock_keys = tuple(sorted({
+        _term_lock_key(discipline, source_key) for source_key in source_keys
+    }))
+    for lock_key in lock_keys:
+        db.execute(_postgresql_advisory_lock_statement(lock_key))
+    return lock_keys
+
+
 def observe_terms(
     db: Session,
     discipline: str,
@@ -176,6 +221,15 @@ def observe_terms(
     if dialect_name not in {"postgresql", "sqlite"}:
         raise RuntimeError(
             f"术语记忆仅支持 PostgreSQL 和 SQLite，当前数据库为 {dialect_name!r}"
+        )
+    # PostgreSQL sessions must lock all sources before any flush or term mutation.
+    # A global signed-key order prevents multi-source transactions from inverting.
+    with db.no_autoflush:
+        _acquire_source_locks(
+            db,
+            dialect_name,
+            discipline,
+            (item["source_key"] for item in validated),
         )
     db.flush()
     results: list[TermMemory] = []
@@ -209,6 +263,13 @@ def observe_terms(
         if matching is None:  # Defensive: RETURNING must identify the upserted row.
             raise RuntimeError("术语记忆写入后无法读取")
         results.append(matching)
+    if results:
+        # Core UPDATEs bypass the identity map. Refresh every returned identity only
+        # after the whole batch so early A rows reflect later B contradictions.
+        result_ids = {item.id for item in results}
+        list(db.scalars(select(TermMemory).where(
+            TermMemory.id.in_(result_ids)
+        ).execution_options(populate_existing=True)))
     return results
 
 

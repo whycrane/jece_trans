@@ -11,6 +11,9 @@ from sqlalchemy import create_engine, inspect as sa_inspect, select
 from sqlalchemy.dialects import postgresql
 
 from core.term_memory import (
+    _acquire_source_locks,
+    _postgresql_advisory_lock_statement,
+    _term_lock_key,
     _term_upsert_statement,
     list_terms,
     lookup_terms,
@@ -75,6 +78,24 @@ def test_reobserving_alternative_increments_usage_not_its_conflicts(db_session):
     assert repeated.conflict_count == 0
     assert first.conflict_count == 2
     assert [row.target for row in lookup_terms(db_session, ["drum"], "process")] == ["汽包", "罐"]
+
+
+def test_batch_returns_final_conflict_state_with_nonexpiring_session(db_session):
+    rows = observe_terms(
+        db_session,
+        "process",
+        [
+            {"source": "drum", "target": "罐", "confidence": 0.7},
+            {"source": "DRUM", "target": "汽包", "confidence": 0.7},
+            {"source": " drum ", "target": "汽包", "confidence": 0.7},
+        ],
+    )
+
+    assert rows[0].conflict_count == 2
+    assert rows[0].usage_count == 1
+    assert rows[1].id == rows[2].id
+    assert rows[2].usage_count == 2
+    assert rows[2].conflict_count == 0
 
 
 def test_lookup_isolated_by_discipline(db_session):
@@ -154,6 +175,70 @@ def test_postgresql_upsert_compiles_with_conflict_update():
     compiled = str(statement.compile(dialect=postgresql.dialect()))
     assert "ON CONFLICT (source_key, target, discipline) DO UPDATE" in compiled
     assert "usage_count = (term_memories.usage_count +" in compiled
+
+
+def test_postgresql_advisory_lock_key_and_sql_are_stable():
+    key = _term_lock_key("process", "pump")
+
+    assert key == -83611079101246764
+    assert key == _term_lock_key("process", "pump")
+    assert key != _term_lock_key("piping", "pump")
+    assert key != _term_lock_key("process", "valve")
+    assert -(2**63) <= key < 2**63
+    compiled = str(
+        _postgresql_advisory_lock_statement(key).compile(dialect=postgresql.dialect())
+    )
+    assert "pg_advisory_xact_lock" in compiled
+
+
+def test_postgresql_locks_are_acquired_once_in_global_key_order():
+    class RecordingSession:
+        def __init__(self):
+            self.recorded: list[int] = []
+
+        def execute(self, statement):
+            self.recorded.append(next(iter(statement.compile().params.values())))
+
+    session = RecordingSession()
+    acquired = _acquire_source_locks(
+        session,
+        "postgresql",
+        "process",
+        ["zeta", "alpha", "zeta", "middle"],
+    )
+
+    assert acquired == tuple(sorted(set(acquired)))
+    assert session.recorded == list(acquired)
+    assert len(acquired) == 3
+
+
+def test_observe_postgresql_path_locks_before_building_upsert(db_session, monkeypatch):
+    import core.term_memory as repository
+
+    events: list[str] = []
+    original_upsert = repository._term_upsert_statement
+
+    def record_locks(db, dialect_name, discipline, source_keys):
+        assert dialect_name == "postgresql"
+        events.append("locks")
+        return ()
+
+    def record_upsert(dialect_name, values):
+        assert dialect_name == "postgresql"
+        events.append("upsert")
+        return original_upsert("sqlite", values)
+
+    monkeypatch.setattr(repository, "_acquire_source_locks", record_locks)
+    monkeypatch.setattr(repository, "_term_upsert_statement", record_upsert)
+    monkeypatch.setattr(db_session.bind.dialect, "name", "postgresql")
+
+    repository.observe_terms(
+        db_session,
+        "process",
+        [{"source": "pump", "target": "泵"}],
+    )
+
+    assert events == ["locks", "upsert"]
 
 
 def test_ranking_and_list_search_helper(db_session):
