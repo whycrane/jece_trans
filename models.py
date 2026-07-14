@@ -4,7 +4,7 @@ from __future__ import annotations
 import uuid
 from datetime import datetime, timezone
 
-from sqlalchemy import Boolean, DateTime, Float, ForeignKey, Integer, JSON, String, Text, UniqueConstraint
+from sqlalchemy import Boolean, CheckConstraint, DateTime, Float, ForeignKey, Integer, JSON, String, Text, UniqueConstraint
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
 
@@ -81,10 +81,37 @@ class TranslationVersion(Base):
     ir_path: Mapped[str] = mapped_column(Text, default="")
     translated_ir_path: Mapped[str] = mapped_column(Text, default="")
     pdf_path: Mapped[str] = mapped_column(Text, default="")
+    output_path: Mapped[str] = mapped_column(Text, default="", server_default="")
     stats: Mapped[dict] = mapped_column(JSON, default=dict)
     error: Mapped[str] = mapped_column(Text, default="")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class TermMemory(Base):
+    __tablename__ = "term_memories"
+    __table_args__ = (
+        UniqueConstraint(
+            "source_key", "target", "discipline",
+            name="uq_term_source_target_discipline",
+        ),
+        CheckConstraint("confidence >= 0 AND confidence <= 1", name="ck_term_memory_confidence"),
+        CheckConstraint("usage_count >= 0", name="ck_term_memory_usage_count"),
+        CheckConstraint("conflict_count >= 0", name="ck_term_memory_conflict_count"),
+    )
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
+    source: Mapped[str] = mapped_column(String(500))
+    source_key: Mapped[str] = mapped_column(String(500), index=True)
+    target: Mapped[str] = mapped_column(String(1000))
+    discipline: Mapped[str] = mapped_column(String(100), index=True)
+    category: Mapped[str] = mapped_column(String(100), default="other")
+    confidence: Mapped[float] = mapped_column(Float, default=0.0)
+    usage_count: Mapped[int] = mapped_column(Integer, default=1)
+    conflict_count: Mapped[int] = mapped_column(Integer, default=0)
+    locked: Mapped[bool] = mapped_column(Boolean, default=False)
+    created_by_id: Mapped[str | None] = mapped_column(ForeignKey("users.id"))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
 
 
 class TaskRecord(Base):
