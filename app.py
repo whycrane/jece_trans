@@ -84,7 +84,7 @@ def _accept_preference(accept: str, target: str) -> tuple[float, int, int] | Non
         else:
             continue
         candidate = (quality, specificity, -index)
-        if best is None or candidate > best:
+        if best is None or specificity > best[1]:
             best = candidate
     return best
 
@@ -94,7 +94,11 @@ def _prefers_html(accept: str) -> bool:
     if explicit_html is None or explicit_html[1] != 2 or explicit_html[0] <= 0:
         return False
     json_preference = _accept_preference(accept, "application/json")
-    return json_preference is None or json_preference[0] <= 0 or explicit_html > json_preference
+    if json_preference is None or json_preference[0] <= 0:
+        return True
+    if explicit_html[0] != json_preference[0]:
+        return explicit_html[0] > json_preference[0]
+    return explicit_html[2] > json_preference[2]
 
 
 @app.exception_handler(AuthenticationRequired)

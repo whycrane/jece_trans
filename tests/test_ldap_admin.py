@@ -306,12 +306,18 @@ def test_unauthenticated_html_page_redirects_to_login():
     ("accept", "expected_status"),
     [
         ("text/html;q=0", 401),
+        ("text/html;q=0,text/*;q=0.9,application/json;q=0.7", 401),
         ("application/json,text/html;q=0.9", 401),
         ("application/json,text/html", 401),
+        ("application/json;q=0.8,text/html;q=0.8", 401),
+        ("text/html;q=0.8,*/*;q=0.9,application/json;q=0.9", 401),
         ("*/*", 401),
         ("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8", 303),
         ("text/html;q=0.9,application/json;q=0.8", 303),
         ("text/html,application/json", 303),
+        ("text/html;q=0.8,application/json;q=0.8", 303),
+        ("text/html;q=0.8,text/*;q=0.9,application/json;q=0.7", 303),
+        ("text/html;q=0.8,*/*;q=0.9,application/json;q=0.7", 303),
     ],
 )
 def test_page_redirect_requires_html_to_be_acceptable_and_preferred(accept, expected_status):
