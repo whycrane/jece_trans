@@ -8,6 +8,8 @@ from typing import Any
 
 
 BLOCK_TYPES = {"title", "paragraph", "list", "table", "figure", "chart", "equation", "drawing"}
+IR_SCHEMA_VERSION = 2
+CONFIDENCE_LEVELS = {"high", "medium", "low", "failed"}
 
 
 @dataclass
@@ -15,6 +17,36 @@ class PageIR:
     index: int
     width: float
     height: float
+
+
+@dataclass
+class PageProfile:
+    page: int
+    kind: str
+    text_chars: int
+    image_ratio: float
+    signals: list[str] = field(default_factory=list)
+
+
+@dataclass
+class BlockCandidate:
+    service: str
+    content: str
+    bbox: list[float] = field(default_factory=list)
+    structured_content: dict[str, Any] = field(default_factory=dict)
+    raw_ref: str = ""
+
+    def __post_init__(self):
+        self.bbox = [float(value) for value in self.bbox[:4]]
+
+
+@dataclass
+class ConflictRecord:
+    block_id: str
+    kind: str
+    services: list[str]
+    status: str
+    detail: str = ""
 
 
 @dataclass
@@ -33,11 +65,23 @@ class BlockIR:
     warnings: list[str] = field(default_factory=list)
     translation: Any = ""
     translation_status: str = "pending"
+    candidates: list[BlockCandidate] = field(default_factory=list)
+    final_source: str = ""
+    confidence_level: str = "low"
+    locked: bool = False
 
     def __post_init__(self):
         if self.type not in BLOCK_TYPES:
             self.type = "paragraph"
         self.bbox = [float(x) for x in (self.bbox or [0, 0, 0, 0])[:4]]
+        self.confidence_level = (
+            self.confidence_level if self.confidence_level in CONFIDENCE_LEVELS else "low"
+        )
+        self.candidates = [
+            item if isinstance(item, BlockCandidate) else BlockCandidate(**item)
+            for item in self.candidates
+            if isinstance(item, (BlockCandidate, dict))
+        ]
 
 
 @dataclass
@@ -60,6 +104,10 @@ class DocumentIR:
     blocks: list[BlockIR] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
     fallback_events: list[FallbackEvent] = field(default_factory=list)
+    schema_version: int = IR_SCHEMA_VERSION
+    page_profiles: list[PageProfile] = field(default_factory=list)
+    conflicts: list[ConflictRecord] = field(default_factory=list)
+    stage_versions: dict[str, str] = field(default_factory=dict)
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -70,13 +118,28 @@ class DocumentIR:
 
     @classmethod
     def from_dict(cls, data: dict) -> "DocumentIR":
+        blocks = []
+        for raw in data.get("blocks", []):
+            value = dict(raw)
+            value["candidates"] = [
+                item if isinstance(item, BlockCandidate) else BlockCandidate(**item)
+                for item in value.get("candidates", [])
+                if isinstance(item, (BlockCandidate, dict))
+            ]
+            blocks.append(BlockIR(**value))
         return cls(
             parser_name=data["parser_name"], parser_version=data.get("parser_version", ""),
             source_hash=data["source_hash"], page_count=int(data.get("page_count", 0)),
             pages=[PageIR(**p) for p in data.get("pages", [])],
-            blocks=[BlockIR(**b) for b in data.get("blocks", [])],
+            blocks=blocks,
             warnings=list(data.get("warnings", [])),
             fallback_events=[FallbackEvent(**event) for event in data.get("fallback_events", [])],
+            schema_version=int(data.get("schema_version", IR_SCHEMA_VERSION)),
+            page_profiles=[PageProfile(**profile) for profile in data.get("page_profiles", [])],
+            conflicts=[ConflictRecord(**conflict) for conflict in data.get("conflicts", [])],
+            stage_versions={
+                str(key): str(value) for key, value in (data.get("stage_versions") or {}).items()
+            },
         )
 
     @classmethod

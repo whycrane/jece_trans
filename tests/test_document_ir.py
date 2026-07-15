@@ -1,6 +1,14 @@
 import json
 
-from core.document_ir import BlockIR, DocumentIR, FallbackEvent, PageIR
+from core.document_ir import (
+    BlockCandidate,
+    BlockIR,
+    ConflictRecord,
+    DocumentIR,
+    FallbackEvent,
+    PageIR,
+    PageProfile,
+)
 from core.mineru_client import normalize_output
 
 
@@ -26,6 +34,57 @@ def test_document_ir_roundtrip_preserves_fallback_events(tmp_path):
     loaded = DocumentIR.load(path)
     assert loaded.fallback_events[0].fallback == "PyMuPDF"
     assert "调用失败" in loaded.fallback_events[0].message
+
+
+def test_document_ir_roundtrip_preserves_fusion_evidence(tmp_path):
+    ir = DocumentIR(
+        "four-model-fusion",
+        "1",
+        "hash",
+        1,
+        pages=[PageIR(0, 612, 792)],
+        page_profiles=[PageProfile(0, "mixed", 320, 0.45, ["table_like"])],
+        blocks=[BlockIR(
+            "p0-b0",
+            "paragraph",
+            0,
+            0,
+            [10, 10, 200, 30],
+            source_content="FV-101 shall remain open.",
+            candidates=[
+                BlockCandidate("mineru", "FV-101 shall remain open.", [10, 10, 200, 30]),
+                BlockCandidate("unlimited_ocr", "FV-101 shall remain open.", []),
+            ],
+            final_source="consensus",
+            confidence_level="high",
+            locked=True,
+        )],
+        conflicts=[ConflictRecord(
+            "p0-b0", "text", ["mineru", "unlimited_ocr"], "resolved"
+        )],
+    )
+    path = tmp_path / "ir.json"
+    ir.save(path)
+
+    loaded = DocumentIR.load(path)
+
+    assert loaded.blocks[0].locked is True
+    assert loaded.blocks[0].candidates[1].service == "unlimited_ocr"
+    assert loaded.conflicts[0].kind == "text"
+    assert loaded.page_profiles[0].kind == "mixed"
+
+
+def test_old_document_ir_json_loads_with_empty_fusion_fields():
+    loaded = DocumentIR.from_dict({
+        "parser_name": "mineru",
+        "source_hash": "hash",
+        "page_count": 0,
+        "pages": [],
+        "blocks": [],
+    })
+
+    assert loaded.page_profiles == []
+    assert loaded.conflicts == []
 
 
 def test_mineru_content_list_normalizes_supported_blocks(tmp_path):
