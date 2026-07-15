@@ -1,10 +1,17 @@
 import json
+import shutil
+import subprocess
+from pathlib import Path
 
+import pytest
 from sqlalchemy.orm import sessionmaker
 
 import task_queue
 import worker
 from models import TaskRecord, User
+
+
+ROOT = Path(__file__).resolve().parents[1]
 
 
 def test_task_result_merge_preserves_metadata_and_public_fallback_is_sanitized(
@@ -80,3 +87,12 @@ def test_worker_publishes_sanitized_fallbacks_before_exports(monkeypatch):
         "result": {"fallback_events": public},
         "merge_result": True,
     })]
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node is not installed")
+def test_library_progress_node_contract():
+    subprocess.run(
+        [shutil.which("node"), "tests/js/test_library_progress.js"],
+        cwd=ROOT,
+        check=True,
+    )

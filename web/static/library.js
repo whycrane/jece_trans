@@ -1,4 +1,138 @@
-(() => {
+(function () {
+  "use strict";
+
+  const TASK_ID = /^[0-9a-f]{32}$/;
+  const ACTIVE_STATES = new Set(["queued", "running"]);
+  const DOCUMENT_STAGES = ["准备", "解析 / OCR", "翻译", "生成", "核验"];
+  const STAGE_RULES = [
+    {index: 0, words: ["排队", "准备", "检查服务能力"]},
+    {index: 4, words: ["版式检查", "核验", "打包", "发布", "完成"]},
+    {index: 3, words: ["生成"]},
+    {index: 2, words: ["一致性复核", "规划术语", "翻译"]},
+    {index: 1, words: [
+      "解析", "ocr", "mineru", "paddle", "识别专业场景", "检查解析分歧",
+    ]},
+  ];
+
+  class DocumentProgressModel {
+    static stageIndex(stage, previousIndex) {
+      const prior = Math.max(0, Math.min(4, Number(previousIndex) || 0));
+      const text = String(stage || "").toLowerCase();
+      const rule = STAGE_RULES.find(item => item.words.some(word => text.includes(word)));
+      return rule ? Math.max(prior, rule.index) : prior;
+    }
+
+    static view(task, previousIndex) {
+      const source = task && typeof task === "object" ? task : {};
+      const stageIndex = source.status === "done"
+        ? 4
+        : this.stageIndex(source.stage, previousIndex);
+      const total = Number(source.total) > 0 ? Number(source.total) : 0;
+      const done = Math.max(0, Number(source.done) || 0);
+      const rawPercent = Number.isFinite(Number(source.percent))
+        ? Number(source.percent)
+        : (total ? Math.floor(done / total * 100) : 0);
+      return {
+        stageIndex: stageIndex,
+        stageLabel: DOCUMENT_STAGES[stageIndex],
+        detail: String(source.stage || "排队中…"),
+        determinate: total > 0,
+        percent: total > 0 ? Math.max(0, Math.min(100, Math.round(rawPercent))) : null,
+        countText: total > 0 ? `${done}/${total}` : "",
+      };
+    }
+
+    static selectPrimary(tasks) {
+      const rank = {running: 0, queued: 1};
+      return (Array.isArray(tasks) ? tasks : [])
+        .filter(task => task && ACTIVE_STATES.has(task.status))
+        .slice()
+        .sort((left, right) => {
+          const statusOrder = rank[left.status] - rank[right.status];
+          if (statusOrder) return statusOrder;
+          return Date.parse(right.created_at || 0) - Date.parse(left.created_at || 0);
+        })[0] || null;
+    }
+
+    static fallbackText(events) {
+      const safe = (Array.isArray(events) ? events : []).filter(
+        event => event && typeof event === "object",
+      );
+      if (!safe.length) return "";
+      const first = safe[0];
+      const service = String(first.service || "解析服务");
+      const capability = String(first.capability || "处理");
+      const fallback = String(first.fallback || "安全兜底流程");
+      const page = Number.isInteger(first.page) && first.page >= 0
+        ? `；第 ${first.page + 1} 页`
+        : "；";
+      const extra = safe.length > 1 ? `另有 ${safe.length - 1} 项同类提示。` : "";
+      return `${service} ${capability}未完成，已改用${fallback}${page}建议抽样复核。${extra}`;
+    }
+  }
+
+  class ActiveTaskRegistry {
+    constructor(storage, key, limit) {
+      this.storage = storage;
+      this.key = key;
+      this.limit = Number(limit) > 0 ? Number(limit) : 20;
+    }
+
+    static valid(record) {
+      return record && TASK_ID.test(record.task_id || "")
+        && typeof record.document_id === "string"
+        && typeof record.filename === "string"
+        && Number.isFinite(Date.parse(record.created_at || ""));
+    }
+
+    list() {
+      try {
+        const value = JSON.parse(this.storage.getItem(this.key) || "[]");
+        return (Array.isArray(value) ? value : [])
+          .filter(ActiveTaskRegistry.valid)
+          .sort((left, right) => Date.parse(right.created_at) - Date.parse(left.created_at))
+          .slice(0, this.limit);
+      } catch (_) {
+        return [];
+      }
+    }
+
+    write(records) {
+      try { this.storage.setItem(this.key, JSON.stringify(records.slice(0, this.limit))); }
+      catch (_) {}
+    }
+
+    upsert(record) {
+      if (!ActiveTaskRegistry.valid(record)) return;
+      this.write([record, ...this.list().filter(item => item.task_id !== record.task_id)]);
+    }
+
+    remove(taskId) {
+      this.write(this.list().filter(item => item.task_id !== taskId));
+    }
+  }
+
+  class PollBackoff {
+    constructor() { this.failures = 0; }
+    failure() {
+      this.failures += 1;
+      return Math.min(15000, 1000 * (2 ** this.failures));
+    }
+    success(hidden) {
+      this.failures = 0;
+      return hidden ? 15000 : 1500;
+    }
+  }
+
+  if (typeof module !== "undefined" && module.exports) {
+    module.exports = {
+      DocumentProgressModel: DocumentProgressModel,
+      ActiveTaskRegistry: ActiveTaskRegistry,
+      PollBackoff: PollBackoff,
+    };
+  }
+  if (typeof document === "undefined") return;
+
   const file = document.getElementById("library-file"), upload = document.getElementById("library-upload");
   const drop = document.getElementById("library-drop"), msg = document.getElementById("library-message");
   const list = document.getElementById("document-list");
