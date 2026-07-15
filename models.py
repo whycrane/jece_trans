@@ -59,7 +59,9 @@ class UserDocument(Base):
 
 class DocumentGrant(Base):
     __tablename__ = "document_grants"
-    __table_args__ = (UniqueConstraint("asset_id", "grantee_id", name="uq_asset_grantee"),)
+    # An asset can be independently owned by several users after content-hash
+    # deduplication.  A share belongs to the owner that created it.
+    __table_args__ = (UniqueConstraint("asset_id", "grantee_id", "granted_by_id", name="uq_asset_grantee_grantor"),)
     id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
     asset_id: Mapped[str] = mapped_column(ForeignKey("assets.id"), index=True)
     grantee_id: Mapped[str] = mapped_column(ForeignKey("users.id"), index=True)

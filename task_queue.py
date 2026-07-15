@@ -1,12 +1,13 @@
 """Persistent task records with optional Redis/RQ dispatch."""
 from __future__ import annotations
 
+import json
 from datetime import timezone
 from pathlib import Path
 
 from sqlalchemy.orm import Session
 
-from config import settings
+from config import DATA_DIR, OUTPUT_DIR, settings
 from database import SessionLocal
 from models import TaskRecord, TranslationVersion, new_id, utcnow
 
@@ -94,6 +95,40 @@ def enqueue(task_id: str, function_path: str, *args) -> str:
     return "rq"
 
 
+def _repair_engineering_output(task: TaskRecord) -> dict | None:
+    """Validate only the deterministic publish names below this task's output root."""
+    root = (OUTPUT_DIR / task.id).resolve()
+    output, report = root / "translated.xlsx", root / "quality-report.json"
+    try:
+        for candidate in (output, report):
+            if candidate.resolve().parent != root or not candidate.is_file():
+                return None
+        # Opening the archive rejects an incomplete/garbled publication without
+        # accepting a worker-controlled arbitrary path.
+        from core.ooxml_excel import scan_workbook
+        scan_workbook(output)
+        payload = json.loads(report.read_text(encoding="utf-8"))
+        if not isinstance(payload, dict):
+            return None
+    except (OSError, ValueError, json.JSONDecodeError):
+        return None
+    seed = task.result if isinstance(task.result, dict) else {}
+    summary = {key: value for key, value in payload.items()
+               if key in {"total_text_cells", "translated_cells", "skipped_cells", "failed_cells"}
+               and type(value) is int and value >= 0}
+    return {
+        "original_filename": seed.get("original_filename", "workbook.xlsx"),
+        "upload_path": seed.get("upload_path"),
+        "expires_at": seed.get("expires_at"),
+        "domain_override": seed.get("domain_override"),
+        "client_upload_id": seed.get("client_upload_id"),
+        "config_fingerprint": seed.get("config_fingerprint"),
+        "output_path": output.relative_to(DATA_DIR.resolve()).as_posix(),
+        "report_path": report.relative_to(DATA_DIR.resolve()).as_posix(),
+        "report_summary": summary,
+    }
+
+
 def reconcile_rq_tasks() -> int:
     """Turn orphaned/failed RQ work into a safely retryable persistent task state."""
     if settings.use_inline_tasks:
@@ -162,6 +197,14 @@ def reconcile_rq_tasks() -> int:
                 except Exception:
                     status = "missing"
                 if status in {"finished", "failed", "stopped", "canceled", "missing"}:
+                    if task.kind == "engineering_excel":
+                        repaired = _repair_engineering_output(task)
+                        if repaired is not None:
+                            task.status, task.stage, task.done, task.total = "done", "完成", 1, 1
+                            task.error, task.cancel_requested = "", False
+                            set_task_result(db, task, repaired)
+                            changed += 1
+                            continue
                     task.status, task.stage = "error", "任务中断，可安全重试"
                     task.error = (
                         "worker已结束但翻译结果未完成；原始文档和中间产物仍保留，可安全重试。"

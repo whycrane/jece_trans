@@ -129,12 +129,12 @@ async def list_documents(db: Session = Depends(get_db), user: User = Depends(cur
     owned = db.scalars(select(UserDocument).where(
         UserDocument.user_id == user.id, UserDocument.deleted_at.is_(None)
     ).order_by(UserDocument.created_at.desc())).all()
-    shared_asset_ids = db.scalars(select(DocumentGrant.asset_id).where(DocumentGrant.grantee_id == user.id)).all()
-    shared = []
-    if shared_asset_ids:
-        shared = db.scalars(select(UserDocument).where(
-            UserDocument.asset_id.in_(shared_asset_ids), UserDocument.deleted_at.is_(None)
-        ).order_by(UserDocument.created_at.desc())).all()
+    shared = db.scalars(select(UserDocument).join(
+        DocumentGrant, (DocumentGrant.asset_id == UserDocument.asset_id)
+        & (DocumentGrant.granted_by_id == UserDocument.user_id)
+    ).where(
+        DocumentGrant.grantee_id == user.id, UserDocument.deleted_at.is_(None)
+    ).order_by(UserDocument.created_at.desc())).all()
     seen, rows = set(), []
     for doc in [*owned, *shared]:
         if doc.asset_id in seen:
@@ -265,7 +265,8 @@ async def share_document(document_id: str, username: str = Form(...), db: Sessio
     if not target:
         raise HTTPException(404, "LDAP中未找到该用户")
     grant = db.scalar(select(DocumentGrant).where(
-        DocumentGrant.asset_id == doc.asset_id, DocumentGrant.grantee_id == target.id
+        DocumentGrant.asset_id == doc.asset_id, DocumentGrant.grantee_id == target.id,
+        DocumentGrant.granted_by_id == doc.user_id,
     ))
     if not grant:
         db.add(DocumentGrant(asset_id=doc.asset_id, grantee_id=target.id, granted_by_id=user.id))
@@ -277,7 +278,8 @@ async def share_document(document_id: str, username: str = Form(...), db: Sessio
 async def list_shares(document_id: str, db: Session = Depends(get_db), user: User = Depends(current_user)):
     doc = require_document(db, user, document_id, write=True)
     rows = db.execute(select(DocumentGrant, User).join(User, User.id == DocumentGrant.grantee_id).where(
-        DocumentGrant.asset_id == doc.asset_id
+        DocumentGrant.asset_id == doc.asset_id,
+        *(() if user.is_admin else (DocumentGrant.granted_by_id == doc.user_id,))
     )).all()
     return {"shares": [{"user_id": grant.grantee_id, "username": target.username,
                         "display_name": target.display_name, "created_at": grant.created_at.isoformat()}
@@ -288,7 +290,8 @@ async def list_shares(document_id: str, db: Session = Depends(get_db), user: Use
 async def revoke_share(document_id: str, target_user_id: str, db: Session = Depends(get_db), user: User = Depends(current_user)):
     doc = require_document(db, user, document_id, write=True)
     grant = db.scalar(select(DocumentGrant).where(
-        DocumentGrant.asset_id == doc.asset_id, DocumentGrant.grantee_id == target_user_id
+        DocumentGrant.asset_id == doc.asset_id, DocumentGrant.grantee_id == target_user_id,
+        *(() if user.is_admin else (DocumentGrant.granted_by_id == doc.user_id,))
     ))
     if grant:
         db.delete(grant)

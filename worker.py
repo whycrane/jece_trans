@@ -497,6 +497,17 @@ def _claim_engineering_task(task_id: str) -> dict | None:
         return dict(task.result or {})
 
 
+def _engineering_config_fingerprint(cfg: dict) -> str:
+    """Stable audit identifier; credentials never leave the worker snapshot."""
+    def clean(value):
+        if isinstance(value, dict):
+            return {key: clean(item) for key, item in value.items() if key.lower() not in {"api_key", "token", "password"}}
+        if isinstance(value, list):
+            return [clean(item) for item in value]
+        return value
+    return hashlib.sha256(json.dumps(clean(cfg), sort_keys=True, ensure_ascii=False, default=str).encode()).hexdigest()
+
+
 def _report_summary(report: dict) -> dict:
     """Whitelisted result fields; source strings, prompts and credentials stay out."""
     integer_fields = (
@@ -551,13 +562,19 @@ async def run_engineering_excel_task_async(task_id: str) -> None:
         update_task(task_id, status="running", stage=stage, done=done, total=total)
 
     try:
+        cfg_snapshot = copy.deepcopy(config_store.get())
+        config_fingerprint = _engineering_config_fingerprint(cfg_snapshot)
+        with SessionLocal.begin() as db:
+            task = db.get(TaskRecord, task_id)
+            if task and task.status == "running":
+                task.result = {**dict(task.result or {}), "config_fingerprint": config_fingerprint}
         source = _worker_data_path(seed.get("upload_path"), Path(DATA_DIR) / "uploads")
         override = seed.get("domain_override")
         if override is not None and override not in DOMAIN_OVERRIDE_PROFILES:
             raise ValueError("工程 Excel 专业覆盖值无效")
         output_dir.mkdir(parents=True, exist_ok=True)
         render_dir.mkdir(parents=True, exist_ok=True)
-        base_services = DefaultEngineeringServices(session_factory=SessionLocal)
+        base_services = DefaultEngineeringServices(cfg=cfg_snapshot, session_factory=SessionLocal)
         services = _OverrideEngineeringServices(base_services, override) if override else base_services
         result = await translate_engineering_excel(
             source,
@@ -593,6 +610,7 @@ async def run_engineering_excel_task_async(task_id: str) -> None:
             "expires_at": seed.get("expires_at"),
             "domain_override": override,
             "client_upload_id": seed.get("client_upload_id"),
+            "config_fingerprint": config_fingerprint,
             "domain": safe_domain,
             "report_summary": summary,
         }
@@ -622,6 +640,7 @@ async def run_engineering_excel_task_async(task_id: str) -> None:
                 "expires_at": seed.get("expires_at"),
                 "domain_override": seed.get("domain_override"),
                 "client_upload_id": seed.get("client_upload_id"),
+                "config_fingerprint": locals().get("config_fingerprint"),
             },
         )
         _audit_engineering_task(task_id, "engineering_excel_failed")
