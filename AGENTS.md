@@ -46,8 +46,15 @@ data/                 # 运行时数据（单卷持久化），不进版本库�
 
 ## 配置（两层）
 - **启动期固定**（`.env`，参考 `.env.example`，重启生效）：`ADMIN_PASSWORD`、`SESSION_SECRET`、批量/并发/超时。
-- **运行时可变**（管理员 `/admin` 界面，存 `data/config.json`，即时生效）：`base_url`、`api_key`、`model`、`vision_model`(读图OCR，空=关)、`temperature`、`json_mode`、`use_mock`。新增运行时配置项只需加进 `config.LLM_DEFAULTS`，`config_store._ALLOWED` 自动纳入；`app.py` 的 `_resolve` 白名单要同步加。
+- **运行时可变**（管理员 `/admin` 界面，存 `data/config.json`，即时生效）：以 `model_profiles` 为准，分别配置 `translation_model`、`general_vision_model`、`mineru_api`、`paddle_ocr_vl`、`unlimited_ocr` 及可选复核角色；旧 `base_url/model/vision_model/ocr_*` 字段仅作兼容别名。每个服务的能力测试结果按不泄露密钥的配置指纹保存，连接参数变化后自动回到“未验证”。新增运行时配置项只需加进 `config.LLM_DEFAULTS`，`config_store._ALLOWED` 自动纳入；`app.py` 的 `_resolve` 白名单要同步加。
 - `.env` 的 `LLM_*` 仅作首次启动的播种默认值。
+
+### 模型服务协议
+- 翻译模型与通用视觉模型：院内 OpenAI 兼容接口。
+- MinerU：官方 REST 服务根地址，测试 `/health`，解析调用 `/file_parse`。
+- PaddleOCR-VL：官方完整产线服务根地址，调用 `/layout-parsing`；禁止把底层 `/v1` 推理地址填入此项。
+- Unlimited-OCR：按官方 vLLM / SGLang 请求配方调用，包含专用提示词、解码参数与流式响应解析。
+- 解析服务失败必须记录结构化 `fallback_events`，在任务阶段、完成提示、阅读页和 `quality-report.json` 中说明“调用失败”及所用兜底；翻译模型不可用不得伪装成成功译文。
 
 ## 验证命令
 ```bash

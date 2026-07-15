@@ -4,6 +4,7 @@ from pathlib import Path
 import fitz
 
 import core.document_pipeline as pipeline
+import core.versioned_translation as versioned_translation
 from core.document_export import render_html
 from core.document_ir import BlockIR, DocumentIR, PageIR
 from core.mineru_client import table_html_rows
@@ -101,3 +102,29 @@ def test_unlimited_failure_uses_general_vision_fallback(tmp_path, monkeypatch):
     assert ir.fallback_events[0].service == "Unlimited-OCR"
     assert ir.fallback_events[0].fallback == "通用视觉模型"
     assert any("调用失败" in stage and "兜底解析" in stage for stage in stages)
+
+
+def test_translation_failure_is_counted_instead_of_succeeding_silently(monkeypatch):
+    ir = DocumentIR("mineru", "1", "hash", 1, [PageIR(0, 100, 100)], [
+        BlockIR("p0-b0", "paragraph", 0, 0, [0, 0, 100, 20], source_content="control valve")
+    ])
+
+    async def fail_batch(*args, **kwargs):
+        raise RuntimeError("model unavailable")
+
+    async def fail_single(*args, **kwargs):
+        raise RuntimeError("model unavailable")
+
+    monkeypatch.setattr(versioned_translation.llm, "translate_batch", fail_batch)
+    monkeypatch.setattr(versioned_translation.llm, "translate_text", fail_single)
+    translated, stats = asyncio.run(versioned_translation.translate_ir(
+        ir,
+        cfg={"model_profiles": {"translation_model": {
+            "enabled": True, "base_url": "http://llm/v1", "model": "translate",
+            "concurrency": 1,
+        }}},
+        glossary={},
+    ))
+    assert stats["untranslated"] == 1
+    assert "translation_failed" in translated.blocks[0].warnings
+    assert translated.blocks[0].translation_status == "warning"

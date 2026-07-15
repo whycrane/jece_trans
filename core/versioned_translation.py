@@ -128,6 +128,7 @@ async def translate_ir(ir: DocumentIR, progress=None, cancelled=lambda: False,
             # A failed model request is isolated to its units; item fallback below can recover.
             pass
     failed = []
+    untranslated = []
     for idx, (key, source) in enumerate(units.items()):
         if cancelled():
             raise asyncio.CancelledError
@@ -142,6 +143,8 @@ async def translate_ir(ir: DocumentIR, progress=None, cancelled=lambda: False,
                     )
             except Exception:
                 translated = ""
+        if not translated:
+            untranslated.append(key)
         translated, missing = restore(translated, protected[key].tokens)
         issues = validate_translation(source, translated, glossary)
         block = slots[key][0]
@@ -163,6 +166,8 @@ async def translate_ir(ir: DocumentIR, progress=None, cancelled=lambda: False,
                 review_issues.extend(persistent_issues)
                 if len(review_issues) <= len(issues):
                     translated, issues = reviewed, review_issues
+        if not translated and "translation_failed" not in issues:
+            issues.append("translation_failed")
         _assign(slots[key], translated or source, issues)
         if issues:
             failed.append({"id": key, "issues": issues})
@@ -170,7 +175,10 @@ async def translate_ir(ir: DocumentIR, progress=None, cancelled=lambda: False,
             value = progress("翻译与质量检查…", idx + 1, len(units))
             if hasattr(value, "__await__"):
                 await value
-    return output, {"total": len(units), "failed": len(failed), "failed_units": failed}
+    return output, {
+        "total": len(units), "failed": len(failed), "failed_units": failed,
+        "untranslated": len(untranslated), "untranslated_units": untranslated,
+    }
 
 
 def _unit_contexts(ir: DocumentIR, slots: dict[str, tuple]) -> dict[str, str]:

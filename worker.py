@@ -381,6 +381,10 @@ async def run_document_task_async(task_id: str) -> None:
             ir, progress, cancel, out_dir / "raw_responses",
             cfg=cfg, glossary=glossary_snapshot,
         )
+        if stats.get("untranslated"):
+            raise RuntimeError(
+                f"翻译模型调用失败，仍有{int(stats['untranslated'])}个内容单元未得到译文"
+            )
         fallback_events = [
             {
                 "service": event.service,
