@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 from datetime import timezone
 from pathlib import Path
 
@@ -97,7 +98,19 @@ def enqueue(task_id: str, function_path: str, *args) -> str:
 
 def _repair_engineering_output(task: TaskRecord) -> dict | None:
     """Validate only the deterministic publish names below this task's output root."""
-    root = (OUTPUT_DIR / task.id).resolve()
+    if re.fullmatch(r"[0-9a-f]{32}", task.id or "") is None:
+        return None
+    # OUTPUT_DIR itself must remain inside DATA_DIR; never repair from a
+    # redirected deployment path or a symlinked task ancestor.
+    try:
+        output_base = OUTPUT_DIR.resolve(strict=True)
+        output_base.relative_to(DATA_DIR.resolve(strict=True))
+    except (OSError, ValueError):
+        return None
+    raw_root = OUTPUT_DIR / task.id
+    if raw_root.is_symlink() or any(parent.is_symlink() for parent in (OUTPUT_DIR, raw_root)):
+        return None
+    root = raw_root.resolve()
     output, report = root / "translated.xlsx", root / "quality-report.json"
     try:
         for candidate in (output, report):
@@ -108,7 +121,10 @@ def _repair_engineering_output(task: TaskRecord) -> dict | None:
         from core.ooxml_excel import scan_workbook
         scan_workbook(output)
         payload = json.loads(report.read_text(encoding="utf-8"))
-        if not isinstance(payload, dict):
+        if not isinstance(payload, dict) or "api_key" in payload:
+            return None
+        required = ("translated_cells",)
+        if any(type(payload.get(key)) is not int or payload[key] < 0 for key in required):
             return None
     except (OSError, ValueError, json.JSONDecodeError):
         return None

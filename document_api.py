@@ -269,7 +269,9 @@ async def share_document(document_id: str, username: str = Form(...), db: Sessio
         DocumentGrant.granted_by_id == doc.user_id,
     ))
     if not grant:
-        db.add(DocumentGrant(asset_id=doc.asset_id, grantee_id=target.id, granted_by_id=user.id))
+        # Administrators act on behalf of the selected document owner so the
+        # authorization remains visible and revocable from that owner's view.
+        db.add(DocumentGrant(asset_id=doc.asset_id, grantee_id=target.id, granted_by_id=doc.user_id))
     db.add(AuditEvent(actor_id=user.id, action="share", asset_id=doc.asset_id, target_user_id=target.id))
     return {"ok": True, "user": {"username": target.username, "display_name": target.display_name}}
 

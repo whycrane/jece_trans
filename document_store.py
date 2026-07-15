@@ -176,7 +176,7 @@ def register_document(
     return doc, reused
 
 
-def can_read_asset(db: Session, user: User, asset_id: str) -> bool:
+def can_read_asset(db: Session, user: User, asset_id: str, *, granted_by_id: str | None = None) -> bool:
     if user.is_admin:
         return True
     owned = db.scalar(select(UserDocument.id).where(
@@ -186,16 +186,19 @@ def can_read_asset(db: Session, user: User, asset_id: str) -> bool:
     ))
     if owned:
         return True
-    return db.scalar(select(DocumentGrant.id).where(
-        DocumentGrant.asset_id == asset_id, DocumentGrant.grantee_id == user.id
-    )) is not None
+    conditions = [DocumentGrant.asset_id == asset_id, DocumentGrant.grantee_id == user.id]
+    if granted_by_id is not None:
+        conditions.append(DocumentGrant.granted_by_id == granted_by_id)
+    return db.scalar(select(DocumentGrant.id).where(*conditions)) is not None
 
 
 def require_document(db: Session, user: User, document_id: str, *, write: bool = False) -> UserDocument:
     doc = db.get(UserDocument, document_id)
     if not doc or doc.deleted_at is not None:
         raise HTTPException(404, "文档不存在")
-    allowed = user.is_admin or (doc.user_id == user.id if write else can_read_asset(db, user, doc.asset_id))
+    allowed = user.is_admin or (doc.user_id == user.id if write else can_read_asset(
+        db, user, doc.asset_id, granted_by_id=doc.user_id
+    ))
     if not allowed:
         # Do not reveal whether a guessed document ID exists.
         raise HTTPException(404, "文档不存在")
