@@ -43,6 +43,11 @@ def model_fingerprint(cfg: dict | None = None) -> str:
     safe = {k: {x: v for x, v in p.items() if x != "api_key"} for k, p in profiles.items()}
     if not safe:
         safe = {"legacy": {"base_url": cfg.get("base_url"), "model": cfg.get("model")}}
+    workflow = cfg.get("four_model_workflow") if isinstance(cfg.get("four_model_workflow"), dict) else {}
+    safe["workflow_release"] = {
+        "active_component_version": workflow.get("active_component_version", ""),
+        "restricted_recovery": bool(workflow.get("restricted_recovery")),
+    }
     return hashlib.sha256(json.dumps(safe, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
 
 

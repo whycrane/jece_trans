@@ -57,6 +57,26 @@ EXPORT_ROLES = {
 }
 
 
+def workflow_for_request(
+    cfg: dict, user_id: str = "", document_kind: str = "pdf", *,
+    is_admin: bool = False, username: str = "",
+) -> str:
+    """Resolve traffic without silently falling back to the retired workflow."""
+    workflow = cfg.get("four_model_workflow")
+    if not isinstance(workflow, dict):
+        return "four_model"  # Compatibility for old partial test/runtime config.
+    mode = workflow.get("mode", "off")
+    if mode == "on" or (mode == "admin" and is_admin):
+        return "four_model"
+    if mode == "canary" and (
+        str(user_id) in workflow.get("canary_user_ids", [])
+        or str(username) in workflow.get("canary_user_ids", [])
+        or str(document_kind) in workflow.get("canary_document_kinds", [])
+    ):
+        return "four_model"
+    return "unavailable"
+
+
 def _templates(request: Request):
     return request.app.state.templates
 
@@ -190,6 +210,11 @@ async def create_translation(
 ):
     doc = require_document(db, user, document_id)
     asset = db.get(Asset, doc.asset_id)
+    if asset.suffix == ".pdf" and workflow_for_request(
+        config_store.get(), user.id, "pdf", is_admin=bool(user.is_admin),
+        username=str(user.username or ""),
+    ) != "four_model":
+        raise HTTPException(409, "新翻译流程尚未对当前用户开放")
     signature, model_fp, glossary_fp = _provisional_signature(asset)
     # Serialize resurrection of a soft-deleted signature on PostgreSQL.  When
     # no row exists, the unique constraint plus IntegrityError winner path

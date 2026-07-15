@@ -75,6 +75,17 @@
       timeout: numberValue("unlimited-timeout", 1200),
       concurrency: numberValue("unlimited-concurrency", 1),
     };
+    const workflow={...(activeConfig.four_model_workflow||{}),
+      canary_user_ids:value("workflow-canary-users").split(",").map(item=>item.trim()).filter(Boolean),
+      canary_document_kinds:byId("workflow-canary-all-pdf").checked?["pdf"]:[],
+      mineru_effort:value("workflow-mineru-effort")||"medium",
+      unlimited_char_budget:numberValue("workflow-unlimited-budget",12000),
+      unlimited_max_pages:numberValue("workflow-unlimited-pages",4),
+      render_dpi:numberValue("workflow-render-dpi",300),
+      paddle_enhancement:byId("workflow-paddle").checked,
+      qwen_adjudication:byId("workflow-qwen-review").checked,
+      restricted_recovery:byId("workflow-restricted-recovery").checked,
+    };
     return {
       ...activeConfig,
       temperature: numberValue("temperature", 0.2),
@@ -82,6 +93,7 @@
       use_mock: byId("use-mock").checked,
       bbox_backend: value("bbox-backend"),
       model_profiles: profiles,
+      four_model_workflow: workflow,
     };
   }
 
@@ -137,6 +149,16 @@
     byId("temperature").value = activeConfig.temperature ?? 0.2;
     byId("json-mode").checked = !!activeConfig.json_mode;
     byId("use-mock").checked = !!activeConfig.use_mock;
+    const workflow=activeConfig.four_model_workflow||{};
+    byId("workflow-canary-users").value=(workflow.canary_user_ids||[]).join(",");
+    byId("workflow-canary-all-pdf").checked=(workflow.canary_document_kinds||[]).includes("pdf");
+    byId("workflow-mineru-effort").value=workflow.mineru_effort||"medium";
+    byId("workflow-unlimited-budget").value=workflow.unlimited_char_budget||12000;
+    byId("workflow-unlimited-pages").value=workflow.unlimited_max_pages||4;
+    byId("workflow-render-dpi").value=workflow.render_dpi||300;
+    byId("workflow-paddle").checked=workflow.paddle_enhancement!==false;
+    byId("workflow-qwen-review").checked=workflow.qwen_adjudication!==false;
+    byId("workflow-restricted-recovery").checked=!!workflow.restricted_recovery;
     byId("mineru-enabled").checked = !!mineru.enabled;
     byId("mineru-url").value = mineru.base_url || "";
     setKeyPlaceholder("mineru-key", !!mineru.api_key);
@@ -179,6 +201,12 @@
     byId("acceptance-baseline").innerHTML=Object.entries(baseline).filter(([,item])=>item&&typeof item==="object").map(([name,item])=>`<div class="admin-row"><b>${name}</b><small>中位数 ${Math.round(item.median||0)} ms · 上限 ${Math.round(item.upper_bound||0)} ms</small></div>`).join("")||"首次通过后自动建立";
     const fallbacks=Array.isArray(acceptance.fallbacks)?acceptance.fallbacks:[];
     byId("acceptance-fallbacks").innerHTML=fallbacks.map(item=>`<div class="admin-row"><b>${item.service||"服务"}</b><span>调用失败 → 使用 ${item.fallback||"已记录兜底"}</span></div>`).join("")||"暂无兜底";
+    const history=Array.isArray(workflow.component_history)?workflow.component_history:[];
+    byId("component-history").innerHTML=[...history].reverse().map(item=>`<div class="admin-row"><div><b>${item.version_id||"未命名版本"}</b>${item.version_id===workflow.active_component_version?' <span class="term-badge locked">当前</span>':''}</div><small>${item.tested_at?new Date(item.tested_at).toLocaleString():"时间未知"} · 流程 ${item.pipeline_version||"未知"} · 提示词 ${item.prompt_version||"未知"}</small><button type="button" class="btn ghost compact component-rollback" data-version="${item.version_id||''}" ${item.version_id===workflow.active_component_version?'disabled':''}>回退到此版本</button></div>`).join("")||"暂无已验收版本";
+    document.querySelectorAll(".component-rollback").forEach(button=>button.addEventListener("click",async()=>{
+      if(!confirm("回退后会立即关闭新流程，并要求重新自动验收。确认继续？"))return;
+      try{const result=await post("/api/admin/component-rollback",{version_id:button.dataset.version});activeConfig.four_model_workflow=result.workflow;activeConfig.production_acceptance=result.production_acceptance;renderAcceptance(activeConfig);message("已选择回退版本。请先重新运行自动验收，再开放流量。",true);}catch(error){message(error.message,false);}
+    }));
     document.querySelectorAll(".workflow-mode").forEach(button=>button.classList.toggle("active",button.dataset.workflowMode===workflow.mode));
   }
 

@@ -109,6 +109,9 @@ LLM_DEFAULTS: dict = {
         "paddle_enhancement": True,
         "qwen_adjudication": True,
         "restricted_recovery": False,
+        "active_component_version": "",
+        "component_history": [],
+        "cache_invalidation": [],
     },
     "production_acceptance": {
         "status": "unverified",

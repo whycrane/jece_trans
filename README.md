@@ -10,14 +10,14 @@
 ## 企业文档链路
 
 ```text
-PDF原生文字/版面 → MinerU Hybrid High → DocumentIR
-                                      ├─ PaddleOCR-VL：表格、图表、图片和工程图区域增强
-                                      └─ Unlimited-OCR：扫描页/失败页兜底
-DocumentIR → 翻译模型 → 确定性质量检查 → 可选文本/VL复核
-           → 双语网页阅读器 + WeasyPrint重排中文PDF
+PDF快速预检 ─┬─ MinerU medium：版面与阅读顺序主线（并行）
+             └─ Unlimited-OCR：整页/多页文字证据主线（并行）
+                       ↓ 证据融合与英文中间稿锁定
+疑难区域 ──→ MinerU high / PaddleOCR-VL 定点增强 / Qwen视觉裁决
+锁定英文IR ─→ Qwen专业翻译 ─→ 确定性质量门禁 ─→ 完整结果包
 ```
 
-可编辑文字直接采用 MinerU Hybrid 结果，不重新 OCR。PaddleOCR-VL 仅识别裁好的视觉区域；Unlimited-OCR 仅处理扫描或解析失败页。模型角色均可在 `/admin` 独立配置，不写死 Qwen 或其他模型名称。
+MinerU 与 Unlimited-OCR 不是二选一：两条主线并发运行并相互校验。高置信一致内容直接锁定；PaddleOCR-VL 和 Qwen 只处理表格、图表、工程图或冲突区域。任何服务失败都会明确显示“调用失败 → 使用兜底解析”，不会静默切换。模型角色均可在 `/admin` 独立配置，不写死部署地址。
 
 ## 部署
 
@@ -67,12 +67,22 @@ uvicorn app:app --port 8000
 
 - `mineru_api`：MinerU REST 解析服务（地址不带 `/v1`）
 - `mineru_vlm`：MinerU Hybrid 使用的 GPUStack 模型
-- `paddle_ocr_vl`：PaddleOCR-VL-1.6 OpenAI 兼容接口
-- `unlimited_ocr`：Unlimited-OCR OpenAI 兼容接口
+- `paddle_ocr_vl`：PaddleOCR-VL 官方完整产线接口（不是底层 `/v1`）
+- `unlimited_ocr`：Unlimited-OCR 的 vLLM/SGLang 官方请求配方
 - `translation_model`：英译中模型
 - `vision_review_model`、`text_review_model`：可选复核模型
 
-“测试此角色”执行真实能力探测，不仅检查 `/models`。
+每个角色都有独立能力测试，不只检查 `/models`：MinerU 测健康与真实 PDF 解析，PaddleOCR-VL 测版面产线，Unlimited-OCR 测单页与多页，Qwen 分别测试翻译与视觉能力。
+
+### 上线顺序
+
+开发环境无需模型，也不使用已失效旧流程做影子基线。部署到院内服务器后：
+
+1. 在 `/admin` 保存四类服务配置，逐项运行能力测试。
+2. 工作流保持“关闭”，运行“四模型生产自动验收”。系统使用固定机器真值语料自动检查真实中文、位号保留、空白页、完整结果包、兜底记录和性能基线，不要求人工制作金标。
+3. 验收通过后依次开放“仅管理员”→“灰度”→“全部启用”。未在灰度名单内的用户会看到新流程尚未开放，不会转入旧流程。
+4. 只有确有服务故障时才开启受限恢复；单一识别来源页面会标记为低置信度，但真实中文、工程字符和结果包完整性门禁仍不可跳过。
+5. 回退只能选择历史上通过自动验收的组件版本。回退会立即关闭流量、使解析/翻译/导出缓存失效，并要求重新自动验收。
 
 ## 数据与权限
 
@@ -88,4 +98,4 @@ uvicorn app:app --port 8000
 .venv/bin/python -m pytest -q
 ```
 
-上线前还应使用内部黄金样本执行端到端验收，包括 200+ 页正文、复杂表格、数据图、扫描页和 P&ID 工程图。真实模型、LDAP、PostgreSQL/Redis 的能力测试必须在院内环境完成。
+本地测试不会调用院内模型。真实模型、LDAP、PostgreSQL/Redis 的能力测试和四模型自动验收必须在院内部署环境完成；如有现成内部样本，可在自动验收之后追加业务抽查，但它不是开放流量的人工前置步骤。

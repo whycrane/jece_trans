@@ -156,3 +156,25 @@ def test_assert_lockable_rejects_empty_failed_block():
 
     with pytest.raises(RuntimeError, match="第 1 页"):
         assert_lockable(ir)
+
+
+def test_restricted_recovery_marks_single_source_as_low_confidence():
+    ir = DocumentIR("four-model-fusion", "1", "hash", 1, blocks=[
+        BlockIR(
+            "b1", "paragraph", 0, 0, [0, 0, 1, 1],
+            source_content="FV-101 OPEN", locked=False, confidence_level="low",
+            candidates=[BlockCandidate("unlimited_ocr", "FV-101 OPEN")],
+        )
+    ])
+
+    result = asyncio.run(adjudicate_document(
+        ir, None, None,
+        cfg={"four_model_workflow": {
+            "restricted_recovery": True, "qwen_adjudication": False,
+        }},
+    ))
+
+    assert result.blocks[0].locked is True
+    assert result.blocks[0].confidence_level == "low"
+    assert "仅有一个识别来源" in result.blocks[0].warnings[0]
+    assert result.fallback_events[0].capability == "单一来源恢复"

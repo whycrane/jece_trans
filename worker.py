@@ -861,6 +861,7 @@ def _parse_fingerprint(cfg: dict) -> str:
         for key in (
             "mineru_effort", "unlimited_char_budget", "unlimited_max_pages",
             "render_dpi", "paddle_enhancement", "qwen_adjudication",
+            "restricted_recovery", "active_component_version",
         )
         if key in workflow
     }

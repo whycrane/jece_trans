@@ -196,6 +196,21 @@ def _normalize(cfg: dict) -> None:
     workflow["render_dpi"] = max(72, min(600, int(workflow.get("render_dpi", 300))))
     for key in ("paddle_enhancement", "qwen_adjudication", "restricted_recovery"):
         workflow[key] = bool(workflow.get(key))
+    workflow["active_component_version"] = str(
+        workflow.get("active_component_version") or ""
+    )[:64]
+    history = workflow.get("component_history")
+    workflow["component_history"] = [
+        _safe_component_version(item)
+        for item in (history if isinstance(history, list) else [])
+        if isinstance(item, dict)
+    ][-20:]
+    invalidation = workflow.get("cache_invalidation")
+    workflow["cache_invalidation"] = [
+        value
+        for value in (invalidation if isinstance(invalidation, list) else [])
+        if value in {"parse", "locked_english", "translation", "export"}
+    ]
     cfg["four_model_workflow"] = workflow
     acceptance = cfg.get("production_acceptance") if isinstance(cfg.get("production_acceptance"), dict) else {}
     acceptance = {**deepcopy(LLM_DEFAULTS["production_acceptance"]), **acceptance}
@@ -347,6 +362,7 @@ def workflow_fingerprint(cfg: dict) -> str:
         for key in (
             "mineru_effort", "unlimited_char_budget", "unlimited_max_pages",
             "render_dpi", "paddle_enhancement", "qwen_adjudication",
+            "restricted_recovery",
         )
     }
     root = Path(__file__).resolve().parent
@@ -395,6 +411,8 @@ def record_acceptance(result: dict) -> dict:
         current["production_acceptance"] = safe
         if safe.get("status") != "passed" or safe.get("fingerprint") != workflow_fingerprint(current):
             current["four_model_workflow"]["mode"] = "off"
+        else:
+            _record_component_snapshot(current, safe)
         _normalize(current)
         _write(current)
         _cache = current
@@ -410,10 +428,138 @@ def set_workflow_mode(mode: str) -> dict:
         if mode != "off" and acceptance_view(current)["status"] != "passed":
             raise ValueError("四模型自动验收尚未通过，不能开放生产流量")
         current["four_model_workflow"]["mode"] = mode
+        if mode != "off":
+            active = current["four_model_workflow"].get("active_component_version")
+            for item in current["four_model_workflow"].get("component_history", []):
+                if item.get("version_id") == active:
+                    item["activated_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
         _normalize(current)
         _write(current)
         _cache = current
         return deepcopy(current)
+
+
+def last_passing_version(history: list[dict] | None) -> dict | None:
+    """Return the newest safe component snapshot that passed acceptance."""
+    for item in reversed(history or []):
+        if isinstance(item, dict) and item.get("acceptance_status") == "passed":
+            return deepcopy(item)
+    return None
+
+
+def rollback_component(version_id: str) -> dict:
+    """Select a passed release and force fresh acceptance before traffic resumes."""
+    global _cache
+    requested = str(version_id or "")[:64]
+    with _lock:
+        current = deepcopy(_cache) if _cache is not None else _load_current()
+        workflow = current["four_model_workflow"]
+        selected = next((
+            item for item in workflow.get("component_history", [])
+            if item.get("version_id") == requested
+            and item.get("acceptance_status") == "passed"
+        ), None)
+        if selected is None:
+            raise ValueError("只能回退到曾通过自动验收的组件版本")
+        settings = selected.get("workflow_settings") or {}
+        for key in (
+            "mineru_effort", "unlimited_char_budget", "unlimited_max_pages",
+            "render_dpi", "paddle_enhancement", "qwen_adjudication",
+            "restricted_recovery",
+        ):
+            if key in settings:
+                workflow[key] = deepcopy(settings[key])
+        workflow["active_component_version"] = requested
+        workflow["mode"] = "off"
+        workflow["cache_invalidation"] = [
+            "parse", "locked_english", "translation", "export",
+        ]
+        current["production_acceptance"]["status"] = "stale"
+        current["production_acceptance"]["error"] = "组件已回退，必须重新运行自动验收"
+        _normalize(current)
+        _write(current)
+        _cache = current
+        return deepcopy(current)
+
+
+def _safe_component_version(item: dict) -> dict:
+    checks = item.get("checks") if isinstance(item.get("checks"), dict) else {}
+    settings = item.get("workflow_settings") if isinstance(item.get("workflow_settings"), dict) else {}
+    return {
+        "version_id": "".join(
+            char for char in str(item.get("version_id") or "")
+            if char.isalnum() or char in {"-", "_"}
+        )[:64],
+        "fingerprint": str(item.get("fingerprint") or "")[:128],
+        "tested_at": str(item.get("tested_at") or "")[:64],
+        "activated_at": str(item.get("activated_at") or "")[:64],
+        "acceptance_status": (
+            "passed" if item.get("acceptance_status") == "passed" else "failed"
+        ),
+        "pipeline_version": str(item.get("pipeline_version") or "")[:128],
+        "prompt_version": str(item.get("prompt_version") or "")[:128],
+        "template_hashes": {
+            str(key)[:128]: str(value)[:128]
+            for key, value in (
+                item.get("template_hashes")
+                if isinstance(item.get("template_hashes"), dict) else {}
+            ).items()
+        },
+        "checks": {
+            str(key)[:64]: bool(
+                value.get("ok", value.get("passed", False))
+                if isinstance(value, dict) else value
+            )
+            for key, value in checks.items()
+        },
+        "workflow_settings": {
+            key: deepcopy(settings[key])
+            for key in (
+                "mineru_effort", "unlimited_char_budget", "unlimited_max_pages",
+                "render_dpi", "paddle_enhancement", "qwen_adjudication",
+                "restricted_recovery",
+            )
+            if key in settings
+        },
+    }
+
+
+def _record_component_snapshot(current: dict, acceptance: dict) -> None:
+    from pathlib import Path
+    from core.document_pipeline import FOUR_MODEL_PIPELINE_VERSION
+    from core.versioned_translation import PROMPT_VERSION
+
+    workflow = current["four_model_workflow"]
+    fingerprint = str(acceptance.get("fingerprint") or "")
+    version_id = f"release-{fingerprint[:12]}"
+    snapshot = _safe_component_version({
+        "version_id": version_id,
+        "fingerprint": fingerprint,
+        "tested_at": acceptance.get("tested_at"),
+        "acceptance_status": "passed",
+        "checks": acceptance.get("checks"),
+        "workflow_settings": workflow,
+        "pipeline_version": FOUR_MODEL_PIPELINE_VERSION,
+        "prompt_version": PROMPT_VERSION,
+        "template_hashes": {
+            path.name: hashlib.sha256(path.read_bytes()).hexdigest()
+            for path in (
+                Path(__file__).resolve().parent / "core" / "document_export.py",
+                Path(__file__).resolve().parent / "web" / "static" / "offline_reader.html",
+                Path(__file__).resolve().parent / "web" / "static" / "offline_reader.js",
+                Path(__file__).resolve().parent / "web" / "static" / "offline_reader.css",
+            )
+            if path.is_file()
+        },
+    })
+    history = [
+        item for item in workflow.get("component_history", [])
+        if item.get("version_id") != version_id
+    ]
+    history.append(snapshot)
+    workflow["component_history"] = history[-20:]
+    workflow["active_component_version"] = version_id
+    workflow["cache_invalidation"] = []
 
 
 def record_service_test(role: str, capability: str, profile: dict, result: dict) -> None:

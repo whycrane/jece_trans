@@ -25,6 +25,7 @@ async def adjudicate_document(
     cancelled=lambda: False,
 ) -> DocumentIR:
     targets = [block for block in ir.blocks if not block.locked]
+    workflow = cfg.get("four_model_workflow") if isinstance(cfg.get("four_model_workflow"), dict) else {}
     if not targets:
         return ir
     if src is not None and out_dir is not None:
@@ -35,7 +36,11 @@ async def adjudicate_document(
             if cancelled():
                 raise asyncio.CancelledError
             image = _crop_block(pdf, block) if pdf is not None else b""
-            if image and _needs_paddle(block) and get_profile("paddle_ocr_vl", cfg).get("enabled"):
+            if (
+                workflow.get("paddle_enhancement", True)
+                and image and _needs_paddle(block)
+                and get_profile("paddle_ocr_vl", cfg).get("enabled")
+            ):
                 await _add_paddle_evidence(ir, block, image, cfg, out_dir)
             await _resolve_block(ir, block, image, cfg)
             await _report(progress, "复杂内容增强与裁决…", index + 1, len(targets))
@@ -174,8 +179,10 @@ async def _resolve_block(ir: DocumentIR, block: BlockIR, image: bytes, cfg: dict
         block.confidence_level = "failed"
         block.locked = False
         return
+    workflow = cfg.get("four_model_workflow") if isinstance(cfg.get("four_model_workflow"), dict) else {}
     qwen_enabled = bool(
-        image
+        workflow.get("qwen_adjudication", True)
+        and image
         and get_profile("vision_review_model", cfg).get("enabled")
         and get_profile("vision_review_model", cfg).get("model")
     )
@@ -224,6 +231,13 @@ async def _resolve_block(ir: DocumentIR, block: BlockIR, image: bytes, cfg: dict
             return
     selected = _most_supported(candidates)
     _apply_candidate(block, selected, selected.content, selected.service)
+    if len(candidates) == 1 and workflow.get("restricted_recovery"):
+        message = "受限恢复：仅有一个识别来源，已继续翻译并将本页标记为低置信度，建议人工抽查"
+        block.warnings.append(message)
+        ir.fallback_events.append(FallbackEvent(
+            selected.service, "单一来源恢复", "继续翻译并标记低置信度", message,
+            page=block.page, block_id=block.id,
+        ))
     _mark_conflict(ir, block.id, "single_source_resolved")
 
 

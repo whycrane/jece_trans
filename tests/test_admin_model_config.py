@@ -10,6 +10,7 @@ from core.model_profiles import public_profiles, resolve_profile
 from core.service_capability_tests import CapabilityResult
 from database import get_db
 from models import User
+from document_api import workflow_for_request
 
 
 def _use_store(tmp_path, monkeypatch, payload=None):
@@ -265,3 +266,65 @@ def test_passing_current_fingerprint_allows_canary_mode(tmp_path, monkeypatch):
     activated = config_store.set_workflow_mode("canary")
 
     assert activated["four_model_workflow"]["mode"] == "canary"
+
+
+def test_workflow_for_request_routes_only_allowed_traffic():
+    cfg = {"four_model_workflow": {
+        "mode": "canary", "canary_user_ids": ["u1"],
+        "canary_document_kinds": [],
+    }}
+
+    assert workflow_for_request(cfg, "u1", "pdf") == "four_model"
+    assert workflow_for_request(cfg, "u9", "pdf", username="u1") == "four_model"
+    assert workflow_for_request(cfg, "u2", "pdf") == "unavailable"
+    cfg["four_model_workflow"]["mode"] = "admin"
+    assert workflow_for_request(cfg, "u2", "pdf", is_admin=True) == "four_model"
+    assert workflow_for_request(cfg, "u2", "pdf") == "unavailable"
+
+
+def test_admin_resolve_accepts_safe_workflow_fields_but_not_mode_or_history(tmp_path, monkeypatch):
+    _use_store(tmp_path, monkeypatch)
+
+    resolved = app_module._resolve({"four_model_workflow": {
+        "mode": "on", "canary_user_ids": ["zhangsan"],
+        "mineru_effort": "high", "restricted_recovery": True,
+        "component_history": [{"version_id": "forged", "acceptance_status": "passed"}],
+    }})
+
+    workflow = resolved["four_model_workflow"]
+    assert workflow["mode"] == "off"
+    assert workflow["canary_user_ids"] == ["zhangsan"]
+    assert workflow["mineru_effort"] == "high"
+    assert workflow["restricted_recovery"] is True
+    assert workflow["component_history"] == []
+
+
+def test_last_passing_component_version_prefers_newest_pass():
+    history = [
+        {"version_id": "v1", "acceptance_status": "passed"},
+        {"version_id": "v2", "acceptance_status": "failed"},
+        {"version_id": "v3", "acceptance_status": "passed"},
+    ]
+
+    assert config_store.last_passing_version(history)["version_id"] == "v3"
+
+
+def test_component_rollback_disables_traffic_and_requires_acceptance(tmp_path, monkeypatch):
+    _use_store(tmp_path, monkeypatch)
+    cfg = config_store.get()
+    fingerprint = config_store.workflow_fingerprint(cfg)
+    config_store.record_acceptance({
+        "status": "passed", "fingerprint": fingerprint,
+        "tested_at": "2026-07-15T00:00:00+00:00", "checks": {},
+        "metrics": {}, "baseline": {}, "fallbacks": [], "error": "",
+    })
+    version_id = config_store.get()["four_model_workflow"]["active_component_version"]
+    config_store.set_workflow_mode("on")
+
+    rolled_back = config_store.rollback_component(version_id)
+
+    assert rolled_back["four_model_workflow"]["mode"] == "off"
+    assert rolled_back["production_acceptance"]["status"] == "stale"
+    assert rolled_back["four_model_workflow"]["cache_invalidation"] == [
+        "parse", "locked_english", "translation", "export",
+    ]

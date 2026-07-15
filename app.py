@@ -480,6 +480,17 @@ def _resolve(body: dict) -> dict:
                 item["base_url"] = _normalize_profile_url(role, item["base_url"])
             merged[role] = item
         cfg["model_profiles"] = merged
+    incoming_workflow = body.get("four_model_workflow")
+    if isinstance(incoming_workflow, dict):
+        workflow = dict(cfg.get("four_model_workflow") or {})
+        for key in (
+            "canary_user_ids", "canary_document_kinds", "mineru_effort",
+            "unlimited_char_budget", "unlimited_max_pages", "render_dpi",
+            "paddle_enhancement", "qwen_adjudication", "restricted_recovery",
+        ):
+            if key in incoming_workflow:
+                workflow[key] = incoming_workflow[key]
+        cfg["four_model_workflow"] = workflow
     return config_store.normalize_runtime(cfg)
 
 
@@ -660,6 +671,19 @@ async def activate_workflow(body: dict, admin=Depends(current_admin)):
     return {
         "workflow": cfg["four_model_workflow"],
         "production_acceptance": config_store.acceptance_view(cfg),
+    }
+
+
+@app.post("/api/admin/component-rollback")
+async def rollback_workflow_component(body: dict, admin=Depends(current_admin)):
+    try:
+        cfg = config_store.rollback_component(str(body.get("version_id") or ""))
+    except ValueError as err:
+        raise HTTPException(409, str(err)) from err
+    return {
+        "workflow": cfg["four_model_workflow"],
+        "production_acceptance": config_store.acceptance_view(cfg),
+        "requires_acceptance": True,
     }
 
 
