@@ -1,6 +1,7 @@
 from types import SimpleNamespace
 
 import pytest
+from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 from sqlalchemy import select
 
@@ -286,7 +287,7 @@ def test_authenticated_non_admin_cannot_open_admin_page(db_session, monkeypatch)
 def test_unauthenticated_admin_page_redirects_to_login():
     client = TestClient(app, follow_redirects=False)
 
-    response = client.get("/admin")
+    response = client.get("/admin", headers={"accept": "text/html"})
 
     assert response.status_code == 303
     assert response.headers["location"] == "/login"
@@ -299,6 +300,30 @@ def test_unauthenticated_html_page_redirects_to_login():
 
     assert page.status_code == 303
     assert page.headers["location"] == "/login"
+
+
+@pytest.mark.parametrize(
+    ("accept", "expected_status"),
+    [
+        ("text/html;q=0", 401),
+        ("application/json,text/html;q=0.9", 401),
+        ("application/json,text/html", 401),
+        ("*/*", 401),
+        ("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8", 303),
+        ("text/html;q=0.9,application/json;q=0.8", 303),
+        ("text/html,application/json", 303),
+    ],
+)
+def test_page_redirect_requires_html_to_be_acceptable_and_preferred(accept, expected_status):
+    response = TestClient(app, follow_redirects=False).get(
+        "/documents", headers={"accept": accept}
+    )
+
+    assert response.status_code == expected_status
+    if expected_status == 303:
+        assert response.headers["location"] == "/login"
+    else:
+        assert "location" not in response.headers
 
 
 @pytest.mark.parametrize("path", ["/api/documents", "/api/jobs/missing", "/api/admin/config"])
@@ -314,6 +339,9 @@ def test_unauthenticated_api_never_redirects_for_browser_accept(path, accept):
 
     assert response.status_code == 401
     assert "location" not in response.headers
+    assert response.headers["content-type"].startswith("application/json")
+    assert response.headers["www-authenticate"] == "Session"
+    assert response.json() == {"detail": "请先登录"}
 
 
 def test_api_path_boundary_does_not_match_apiary():
@@ -337,6 +365,59 @@ def test_unauthenticated_post_api_stays_unauthorized():
     )
 
     assert response.status_code == 401
+    assert "location" not in response.headers
+
+
+@pytest.mark.parametrize("path", ["/documents", "/api/documents"])
+def test_head_requests_never_redirect(path):
+    response = TestClient(app, follow_redirects=False).head(
+        path, headers={"accept": "text/html"}
+    )
+
+    assert response.status_code == 405
+    assert "location" not in response.headers
+
+
+def test_static_asset_and_login_page_do_not_enter_login_redirect_loop():
+    client = TestClient(app, follow_redirects=False)
+
+    static = client.get("/static/app.css", headers={"accept": "text/css,*/*;q=0.1"})
+    login = client.get("/login", headers={"accept": "text/html"})
+
+    assert static.status_code == 200
+    assert login.status_code == 200
+    assert "location" not in login.headers
+
+
+def test_unauthenticated_download_api_returns_json_401():
+    response = TestClient(app, follow_redirects=False).get(
+        "/api/download/missing/result", headers={"accept": "text/html"}
+    )
+
+    assert response.status_code == 401
+    assert response.headers["content-type"].startswith("application/json")
+    assert response.headers["www-authenticate"] == "Session"
+    assert response.json() == {"detail": "请先登录"}
+    assert "location" not in response.headers
+
+
+def test_ordinary_business_401_is_not_rewritten_as_login_redirect():
+    isolated = FastAPI()
+    isolated.add_exception_handler(
+        auth.AuthenticationRequired, app_module.authentication_required_response
+    )
+
+    @isolated.get("/business-rule")
+    async def business_rule():
+        raise HTTPException(401, "业务条件不满足", headers={"X-Business-Rule": "preserved"})
+
+    response = TestClient(isolated, follow_redirects=False).get(
+        "/business-rule", headers={"accept": "text/html"}
+    )
+
+    assert response.status_code == 401
+    assert response.json() == {"detail": "业务条件不满足"}
+    assert response.headers["x-business-rule"] == "preserved"
     assert "location" not in response.headers
 
 

@@ -21,6 +21,17 @@ def normalize_username(username: str) -> str:
     return username.strip().lower()
 
 
+class AuthenticationRequired(HTTPException):
+    """A missing or inactive login session, distinct from business-rule 401s."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            status_code=401,
+            detail="请先登录",
+            headers={"WWW-Authenticate": "Session"},
+        )
+
+
 class UsernameCollisionError(RuntimeError):
     """Raised when legacy case variants make an LDAP identity ambiguous."""
 
@@ -160,7 +171,7 @@ def current_user(request: Request, db: Session = Depends(get_db)) -> User:
     user_id = request.session.get("user_id")
     user = db.get(User, user_id) if user_id else None
     if not user or not user.is_active:
-        raise HTTPException(401, "请先登录")
+        raise AuthenticationRequired()
     return user
 
 

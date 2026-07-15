@@ -29,7 +29,7 @@ from core.llm_client import llm
 from core.model_profiles import public_profiles
 from core.ocr_adapters import paddle_region, unlimited_pages, vision_review
 from core.mineru_client import parse_document
-from auth import current_admin, current_user
+from auth import AuthenticationRequired, current_admin, current_user
 from database import get_db, init_db
 from document_api import router as document_router
 from engineering_excel_api import (
@@ -59,14 +59,50 @@ def _is_api_path(path: str) -> bool:
     return path == "/api" or path.startswith("/api/")
 
 
-@app.exception_handler(HTTPException)
-async def http_exception_response(request: Request, exc: HTTPException):
-    """Send unauthenticated browser pages to LDAP login without changing API 401s."""
-    accepts_html = "text/html" in request.headers.get("accept", "").lower()
+def _accept_preference(accept: str, target: str) -> tuple[float, int, int] | None:
+    target_type, _ = target.split("/", 1)
+    best = None
+    for index, raw_item in enumerate(accept.split(",")):
+        parts = [part.strip() for part in raw_item.split(";")]
+        media_type = parts[0].lower()
+        quality = 1.0
+        for parameter in parts[1:]:
+            key, separator, value = parameter.partition("=")
+            if separator and key.strip().lower() == "q":
+                try:
+                    quality = float(value.strip())
+                except ValueError:
+                    quality = 0.0
+        if not 0.0 <= quality <= 1.0:
+            quality = 0.0
+        if media_type == target:
+            specificity = 2
+        elif media_type == f"{target_type}/*":
+            specificity = 1
+        elif media_type == "*/*":
+            specificity = 0
+        else:
+            continue
+        candidate = (quality, specificity, -index)
+        if best is None or candidate > best:
+            best = candidate
+    return best
+
+
+def _prefers_html(accept: str) -> bool:
+    explicit_html = _accept_preference(accept, "text/html")
+    if explicit_html is None or explicit_html[1] != 2 or explicit_html[0] <= 0:
+        return False
+    json_preference = _accept_preference(accept, "application/json")
+    return json_preference is None or json_preference[0] <= 0 or explicit_html > json_preference
+
+
+@app.exception_handler(AuthenticationRequired)
+async def authentication_required_response(request: Request, exc: AuthenticationRequired):
+    """Redirect eligible browser pages while preserving API/session 401 responses."""
     if (
-        exc.status_code == 401
-        and request.method == "GET"
-        and accepts_html
+        request.method == "GET"
+        and _prefers_html(request.headers.get("accept", ""))
         and not _is_api_path(request.url.path)
     ):
         return RedirectResponse("/login", status_code=303)
@@ -546,14 +582,7 @@ def _sample_ocr_png() -> bytes:
 
 
 @app.get("/admin", response_class=HTMLResponse)
-async def admin_page(request: Request, db=Depends(get_db)):
-    try:
-        user = current_user(request, db)
-    except HTTPException as err:
-        if err.status_code == 401:
-            return RedirectResponse("/login", status_code=303)
-        raise
-    admin = current_admin(user)
+async def admin_page(request: Request, admin=Depends(current_admin)):
     return templates.TemplateResponse(
         request, "admin.html",
         {"user_id": admin.id, "user": admin, **_page_ctx("admin")},
