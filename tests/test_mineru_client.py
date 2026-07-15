@@ -89,6 +89,36 @@ def test_parse_document_posts_official_multipart_and_normalizes_zip(tmp_path):
     assert [block.type for block in result.blocks] == ["paragraph", "table"]
 
 
+def test_parse_document_sends_explicit_medium_effort(tmp_path):
+    source = tmp_path / "sample.pdf"
+    source.write_bytes(b"%PDF-test")
+    captured = {}
+
+    async def handler(request):
+        captured["body"] = await request.aread()
+        return httpx.Response(200, content=_zip_result())
+
+    cfg = {"model_profiles": {"mineru_api": _profile(), "mineru_vlm": {"enabled": False}}}
+    asyncio.run(parse_document(
+        source,
+        tmp_path / "out",
+        "hash",
+        cfg,
+        effort="medium",
+        transport=httpx.MockTransport(handler),
+    ))
+
+    assert b'medium' in captured["body"]
+
+
+def test_parse_document_rejects_unknown_effort_before_request(tmp_path):
+    source = tmp_path / "sample.pdf"
+    source.write_bytes(b"%PDF-test")
+
+    with pytest.raises(MinerUError, match="medium.*high"):
+        asyncio.run(parse_document(source, tmp_path / "out", "hash", {}, effort="maximum"))
+
+
 def test_parse_document_rejects_invalid_zip(tmp_path):
     source = tmp_path / "sample.pdf"
     source.write_bytes(b"%PDF-test")

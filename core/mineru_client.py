@@ -85,8 +85,11 @@ async def parse_document(
     source_hash: str,
     cfg: dict | None = None,
     *,
+    effort: str = "high",
     transport=None,
 ) -> DocumentIR:
+    if effort not in {"medium", "high"}:
+        raise MinerUError("MinerU effort 必须是 medium 或 high")
     api = get_profile("mineru_api", cfg)
     vlm = get_profile("mineru_vlm", cfg)
     if not api.get("enabled") or not api.get("base_url"):
@@ -94,7 +97,7 @@ async def parse_document(
     out_dir.mkdir(parents=True, exist_ok=True)
     url = api["base_url"].rstrip("/") + "/file_parse"
     data = {
-        "parse_method": "auto", "method": "auto", "effort": "high",
+        "parse_method": "auto", "method": "auto", "effort": effort,
         "formula_enable": "true", "table_enable": "true", "image_analysis": "true",
         "return_md": "true", "return_middle_json": "true", "return_content_list": "true",
         "response_format_zip": "true",
