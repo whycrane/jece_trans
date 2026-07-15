@@ -7,6 +7,9 @@ import core.document_pipeline as pipeline
 import core.versioned_translation as versioned_translation
 from core.document_export import render_html
 from core.document_ir import BlockIR, DocumentIR, PageIR
+from core.document_ir import FallbackEvent, PageProfile
+from core.document_preflight import PreflightResult
+from core.document_sources import PrimarySources
 from core.mineru_client import table_html_rows
 from core.text_protection import ProtectedText
 from core.versioned_translation import _make_batches
@@ -47,8 +50,12 @@ def test_export_never_emits_untrusted_mineru_html(tmp_path: Path):
 
 
 def test_parse_fingerprint_ignores_secrets_but_tracks_models():
-    first = {"model_profiles": {"paddle_ocr_vl": {"model": "paddle", "api_key": "a"}}}
-    second = {"model_profiles": {"paddle_ocr_vl": {"model": "paddle", "api_key": "b"}}}
+    first = {"model_profiles": {"paddle_ocr_vl": {
+        "model": "paddle", "api_key": "a", "base_url": "http://paddle-a.internal",
+    }}}
+    second = {"model_profiles": {"paddle_ocr_vl": {
+        "model": "paddle", "api_key": "b", "base_url": "http://paddle-b.internal",
+    }}}
     changed = {"model_profiles": {"paddle_ocr_vl": {"model": "paddle-v2", "api_key": "b"}}}
     assert _parse_fingerprint(first) == _parse_fingerprint(second)
     assert _parse_fingerprint(first) != _parse_fingerprint(changed)
@@ -57,23 +64,42 @@ def test_parse_fingerprint_ignores_secrets_but_tracks_models():
 def test_mineru_failure_records_pymupdf_fallback_and_progress(tmp_path, monkeypatch):
     src = _sample_pdf(tmp_path / "source.pdf", "Native document text for fallback")
 
-    async def fail_parse(*args, **kwargs):
-        raise RuntimeError("service unavailable")
+    monkeypatch.setattr(
+        pipeline,
+        "inspect_pdf",
+        lambda source: PreflightResult(
+            1,
+            [PageProfile(0, "native_text", 33, 0.0, [])],
+            "hash",
+            [{"page": 0, "width": 300, "height": 200, "rotation": 0}],
+        ),
+    )
 
-    async def no_visuals(*args, **kwargs):
-        return None
+    async def sources(*args, **kwargs):
+        return PrimarySources(
+            None,
+            [{
+                "pages": [0],
+                "text": "Native document text for fallback",
+                "raw_ref": "raw/u.json",
+            }],
+            [FallbackEvent(
+                "MinerU",
+                "medium 文档解析",
+                "Unlimited-OCR + PyMuPDF几何",
+                "MinerU调用失败，使用Unlimited-OCR + PyMuPDF几何兜底解析",
+            )],
+        )
 
     stages = []
-    monkeypatch.setattr(pipeline, "parse_document", fail_parse)
-    monkeypatch.setattr(pipeline, "_enhance_visuals", no_visuals)
-    monkeypatch.setattr(pipeline, "_fill_scan_pages", no_visuals)
+    monkeypatch.setattr(pipeline, "collect_primary_sources", sources)
     ir = asyncio.run(pipeline.build_document_ir(
         src, tmp_path / "out", "hash", {},
         progress=lambda stage, done, total: stages.append(stage),
     ))
-    assert ir.parser_name == "pymupdf-fallback"
+    assert ir.parser_name == "four-model-fusion"
     assert ir.fallback_events[0].service == "MinerU"
-    assert ir.fallback_events[0].fallback == "PyMuPDF"
+    assert ir.fallback_events[0].fallback == "Unlimited-OCR + PyMuPDF几何"
     assert any("调用失败" in stage and "兜底解析" in stage for stage in stages)
 
 

@@ -42,7 +42,11 @@ def fuse_primary_sources(
     base.conflicts = []
     matched_groups: set[int] = set()
     for block in base.blocks:
-        original_service = "mineru" if mineru is not None else "unlimited_ocr"
+        original_service = (
+            "pymupdf"
+            if mineru is not None and mineru.parser_name.startswith("pymupdf")
+            else "mineru" if mineru is not None else "unlimited_ocr"
+        )
         original = BlockCandidate(
             original_service,
             _block_text(block),

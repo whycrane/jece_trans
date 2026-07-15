@@ -9,6 +9,10 @@ from pathlib import Path
 import fitz
 
 from core.document_ir import BlockIR, DocumentIR, FallbackEvent, PageIR
+from core.document_adjudication import adjudicate_document, assert_lockable
+from core.document_fusion import fuse_primary_sources
+from core.document_preflight import inspect_pdf
+from core.document_sources import collect_primary_sources
 from core.llm_client import llm
 from core.mineru_client import parse_document
 from core.model_profiles import get_profile
@@ -19,30 +23,69 @@ from core.pdf_group import group_body_paragraphs
 
 
 Progress = callable
+FOUR_MODEL_PIPELINE_VERSION = "four-model-fusion:1"
 
 
 async def build_document_ir(
     src: Path, out_dir: Path, source_hash: str, cfg: dict,
     progress=None, cancelled=lambda: False,
 ) -> DocumentIR:
-    await _report(progress, "MinerU解析文档…", 0, 0)
-    try:
-        ir = await parse_document(src, out_dir, source_hash, cfg)
-    except Exception as err:
-        ir = await asyncio.to_thread(_legacy_ir, src, source_hash)
-        message = f"MinerU调用失败，已使用PyMuPDF兜底解析：{err}"
-        ir.warnings.append(message)
-        _add_fallback(ir, "MinerU", "PDF结构解析", "PyMuPDF", message)
-        await _report(progress, "MinerU调用失败，使用PyMuPDF兜底解析…", 0, 0)
+    await _report(progress, "分析文档…", 0, 1)
+    preflight = await asyncio.to_thread(inspect_pdf, src)
+    await _report(progress, "分析文档…", 1, 1)
     if cancelled():
         raise asyncio.CancelledError
-    await _enhance_visuals(ir, src, out_dir, cfg, progress, cancelled)
-    await _fill_scan_pages(ir, src, out_dir, cfg, progress, cancelled)
+
+    await _report(
+        progress,
+        "MinerU与Unlimited-OCR并行解析…",
+        0,
+        preflight.page_count,
+    )
+    sources = await collect_primary_sources(
+        src,
+        out_dir,
+        source_hash,
+        cfg,
+        preflight.pages,
+        progress=progress,
+        cancelled=cancelled,
+    )
+    structural = sources.mineru
+    if structural is None:
+        structural = await asyncio.to_thread(_legacy_ir, src, source_hash)
+    ir = fuse_primary_sources(structural, sources.unlimited, preflight.pages)
+    ir.source_hash = source_hash
+    ir.fallback_events.extend(sources.failures)
+    for event in sources.failures:
+        ir.warnings.append(event.message)
+        await _report(progress, event.message, 0, max(1, preflight.page_count))
+    await _report(
+        progress,
+        "检查解析分歧…",
+        preflight.page_count,
+        preflight.page_count,
+    )
+    ir = await adjudicate_document(
+        ir,
+        src,
+        out_dir,
+        cfg,
+        progress=progress,
+        cancelled=cancelled,
+    )
+    assert_lockable(ir)
     ir.blocks.sort(key=lambda b: (b.page, b.order))
     for order, block in enumerate(ir.blocks):
         block.order = order
-    path = out_dir / "document_ir.json"
-    ir.save(path)
+    ir.stage_versions.update({
+        "preflight": "1",
+        "primary_sources": "1",
+        "fusion": "1",
+        "adjudication": "1",
+    })
+    ir.save(out_dir / "locked_english_ir.json")
+    ir.save(out_dir / "document_ir.json")
     return ir
 
 

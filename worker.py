@@ -23,7 +23,7 @@ from core.engineering_excel_translator import DefaultEngineeringServices, transl
 from core.glossary import load_glossary
 from core.document_export import export_pdf
 from core.document_ir import DocumentIR
-from core.document_pipeline import build_document_ir
+from core.document_pipeline import FOUR_MODEL_PIPELINE_VERSION, build_document_ir
 from core.layout_docx_translator import translate_layout_docx
 from core.versioned_translation import (
     DOCX_PIPELINE_VERSION, DOCX_PROMPT_VERSION, docx_model_fingerprint,
@@ -312,7 +312,7 @@ async def run_document_task_async(task_id: str) -> None:
         cfg = copy.deepcopy(config_store.get())
         glossary_snapshot = copy.deepcopy(load_glossary())
         expected_model = docx_model_fingerprint(cfg) if suffix == ".docx" else model_fingerprint(cfg)
-        expected_pipeline = DOCX_PIPELINE_VERSION if suffix == ".docx" else "mineru-hybrid-high"
+        expected_pipeline = DOCX_PIPELINE_VERSION if suffix == ".docx" else FOUR_MODEL_PIPELINE_VERSION
         expected_prompt = DOCX_PROMPT_VERSION if suffix == ".docx" else PROMPT_VERSION
         if (
             expected_model != seed["expected_model_fingerprint"]
@@ -364,10 +364,16 @@ async def run_document_task_async(task_id: str) -> None:
         lock = (parse_dir / ".lock").open("a+b")
         await asyncio.to_thread(fcntl.flock, lock.fileno(), fcntl.LOCK_EX)
         try:
-            cached = parse_dir / "document_ir.json"
+            cached = parse_dir / "locked_english_ir.json"
             if cached.is_file():
-                progress("复用已有解析结果…", 1, 1)
-                ir = DocumentIR.load(cached)
+                candidate = DocumentIR.load(cached)
+                if candidate.source_hash == source_hash and all(
+                    block.locked for block in candidate.blocks
+                ):
+                    progress("复用已有解析结果…", 1, 1)
+                    ir = candidate
+                else:
+                    ir = await build_document_ir(src, parse_dir, source_hash, cfg, progress, cancel)
             else:
                 ir = await build_document_ir(src, parse_dir, source_hash, cfg, progress, cancel)
         finally:
@@ -403,7 +409,7 @@ async def run_document_task_async(task_id: str) -> None:
         stats["fallback_count"] = len(fallback_events)
         stats["fallback_events"] = fallback_events
         stats["parse_warnings"] = list(translated.warnings)[:100]
-        ir_path = parse_dir / "document_ir.json"
+        ir_path = parse_dir / "locked_english_ir.json"
         translated_path = out_dir / "translated_ir.json"
         translated.save(translated_path)
         update_task(task_id, status="running", stage="生成中文PDF…", done=0, total=0)
@@ -690,5 +696,19 @@ def run_engineering_excel_task(task_id: str) -> None:
 def _parse_fingerprint(cfg: dict) -> str:
     roles = ("mineru_api", "mineru_vlm", "paddle_ocr_vl", "unlimited_ocr", "vision_review_model")
     profiles = cfg.get("model_profiles") or {}
-    safe = {role: {k: v for k, v in (profiles.get(role) or {}).items() if k != "api_key"} for role in roles}
+    allowed = {"enabled", "model", "backend", "engine", "service_kind", "timeout", "concurrency"}
+    safe = {
+        role: {key: value for key, value in (profiles.get(role) or {}).items() if key in allowed}
+        for role in roles
+    }
+    workflow = cfg.get("four_model_workflow") or {}
+    safe["workflow"] = {
+        key: workflow[key]
+        for key in (
+            "mineru_effort", "unlimited_char_budget", "unlimited_max_pages",
+            "render_dpi", "paddle_enhancement", "qwen_adjudication",
+        )
+        if key in workflow
+    }
+    safe["pipeline_version"] = FOUR_MODEL_PIPELINE_VERSION
     return hashlib.sha256(json.dumps(safe, sort_keys=True, ensure_ascii=False).encode()).hexdigest()

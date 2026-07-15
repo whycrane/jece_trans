@@ -74,6 +74,39 @@ def test_context_fallback_shares_translation_semaphore_but_explicit_profile_is_i
     assert asyncio.run(peak_concurrency(explicit_cfg)) == 2
 
 
+def test_four_gpu_services_do_not_share_one_global_semaphore():
+    async def peak_independent_roles(cfg, roles):
+        active = 0
+        peak = 0
+        entered = 0
+        all_entered = asyncio.Event()
+
+        async def enter(role):
+            nonlocal active, peak, entered
+            async with role_limit(role, cfg):
+                active += 1
+                peak = max(peak, active)
+                entered += 1
+                if entered == len(roles):
+                    all_entered.set()
+                await asyncio.wait_for(all_entered.wait(), 0.2)
+                active -= 1
+
+        await asyncio.gather(*(enter(role) for role in roles))
+        return peak
+
+    cfg = {"model_profiles": {
+        "mineru_api": {"enabled": True, "concurrency": 1},
+        "unlimited_ocr": {"enabled": True, "concurrency": 1},
+        "paddle_ocr_vl": {"enabled": True, "concurrency": 1},
+        "translation_model": {"enabled": True, "concurrency": 1},
+    }}
+
+    assert asyncio.run(peak_independent_roles(cfg, [
+        "mineru_api", "unlimited_ocr", "paddle_ocr_vl", "translation_model",
+    ])) == 4
+
+
 class _CapabilityLLM:
     def __init__(self, *, bad_stage="", missing_term_field=""):
         self.bad_stage = bad_stage

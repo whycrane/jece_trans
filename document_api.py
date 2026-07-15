@@ -33,6 +33,7 @@ from core.versioned_translation import (
     DOCX_PIPELINE_VERSION, DOCX_PROMPT_VERSION, PROMPT_VERSION,
     docx_model_fingerprint, glossary_fingerprint, model_fingerprint,
 )
+from core.document_pipeline import FOUR_MODEL_PIPELINE_VERSION
 from database import SessionLocal, get_db
 from document_store import (
     StoredDocumentUpload, execute_asset_purge, register_document, require_document,
@@ -169,7 +170,7 @@ def _provisional_signature(asset: Asset) -> tuple[str, str, str]:
         raw = "|".join([asset.sha256, DOCX_PIPELINE_VERSION, model, glossary, DOCX_PROMPT_VERSION])
     else:
         model = model_fingerprint(cfg)
-        raw = "|".join([asset.sha256, "mineru-hybrid-high", model, glossary, PROMPT_VERSION])
+        raw = "|".join([asset.sha256, FOUR_MODEL_PIPELINE_VERSION, model, glossary, PROMPT_VERSION])
     return hashlib.sha256(raw.encode()).hexdigest(), model, glossary
 
 
@@ -225,7 +226,7 @@ async def create_translation(
         raise HTTPException(409, "相同翻译版本正在创建，请刷新后重试") from None
     task = create_task(db, kind="document_translation", user_id=user.id, document_id=doc.id, version_id=version.id)
     task.result = {
-        "pipeline_version": DOCX_PIPELINE_VERSION if asset.suffix == ".docx" else "mineru-hybrid-high",
+        "pipeline_version": DOCX_PIPELINE_VERSION if asset.suffix == ".docx" else FOUR_MODEL_PIPELINE_VERSION,
         "prompt_version": DOCX_PROMPT_VERSION if asset.suffix == ".docx" else PROMPT_VERSION,
         "config_fingerprint": model_fp,
     }

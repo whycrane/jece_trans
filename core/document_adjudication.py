@@ -164,6 +164,13 @@ async def _add_paddle_evidence(
 async def _resolve_block(ir: DocumentIR, block: BlockIR, image: bytes, cfg: dict) -> None:
     candidates = [candidate for candidate in block.candidates if candidate.content.strip()]
     if not candidates:
+        if block.type in {"figure", "chart", "drawing"}:
+            block.final_source = "original_image"
+            block.confidence_level = "low"
+            block.locked = True
+            block.warnings.append("图片区域未检测到可翻译英文，已保留原图")
+            _mark_conflict(ir, block.id, "image_preserved")
+            return
         block.confidence_level = "failed"
         block.locked = False
         return
