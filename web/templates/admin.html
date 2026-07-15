@@ -3,81 +3,56 @@
 {% block content %}
 <div class="content-head">
   <h1>管理员配置</h1>
-  <p>配置院内 gpustack（OpenAI 兼容接口）。保存后运行时即时生效，api_key 以掩码返回、留空不覆盖已存值。</p>
+  <p>按服务协议分别配置和验证。保存后即时生效；密钥只显示掩码，留空不会覆盖已保存的值。</p>
 </div>
 <div class="wrap">
-  <section class="card form">
-    <label>模型网关地址（gpustack OpenAI 兼容接口，以 /v1 结尾）</label>
-    <input type="text" id="base_url" placeholder="http://10.0.0.5:80/v1" />
-
-    <label>API Key（gpustack key，无鉴权可填 EMPTY）</label>
-    <input type="password" id="api_key" placeholder="已配置，留空则不修改" />
-
-    <label>模型</label>
-    <div class="inline">
-      <select id="model"><option value="">（先拉取或手填）</option></select>
-      <button type="button" class="btn ghost" id="btn-models">拉取模型列表</button>
+  <section class="card form service-console" id="model-service-console">
+    <div class="service-console-head">
+      <div><h2>模型与解析服务</h2><p class="note">这些服务会混合工作，但调用协议不同。每张卡只显示该服务真正需要的参数。</p></div>
+      <button type="button" class="btn ghost" id="btn-test-all">依次测试全部已启用服务</button>
     </div>
-    <div class="note">gpustack 上的 gemma / qwen3-vl 会出现在列表里，选一个作为全局默认。手填也可。</div>
+    <div class="service-overview" id="service-overview" aria-live="polite"></div>
 
-    <label>视觉模型（读图 OCR，可选，如 qwen-vl）</label>
-    <select id="vision_model"><option value="">（不启用读图，扫描/图片型 PDF 跳过）</option></select>
-    <div class="note">配置后，扫描件 / 图片型 PDF 里的英文会用它读出来再翻译。需选 gpustack 上的视觉模型。</div>
+    <section class="service-card" data-service-card="openai">
+      <div class="service-card-head"><div><span class="service-kind">OpenAI 兼容</span><h3>翻译模型与通用视觉模型</h3><p>Qwen 3.6 等模型直接通过院内 OpenAI 兼容网关调用。</p></div><span class="service-state" data-status-role="translation_model">未验证</span></div>
+      <div class="service-fields two-col"><label>网关地址<input id="openai-url" placeholder="http://gpustack/v1"></label><label>API Key<input type="password" id="openai-key" placeholder="留空不修改"></label></div>
+      <div class="service-fields two-col"><label>翻译模型<select id="translation-model"><option value="">请选择</option></select></label><label>通用视觉模型<select id="general-vision-model"><option value="">不启用</option></select></label></div>
+      <div class="service-actions"><button type="button" class="btn ghost" id="btn-models">拉取模型列表</button><button type="button" class="btn ghost capability-test" data-service="openai" data-capability="translation">测试翻译能力</button><button type="button" class="btn ghost capability-test" data-service="openai" data-capability="vision">测试读图与表格</button></div>
+      <div class="capability-results"><span data-capability-result="openai/translation">翻译：未测试</span><span data-capability-result="openai/vision">视觉：未测试</span></div>
+      <details class="service-advanced"><summary>高级设置</summary><div class="service-fields three-col"><label>温度<input type="number" step="0.1" id="temperature" value="0.2"></label><label class="check-line"><input type="checkbox" id="json-mode"> JSON 模式</label><label class="check-line"><input type="checkbox" id="use-mock"> MOCK 模式</label></div><p class="note">专业识别和文本复核默认复用翻译模型；视觉复核默认复用通用视觉模型。</p></details>
+    </section>
 
-    <div class="form-section">
-      <h2>OCR 识别</h2>
-      <label>OCR 后端</label>
-      <select id="ocr_backend">
-        <option value="vision">通用视觉模型</option>
-        <option value="unlimited">Unlimited-OCR</option>
-      </select>
+    <section class="service-card" data-service-card="mineru">
+      <div class="service-card-head"><div><span class="service-kind">官方 REST 解析服务</span><h3>MinerU</h3><p>负责 PDF 文档结构解析，使用服务根地址下的 /health 与 /file_parse。</p></div><span class="service-state" data-status-role="mineru_api">未验证</span></div>
+      <label class="service-switch"><input type="checkbox" id="mineru-enabled"> 启用 MinerU</label>
+      <div class="service-fields two-col"><label>服务根地址<input id="mineru-url" placeholder="http://mineru:8000"></label><label>访问令牌<input type="password" id="mineru-key" placeholder="无鉴权可留空"></label></div>
+      <div class="service-actions"><button type="button" class="btn ghost capability-test" data-service="mineru" data-capability="health">测试服务健康</button><button type="button" class="btn ghost capability-test" data-service="mineru" data-capability="parse">测试真实 PDF 解析</button></div>
+      <div class="capability-results"><span data-capability-result="mineru/health">健康检查：未测试</span><span data-capability-result="mineru/parse">PDF 解析：未测试</span></div>
+      <details class="service-advanced"><summary>高级设置</summary><div class="service-fields two-col"><label>超时（秒）<input type="number" min="1" id="mineru-timeout"></label><label>并发数<input type="number" min="1" id="mineru-concurrency"></label></div></details>
+    </section>
 
-      <div class="ocr-unlimited-fields">
-        <label>OCR 服务地址（Unlimited-OCR OpenAI 兼容接口）</label>
-        <input type="text" id="ocr_base_url" placeholder="http://127.0.0.1:10000/v1" />
+    <section class="service-card" data-service-card="paddleocr-vl">
+      <div class="service-card-head"><div><span class="service-kind">官方完整产线</span><h3>PaddleOCR-VL</h3><p>负责复杂版面区域解析。这里必须填写完整产线地址，不能填写底层 /v1 推理地址。</p></div><span class="service-state" data-status-role="paddle_ocr_vl">未验证</span></div>
+      <label class="service-switch"><input type="checkbox" id="paddle-enabled"> 启用 PaddleOCR-VL</label>
+      <div class="service-fields two-col"><label>完整产线服务根地址<input id="paddle-url" placeholder="http://paddle-pipeline:8080"></label><label>访问令牌<input type="password" id="paddle-key" placeholder="无鉴权可留空"></label></div>
+      <div class="protocol-warning" id="paddle-url-warning" hidden>这看起来是底层 /v1 地址，无法调用 /layout-parsing。请改为完整产线服务根地址。</div>
+      <div class="service-actions"><button type="button" class="btn ghost capability-test" data-service="paddleocr-vl" data-capability="layout">测试版面解析</button></div>
+      <div class="capability-results"><span data-capability-result="paddleocr-vl/layout">版面解析：未测试</span></div>
+      <details class="service-advanced"><summary>高级设置</summary><div class="service-fields two-col"><label>超时（秒）<input type="number" min="1" id="paddle-timeout"></label><label>并发数<input type="number" min="1" id="paddle-concurrency"></label></div></details>
+    </section>
 
-        <label>OCR API Key（无鉴权可填 EMPTY）</label>
-        <input type="password" id="ocr_api_key" placeholder="已配置，留空则不修改" />
+    <section class="service-card" data-service-card="unlimited-ocr">
+      <div class="service-card-head"><div><span class="service-kind">官方专用请求配方</span><h3>Unlimited-OCR</h3><p>使用 vLLM 或 SGLang 部署，系统会自动带上官方提示词、解码参数和流式解析方式。</p></div><span class="service-state" data-status-role="unlimited_ocr">未验证</span></div>
+      <label class="service-switch"><input type="checkbox" id="unlimited-enabled"> 启用 Unlimited-OCR</label>
+      <div class="service-fields two-col"><label>部署引擎<select id="unlimited-engine"><option value="vllm">vLLM</option><option value="sglang">SGLang</option></select></label><label>服务地址<input id="unlimited-url" placeholder="http://unlimited-ocr:8000/v1"></label><label>API Key<input type="password" id="unlimited-key" placeholder="无鉴权可留空"></label><label>模型名<input id="unlimited-model" placeholder="Unlimited-OCR"></label></div>
+      <div class="service-actions"><button type="button" class="btn ghost capability-test" data-service="unlimited-ocr" data-capability="single">测试单页解析</button><button type="button" class="btn ghost capability-test" data-service="unlimited-ocr" data-capability="multi">测试多页解析</button></div>
+      <div class="capability-results"><span data-capability-result="unlimited-ocr/single">单页：未测试</span><span data-capability-result="unlimited-ocr/multi">多页：未测试</span></div>
+      <details class="service-advanced"><summary>高级设置</summary><div class="service-fields two-col"><label>超时（秒）<input type="number" min="1" id="unlimited-timeout"></label><label>并发数<input type="number" min="1" id="unlimited-concurrency"></label></div></details>
+    </section>
 
-        <label>OCR 模型名</label>
-        <input type="text" id="ocr_model" placeholder="Unlimited-OCR" />
-      </div>
-      <div class="note">启用 Unlimited-OCR 后，扫描件 / 图纸图片先由 OCR 识别英文，再交给文本模型翻译。</div>
-      <div class="note" id="ocr_status">OCR 状态：加载中…</div>
-
-      <label>文本位置检测</label>
-      <select id="bbox_backend">
-        <option value="none">关闭（估算位置）</option>
-        <option value="paddleocr">PaddleOCR 检测 bbox</option>
-      </select>
-      <div class="note">启用后，PaddleOCR 只负责找英文位置；Unlimited-OCR 仍负责识别文字。</div>
-      <div class="note" id="bbox_status">位置检测状态：加载中…</div>
-    </div>
-
-    <div class="row" style="margin-top:14px">
-      <div>
-        <label>温度（越低越稳定）</label>
-        <input type="text" id="temperature" value="0.2" />
-      </div>
-    </div>
-
-    <label style="margin-top:16px"><input type="checkbox" id="json_mode" style="width:auto"> JSON 模式（网关支持 response_format 时更稳）</label>
-    <label><input type="checkbox" id="use_mock" style="width:auto"> MOCK 模式（不连真实模型，返回占位译文，用于自测）</label>
-    <div class="note" id="model_status">连接状态：加载中…</div>
-
-    <div class="form-section">
-      <h2>企业文档模型角色</h2>
-      <p class="note">每个角色可连接不同的院内 OpenAI 兼容服务；MinerU API填写解析服务地址，不是 /v1 模型地址。</p>
-      <div id="model-profiles" class="profile-grid"></div>
-    </div>
-
-    <div class="actions">
-      <button type="button" class="btn" id="btn-save">保存配置</button>
-      <button type="button" class="btn ghost" id="btn-test">测试连接</button>
-      <button type="button" class="btn ghost" id="btn-test-ocr">测试 OCR</button>
-      <button type="button" class="btn ghost" id="btn-test-bbox">测试位置检测</button>
-    </div>
-    <div class="msg" id="msg"></div>
+    <details class="legacy-bbox"><summary>位置检测（旧版可选能力）</summary><label>文本位置检测<select id="bbox-backend"><option value="none">关闭（估算位置）</option><option value="paddleocr">本机 PaddleOCR 检测 bbox</option></select></label><button type="button" class="btn ghost" id="btn-test-bbox">测试位置检测</button><span class="note" id="bbox-status">位置检测状态：加载中…</span></details>
+    <div class="actions"><button type="button" class="btn" id="btn-save">保存并启用配置</button></div>
+    <div class="msg" id="msg" aria-live="polite"></div>
   </section>
   <section class="card form admin-tool-card" style="margin-top:18px">
     <div class="form-section" style="margin-top:0;padding-top:0;border:0">
@@ -107,165 +82,14 @@
 {% endblock %}
 
 {% block scripts %}
+<script src="/static/admin_models.js"></script>
 <script>
   const $ = id => document.getElementById(id);
-  const msg = (t, ok) => { const m = $("msg"); m.textContent = t; m.className = "msg " + (ok ? "ok" : "err"); };
-  const statusText = c => {
-    const s = (c && c.model_status) || {};
-    return `连接状态：${s.label || "未知"}${s.detail ? "（" + s.detail + "）" : ""}`;
-  };
-  const ocrStatusText = c => {
-    const s = (c && c.ocr_status_view) || {};
-    return `OCR 状态：${s.label || "未知"}${s.detail ? "（" + s.detail + "）" : ""}`;
-  };
-  const bboxStatusText = c => {
-    const s = (c && c.bbox_status_view) || {};
-    return `位置检测状态：${s.label || "未知"}${s.detail ? "（" + s.detail + "）" : ""}`;
-  };
-  const applyStatus = c => { $("model_status").textContent = statusText(c); };
-  const applyOcrStatus = c => { $("ocr_status").textContent = ocrStatusText(c); };
-  const applyBboxStatus = c => { $("bbox_status").textContent = bboxStatusText(c); };
-  const updateOcrFields = () => {
-    const isUnlimited = $("ocr_backend").value === "unlimited";
-    document.querySelectorAll(".ocr-unlimited-fields").forEach(el => { el.hidden = !isUnlimited; });
-  };
-  const applyConfig = c => {
-    if (c && c.base_url) $("base_url").value = c.base_url;
-    if (c && c.ocr_base_url) $("ocr_base_url").value = c.ocr_base_url;
-    applyStatus(c);
-    applyOcrStatus(c);
-    applyBboxStatus(c);
-    updateOcrFields();
-    renderProfiles(c && c.model_profiles || {});
-  };
-
-  const PROFILE_LABELS = {
-    mineru_api:"MinerU 解析服务", mineru_vlm:"MinerU2.5 视觉模型", paddle_ocr_vl:"PaddleOCR-VL 区域识别",
-    unlimited_ocr:"Unlimited-OCR 扫描兜底", translation_model:"翻译模型",
-    engineering_context_model:"专业识别与术语规划模型（空则复用翻译模型）",
-    vision_review_model:"视觉复核模型（可选）", text_review_model:"文本复核模型（可选）"
-  };
-  function renderProfiles(profiles) {
-    const root = $("model-profiles"); if (!root || root.children.length) return;
-    Object.entries(PROFILE_LABELS).forEach(([role,label]) => {
-      const p=profiles[role]||{}; const el=document.createElement("section"); el.className="profile-card"; el.dataset.role=role;
-      el.innerHTML=`<label><input class="pf-enabled" type="checkbox" style="width:auto"> ${label}</label>
-        <input class="pf-url" placeholder="${role==='mineru_api'?'http://mineru:8000':'http://gpustack/v1'}">
-        <input class="pf-key" type="password" placeholder="API Key（留空不修改）">
-        <input class="pf-model" placeholder="模型名" ${role==='mineru_api'?'hidden':''}>
-        <div class="inline"><input class="pf-timeout" type="number" min="1" placeholder="超时秒"><input class="pf-concurrency" type="number" min="1" placeholder="并发"></div>
-        <button type="button" class="btn ghost compact pf-test">测试此角色</button><small class="pf-msg"></small>`;
-      el.querySelector(".pf-enabled").checked=!!p.enabled; el.querySelector(".pf-url").value=p.base_url||"";
-      el.querySelector(".pf-model").value=p.model||""; el.querySelector(".pf-timeout").value=p.timeout||60;
-      el.querySelector(".pf-concurrency").value=p.concurrency||1; if(p.api_key)el.querySelector(".pf-key").placeholder="已配置，留空不修改";
-      el.querySelector(".pf-test").onclick=()=>testProfile(role,el); root.appendChild(el);
-    });
-  }
-  function profileForm(){const out={};document.querySelectorAll(".profile-card").forEach(el=>{out[el.dataset.role]={
-    enabled:el.querySelector(".pf-enabled").checked,base_url:el.querySelector(".pf-url").value.trim(),api_key:el.querySelector(".pf-key").value,
-    model:el.querySelector(".pf-model").value.trim(),timeout:Number(el.querySelector(".pf-timeout").value)||60,concurrency:Number(el.querySelector(".pf-concurrency").value)||1};});return out;}
-  async function testProfile(role,el){const m=el.querySelector(".pf-msg");m.textContent="测试中…";try{const r=await post(`/api/admin/profile-test/${role}`,form());m.textContent=r.ok?`正常：${r.sample}`:`失败：${r.error}`;m.className=r.ok?"pf-msg ok":"pf-msg err";}catch(e){m.textContent=e.message;m.className="pf-msg err";}}
-
-  function form() {
-    return {
-      base_url: $("base_url").value.trim(),
-      api_key: $("api_key").value,
-      model: $("model").value.trim(),
-      vision_model: $("vision_model").value.trim(),
-      ocr_backend: $("ocr_backend").value,
-      ocr_base_url: $("ocr_base_url").value.trim(),
-      ocr_api_key: $("ocr_api_key").value,
-      ocr_model: $("ocr_model").value.trim(),
-      bbox_backend: $("bbox_backend").value,
-      temperature: parseFloat($("temperature").value) || 0.2,
-      json_mode: $("json_mode").checked,
-      use_mock: $("use_mock").checked,
-      model_profiles: profileForm(),
-    };
-  }
   async function post(url, body) {
     const r = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body || {}) });
     if (!r.ok) { const e = await r.json().catch(() => ({})); throw new Error(e.detail || r.status); }
     return r.json();
   }
-
-  (async () => {
-    try {
-      const c = await (await fetch("/api/admin/config")).json();
-      $("base_url").value = c.base_url || "";
-      $("temperature").value = c.temperature;
-      $("json_mode").checked = !!c.json_mode;
-      $("use_mock").checked = !!c.use_mock;
-      $("ocr_backend").value = c.ocr_backend || "vision";
-      $("ocr_base_url").value = c.ocr_base_url || "";
-      $("ocr_model").value = c.ocr_model || "Unlimited-OCR";
-      $("bbox_backend").value = c.bbox_backend || "none";
-      if (c.model) { const o = document.createElement("option"); o.value = c.model; o.textContent = c.model; o.selected = true; $("model").appendChild(o); }
-      if (c.vision_model) { const o = document.createElement("option"); o.value = c.vision_model; o.textContent = c.vision_model; o.selected = true; $("vision_model").appendChild(o); }
-      if (c.api_key) $("api_key").placeholder = "已配置，留空则不修改";
-      if (c.ocr_api_key) $("ocr_api_key").placeholder = "已配置，留空则不修改";
-      applyConfig(c);
-    } catch (e) { msg("载入配置失败：" + e.message, false); }
-  })();
-
-  $("ocr_backend").addEventListener("change", updateOcrFields);
-
-  $("btn-models").onclick = async () => {
-    msg("拉取中…", true);
-    try {
-      const r = await post("/api/admin/models", form());
-      const models = r.models || [];
-      if (r.config) applyConfig(r.config);
-      // 文本模型 + 视觉模型两个下拉都用同一份列表填充，各自保留原选中
-      [["model", ""], ["vision_model", "（不启用读图，扫描/图片型 PDF 跳过）"]].forEach(([id, ph]) => {
-        const sel = $(id); const cur = sel.value;
-        sel.innerHTML = ph ? `<option value="">${ph}</option>` : "";
-        models.forEach(m => { const o = document.createElement("option"); o.value = m; o.textContent = m; sel.appendChild(o); });
-        if (cur && models.includes(cur)) sel.value = cur;
-      });
-      msg(`已获取 ${models.length} 个模型`, true);
-    } catch (e) {
-      try { applyStatus(await (await fetch("/api/admin/config")).json()); } catch (_) {}
-      msg("拉取失败：" + e.message, false);
-    }
-  };
-
-  $("btn-test").onclick = async () => {
-    msg("测试中…", true);
-    try {
-      const r = await post("/api/admin/test", form());
-      if (r.config) applyConfig(r.config);
-      r.ok ? msg("连接正常，示例译文：" + r.sample, true) : msg("失败：" + r.error, false);
-    } catch (e) { msg("失败：" + e.message, false); }
-  };
-
-  $("btn-test-ocr").onclick = async () => {
-    msg("OCR 测试中…", true);
-    try {
-      const r = await post("/api/admin/test-ocr", form());
-      if (r.config) applyConfig(r.config);
-      r.ok ? msg("OCR 正常，识别结果：" + r.sample, true) : msg("OCR 失败：" + r.error, false);
-    } catch (e) { msg("OCR 失败：" + e.message, false); }
-  };
-
-  $("btn-test-bbox").onclick = async () => {
-    msg("位置检测测试中…", true);
-    try {
-      const r = await post("/api/admin/test-bbox", form());
-      if (r.config) applyConfig(r.config);
-      r.ok ? msg("位置检测正常，检测到 " + r.count + " 个文本框", true) : msg("位置检测失败：" + r.error, false);
-    } catch (e) { msg("位置检测失败：" + e.message, false); }
-  };
-
-  $("btn-save").onclick = async () => {
-    try {
-      const c = await post("/api/admin/config", form());
-      $("api_key").value = ""; $("api_key").placeholder = c.api_key ? "已配置，留空则不修改" : "EMPTY";
-      $("ocr_api_key").value = ""; $("ocr_api_key").placeholder = c.ocr_api_key ? "已配置，留空则不修改" : "EMPTY";
-      applyConfig(c);
-      msg("已保存，当前配置尚未验证。请点击「测试连接」确认模型可用。当前模型：" + (c.model || "(未设置)"), true);
-    } catch (e) { msg("保存失败：" + e.message, false); }
-  };
   const htmlEsc=s=>String(s??"").replace(/[&<>\"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
   let termOffset=0,termCount=0;const termLimit=20;
   async function loadTerms(){const root=$("term-memory-list");root.textContent="加载中…";try{const r=await fetch(`/api/admin/term-memory?search=${encodeURIComponent($("term-search").value.trim())}&limit=${termLimit}&offset=${termOffset}`);if(!r.ok)throw new Error((await r.json()).detail||r.status);const d=await r.json();termCount=d.count||0;root.innerHTML=(d.terms||[]).map(t=>`<div class="admin-row term-row"><div><b>${htmlEsc(t.source)} → ${htmlEsc(t.target)}</b> ${t.has_conflict?'<span class="term-badge conflict">有冲突</span>':''}${t.locked?'<span class="term-badge locked">已锁定</span>':''}</div><small>${htmlEsc(t.discipline)} · ${htmlEsc(t.category)} · 使用 ${t.usage_count} · 冲突 ${t.conflict_count}</small><div class="actions"><button class="btn ghost compact term-edit" data-id="${t.id}" data-source="${htmlEsc(t.source)}" data-target="${htmlEsc(t.target)}">编辑</button><button class="btn ghost compact term-lock" data-id="${t.id}" data-locked="${t.locked}">${t.locked?'解锁':'锁定'}</button><button class="btn ghost compact term-delete" data-id="${t.id}">删除</button></div></div>`).join("")||"暂无术语";$("term-page").textContent=`${termCount?termOffset+1:0}-${Math.min(termOffset+termLimit,termCount)} / ${termCount}`;root.querySelectorAll(".term-lock").forEach(b=>b.onclick=async()=>{await fetch(`/api/admin/term-memory/${b.dataset.id}/lock`,{method:"PUT",headers:{"Content-Type":"application/json"},body:JSON.stringify({locked:b.dataset.locked!=="true"})});loadTerms();});root.querySelectorAll(".term-edit").forEach(b=>b.onclick=async()=>{const source=prompt("英文术语",b.dataset.source);if(source===null)return;const target=prompt("中文术语",b.dataset.target);if(target===null)return;const r=await fetch(`/api/admin/term-memory/${b.dataset.id}`,{method:"PUT",headers:{"Content-Type":"application/json"},body:JSON.stringify({source,target})});if(!r.ok)return alert((await r.json()).detail||r.status);loadTerms();});root.querySelectorAll(".term-delete").forEach(b=>b.onclick=async()=>{if(confirm("确认删除该术语记忆？")){await fetch(`/api/admin/term-memory/${b.dataset.id}`,{method:"DELETE"});loadTerms();}});}catch(e){root.textContent=e.message;}}

@@ -187,3 +187,28 @@ def test_service_test_uses_unsaved_values_without_activating_them(
     assert payload["ok"] is True
     assert payload["config"]["model_profiles"]["translation_model"]["api_key"] == "********"
     assert config_store.get()["base_url"] == original["base_url"]
+
+
+def test_admin_page_uses_protocol_aware_service_cards(db_session):
+    admin = db_session.query(User).filter_by(username="cards.admin").one_or_none()
+    if admin is None:
+        admin = User(username="cards.admin", display_name="管理员", is_admin=True)
+        db_session.add(admin)
+        db_session.flush()
+    app.dependency_overrides[get_db] = lambda: db_session
+    app.dependency_overrides[current_user] = lambda: admin
+    try:
+        response = TestClient(app).get("/admin")
+    finally:
+        app.dependency_overrides.clear()
+
+    assert response.status_code == 200
+    html = response.text
+    assert 'data-service-card="openai"' in html
+    assert 'data-service-card="mineru"' in html
+    assert 'data-service-card="paddleocr-vl"' in html
+    assert 'data-service-card="unlimited-ocr"' in html
+    assert "完整产线服务根地址" in html
+    assert "测试真实 PDF 解析" in html
+    assert "测试多页解析" in html
+    assert 'id="ocr_backend"' not in html

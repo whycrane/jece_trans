@@ -330,7 +330,7 @@ input[type=file] { display: none; }
 
 /* ---------- admin 表单 ---------- */
 .form label { display: block; font-size: 13px; color: var(--muted); margin: 16px 0 6px; font-weight: 600; }
-.form input[type=text], .form input[type=password], .form select {
+.form input:not([type]), .form input[type=text], .form input[type=password], .form input[type=number], .form select {
   width: 100%; padding: 10px 12px; font-size: 14px; color: var(--ink);
   background: var(--surface-2); border: 1px solid var(--border-strong); border-radius: 9px;
 }
@@ -352,6 +352,39 @@ input[type=file] { display: none; }
 .msg { margin-top: 16px; font-size: 13px; min-height: 18px; }
 .msg.ok { color: var(--ok); } .msg.err { color: var(--err); }
 
+.service-console { display: grid; gap: 14px; }
+.service-console-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 18px; }
+.service-console-head h2 { margin: 0; font-size: 18px; }
+.service-console-head .note { max-width: 680px; line-height: 1.55; }
+.service-overview { display: flex; flex-wrap: wrap; gap: 7px; padding: 12px; border: 1px solid var(--border); border-radius: 10px; background: var(--surface-2); }
+.overview-item, .service-state { padding: 4px 9px; border: 1px solid var(--border-strong); border-radius: 999px; color: var(--muted); background: var(--surface); font-size: 11px; font-weight: 600; }
+.overview-item[data-state=connected], .service-state[data-state=connected] { color: var(--ok); border-color: rgba(22,163,74,.3); background: rgba(22,163,74,.08); }
+.overview-item[data-state=partial], .service-state[data-state=partial] { color: var(--warn); border-color: rgba(180,83,9,.3); background: rgba(180,83,9,.08); }
+.overview-item[data-state=failed], .service-state[data-state=failed] { color: var(--err); border-color: rgba(220,38,38,.25); background: rgba(220,38,38,.07); }
+.service-card { padding: 16px; border: 1px solid var(--border); border-radius: 12px; background: var(--surface-2); }
+.service-card-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; }
+.service-card-head h3 { margin: 3px 0 4px; color: var(--ink); font-size: 16px; }
+.service-card-head p { margin: 0; color: var(--faint); font-size: 12px; line-height: 1.55; }
+.service-kind { color: var(--accent-ink); font-size: 10px; font-weight: 700; letter-spacing: .06em; }
+.service-fields { display: grid; gap: 0 12px; }
+.service-fields.two-col { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.service-fields.three-col { grid-template-columns: repeat(3, minmax(0, 1fr)); align-items: end; }
+.service-fields label { min-width: 0; }
+.service-fields label > input, .service-fields label > select { display: block; margin-top: 6px; }
+.service-switch { width: max-content; max-width: 100%; }
+.service-switch input, .check-line input { width: auto; }
+.check-line { display: flex !important; align-items: center; gap: 7px; min-height: 42px; }
+.service-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 13px; }
+.service-actions .btn { width: auto; }
+.capability-results { display: grid; gap: 5px; margin-top: 10px; color: var(--faint); font-size: 12px; }
+.capability-results span[data-state=connected] { color: var(--ok); }
+.capability-results span[data-state=failed] { color: var(--err); }
+.capability-results span[data-state=testing] { color: var(--accent-ink); }
+.service-advanced, .legacy-bbox { margin-top: 13px; padding-top: 11px; border-top: 1px solid var(--border); }
+.service-advanced summary, .legacy-bbox summary { width: max-content; max-width: 100%; cursor: pointer; color: var(--muted); font-size: 12px; }
+.protocol-warning { margin-top: 10px; padding: 9px 11px; border: 1px solid rgba(220,38,38,.22); border-radius: 8px; color: var(--err); background: rgba(220,38,38,.06); font-size: 12px; }
+.legacy-bbox .btn { width: auto; margin-top: 10px; }
+
 /* ---------- 窄屏：侧边栏收顶部 ---------- */
 @media (max-width: 760px) {
   .app { flex-direction: column; }
@@ -368,6 +401,8 @@ input[type=file] { display: none; }
   .side-foot .model { display: none; }
   .foot-row { margin-top: 0; }
   .content { padding: 28px 18px; }
+  .service-console-head, .service-card-head { flex-direction: column; }
+  .service-fields.two-col, .service-fields.three-col { grid-template-columns: 1fr; }
 }
 
 /* 企业阅读器：原页与重排译文并排，点击译文块跳到对应原页。 */
