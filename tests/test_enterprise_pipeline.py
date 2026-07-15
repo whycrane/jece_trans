@@ -1,11 +1,25 @@
+import asyncio
 from pathlib import Path
 
+import fitz
+
+import core.document_pipeline as pipeline
 from core.document_export import render_html
 from core.document_ir import BlockIR, DocumentIR, PageIR
 from core.mineru_client import table_html_rows
 from core.text_protection import ProtectedText
 from core.versioned_translation import _make_batches
 from worker import _parse_fingerprint
+
+
+def _sample_pdf(path: Path, text: str = "") -> Path:
+    doc = fitz.open()
+    page = doc.new_page(width=300, height=200)
+    if text:
+        page.insert_text((20, 40), text)
+    doc.save(path)
+    doc.close()
+    return path
 
 
 def test_mineru_table_html_is_normalized_to_grid():
@@ -37,3 +51,53 @@ def test_parse_fingerprint_ignores_secrets_but_tracks_models():
     changed = {"model_profiles": {"paddle_ocr_vl": {"model": "paddle-v2", "api_key": "b"}}}
     assert _parse_fingerprint(first) == _parse_fingerprint(second)
     assert _parse_fingerprint(first) != _parse_fingerprint(changed)
+
+
+def test_mineru_failure_records_pymupdf_fallback_and_progress(tmp_path, monkeypatch):
+    src = _sample_pdf(tmp_path / "source.pdf", "Native document text for fallback")
+
+    async def fail_parse(*args, **kwargs):
+        raise RuntimeError("service unavailable")
+
+    async def no_visuals(*args, **kwargs):
+        return None
+
+    stages = []
+    monkeypatch.setattr(pipeline, "parse_document", fail_parse)
+    monkeypatch.setattr(pipeline, "_enhance_visuals", no_visuals)
+    monkeypatch.setattr(pipeline, "_fill_scan_pages", no_visuals)
+    ir = asyncio.run(pipeline.build_document_ir(
+        src, tmp_path / "out", "hash", {},
+        progress=lambda stage, done, total: stages.append(stage),
+    ))
+    assert ir.parser_name == "pymupdf-fallback"
+    assert ir.fallback_events[0].service == "MinerU"
+    assert ir.fallback_events[0].fallback == "PyMuPDF"
+    assert any("调用失败" in stage and "兜底解析" in stage for stage in stages)
+
+
+def test_unlimited_failure_uses_general_vision_fallback(tmp_path, monkeypatch):
+    src = _sample_pdf(tmp_path / "scan.pdf")
+    ir = DocumentIR("mineru", "1", "hash", 1, [PageIR(0, 300, 200)], [])
+
+    async def fail_unlimited(*args, **kwargs):
+        raise RuntimeError("decoder rejected request")
+
+    async def vision_text(*args, **kwargs):
+        return "Pump station inlet and control valve"
+
+    stages = []
+    monkeypatch.setattr(pipeline, "unlimited_pages", fail_unlimited)
+    monkeypatch.setattr(pipeline.llm, "vision_extract", vision_text)
+    cfg = {"model_profiles": {
+        "unlimited_ocr": {"enabled": True, "base_url": "http://ocr/v1", "model": "ocr"},
+        "general_vision_model": {"enabled": True, "base_url": "http://vision/v1", "model": "vision"},
+    }}
+    asyncio.run(pipeline._fill_scan_pages(
+        ir, src, tmp_path / "out", cfg,
+        lambda stage, done, total: stages.append(stage), lambda: False,
+    ))
+    assert any(block.source == "vision" for block in ir.blocks)
+    assert ir.fallback_events[0].service == "Unlimited-OCR"
+    assert ir.fallback_events[0].fallback == "通用视觉模型"
+    assert any("调用失败" in stage and "兜底解析" in stage for stage in stages)

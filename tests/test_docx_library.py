@@ -482,11 +482,20 @@ def test_version_api_never_exposes_paths_raw_errors_or_model_payloads(db_session
         asset_id=document.asset_id, created_by_id=library_env.alice.id,
         signature="e" * 64, status="error", error="/private/api key=secret",
         output_path="/private/output.docx",
-        stats={"total": 2, "export_error": "/private/render", "raw_response": "secret payload"},
+        stats={
+            "total": 2, "export_error": "/private/render", "raw_response": "secret payload",
+            "fallback_count": 1,
+            "fallback_events": [{
+                "service": "MinerU", "capability": "PDF结构解析", "fallback": "PyMuPDF",
+                "message": "/private/api key=secret", "page": 0,
+            }],
+        },
     )
     db_session.add(version); db_session.commit()
     body = client.get(f"/api/documents/{document_id}").text
     assert '"total":2' in body
+    assert '"fallback_count":1' in body
+    assert '"fallback":"PyMuPDF"' in body
     assert "private" not in body and "secret" not in body and "raw_response" not in body
 
 

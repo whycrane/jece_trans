@@ -8,8 +8,10 @@ from pathlib import Path
 
 import fitz
 
-from core.document_ir import BlockIR, DocumentIR, PageIR
-from core.mineru_client import MinerUError, parse_document
+from core.document_ir import BlockIR, DocumentIR, FallbackEvent, PageIR
+from core.llm_client import llm
+from core.mineru_client import parse_document
+from core.model_profiles import get_profile
 from core.ocr_adapters import paddle_region, unlimited_pages, vision_review
 from core.pdf_classify import mark_repeated_artifacts
 from core.pdf_extract import extract_pdf_structure
@@ -28,7 +30,10 @@ async def build_document_ir(
         ir = await parse_document(src, out_dir, source_hash, cfg)
     except Exception as err:
         ir = await asyncio.to_thread(_legacy_ir, src, source_hash)
-        ir.warnings.append(f"MinerU不可用，已使用PyMuPDF回退：{err}")
+        message = f"MinerU调用失败，已使用PyMuPDF兜底解析：{err}"
+        ir.warnings.append(message)
+        _add_fallback(ir, "MinerU", "PDF结构解析", "PyMuPDF", message)
+        await _report(progress, "MinerU调用失败，使用PyMuPDF兜底解析…", 0, 0)
     if cancelled():
         raise asyncio.CancelledError
     await _enhance_visuals(ir, src, out_dir, cfg, progress, cancelled)
@@ -96,6 +101,8 @@ async def _enhance_visuals(ir, src, out_dir, cfg, progress, cancelled):
     targets = [b for b in ir.blocks if b.type in {"figure", "chart", "drawing"} or (b.type == "table" and _table_needs_enhancement(b))]
     if not targets:
         return
+    if not get_profile("paddle_ocr_vl", cfg).get("enabled"):
+        return
     assets = out_dir / "assets"
     assets.mkdir(parents=True, exist_ok=True)
     pdf = fitz.open(src)
@@ -136,18 +143,33 @@ async def _enhance_visuals(ir, src, out_dir, cfg, progress, cancelled):
                         block.structured_content["analysis"] = data["summary"]
                     block.source = "paddle"
                     if block.type in {"chart", "drawing"}:
-                        reviewed = await vision_review(png, data, cfg)
-                        if reviewed:
-                            (raw_dir / f"{block.id}-vision-review.json").write_text(
-                                json.dumps(reviewed, ensure_ascii=False, indent=2), encoding="utf-8"
+                        try:
+                            reviewed = await vision_review(png, data, cfg)
+                            if reviewed:
+                                (raw_dir / f"{block.id}-vision-review.json").write_text(
+                                    json.dumps(reviewed, ensure_ascii=False, indent=2), encoding="utf-8"
+                                )
+                            if reviewed.get("summary"):
+                                block.structured_content["analysis"] = reviewed["summary"]
+                            block.warnings.extend(str(x) for x in reviewed.get("warnings", []) if x)
+                        except Exception as review_err:
+                            message = f"视觉复核调用失败，已保留PaddleOCR-VL识别结果：{review_err}"
+                            block.warnings.append(message)
+                            _add_fallback(
+                                ir, "通用视觉模型", "图表复核", "保留PaddleOCR-VL识别结果",
+                                message, page=block.page, block_id=block.id,
                             )
-                        if reviewed.get("summary"):
-                            block.structured_content["analysis"] = reviewed["summary"]
-                        block.warnings.extend(str(x) for x in reviewed.get("warnings", []) if x)
+                            await _report(progress, "视觉复核调用失败，保留现有识别结果…", idx, len(targets))
                 elif result.get("raw"):
                     block.warnings.append("PaddleOCR-VL返回内容无法结构化")
             except Exception as err:
-                block.warnings.append(f"PaddleOCR-VL增强失败：{err}")
+                message = f"PaddleOCR-VL调用失败，已保留原解析结构：{err}"
+                block.warnings.append(message)
+                _add_fallback(
+                    ir, "PaddleOCR-VL", task, "保留MinerU/PyMuPDF原解析结构",
+                    message, page=block.page, block_id=block.id,
+                )
+                await _report(progress, "PaddleOCR-VL调用失败，使用原解析结构兜底…", idx, len(targets))
             await _report(progress, "识别表格与图片…", idx + 1, len(targets))
     finally:
         pdf.close()
@@ -177,12 +199,17 @@ async def _fill_scan_pages(ir, src, out_dir, cfg, progress, cancelled):
         else:
             groups[-1].append(page)
     pdf = fitz.open(src)
+    unlimited_enabled = get_profile("unlimited_ocr", cfg).get("enabled")
     try:
         for idx, group in enumerate(groups):
             if cancelled():
                 raise asyncio.CancelledError
             images = [pdf[p].get_pixmap(matrix=fitz.Matrix(300 / 72, 300 / 72)).tobytes("png") for p in group]
             try:
+                if not unlimited_enabled:
+                    await _general_vision_scan(ir, group, images, cfg)
+                    await _report(progress, "使用通用视觉模型识别扫描页面…", idx + 1, len(groups))
+                    continue
                 result = await unlimited_pages(images, cfg)
                 raw_dir = out_dir / "raw_responses"
                 raw_dir.mkdir(parents=True, exist_ok=True)
@@ -199,10 +226,58 @@ async def _fill_scan_pages(ir, src, out_dir, cfg, progress, cancelled):
                         confidence=None, warnings=["扫描页OCR结果覆盖连续页面，需抽样复核"] if len(group) > 1 else [],
                     ))
             except Exception as err:
-                ir.warnings.append(f"页面{group[0] + 1}扫描OCR失败：{err}")
+                message = f"Unlimited-OCR调用失败，已使用通用视觉模型兜底解析：{err}"
+                ir.warnings.append(message)
+                _add_fallback(
+                    ir, "Unlimited-OCR", "扫描页解析", "通用视觉模型",
+                    message, page=group[0],
+                )
+                await _report(progress, "Unlimited-OCR调用失败，使用通用视觉模型兜底解析…", idx, len(groups))
+                try:
+                    await _general_vision_scan(ir, group, images, cfg)
+                except Exception as fallback_err:
+                    failed = f"通用视觉兜底也调用失败，已保留原始页面供人工复核：{fallback_err}"
+                    ir.warnings.append(failed)
+                    _add_fallback(
+                        ir, "通用视觉模型", "扫描页兜底解析", "保留原始页面供人工复核",
+                        failed, page=group[0],
+                    )
             await _report(progress, "识别扫描页面…", idx + 1, len(groups))
     finally:
         pdf.close()
+
+
+async def _general_vision_scan(ir: DocumentIR, pages: list[int], images: list[bytes], cfg: dict) -> None:
+    for page, image in zip(pages, images):
+        text = (await llm.vision_extract(image, cfg)).strip()
+        if not text:
+            raise RuntimeError("通用视觉模型未配置或返回为空")
+        ir.blocks.append(BlockIR(
+            id=f"p{page}-vision-fallback", type="paragraph", page=page,
+            order=20_000 + page, bbox=[0, 0, 1000, 1000], source="vision",
+            source_content=text, confidence=None,
+            warnings=["扫描页由通用视觉模型兜底识别，需抽样复核"],
+        ))
+
+
+def _add_fallback(
+    ir: DocumentIR,
+    service: str,
+    capability: str,
+    fallback: str,
+    message: str,
+    *,
+    page: int | None = None,
+    block_id: str = "",
+) -> None:
+    ir.fallback_events.append(FallbackEvent(
+        service=service,
+        capability=capability,
+        fallback=fallback,
+        message=str(message)[:500],
+        page=page,
+        block_id=block_id,
+    ))
 
 
 async def _report(cb, stage, done, total):

@@ -41,6 +41,16 @@ class BlockIR:
 
 
 @dataclass
+class FallbackEvent:
+    service: str
+    capability: str
+    fallback: str
+    message: str
+    page: int | None = None
+    block_id: str = ""
+
+
+@dataclass
 class DocumentIR:
     parser_name: str
     parser_version: str
@@ -49,6 +59,7 @@ class DocumentIR:
     pages: list[PageIR] = field(default_factory=list)
     blocks: list[BlockIR] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
+    fallback_events: list[FallbackEvent] = field(default_factory=list)
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -65,6 +76,7 @@ class DocumentIR:
             pages=[PageIR(**p) for p in data.get("pages", [])],
             blocks=[BlockIR(**b) for b in data.get("blocks", [])],
             warnings=list(data.get("warnings", [])),
+            fallback_events=[FallbackEvent(**event) for event in data.get("fallback_events", [])],
         )
 
     @classmethod

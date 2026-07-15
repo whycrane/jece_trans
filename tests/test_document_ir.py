@@ -1,6 +1,6 @@
 import json
 
-from core.document_ir import BlockIR, DocumentIR, PageIR
+from core.document_ir import BlockIR, DocumentIR, FallbackEvent, PageIR
 from core.mineru_client import normalize_output
 
 
@@ -11,6 +11,21 @@ def test_document_ir_roundtrip(tmp_path):
     path = tmp_path / "ir.json"
     ir.save(path)
     assert DocumentIR.load(path).to_dict() == ir.to_dict()
+
+
+def test_document_ir_roundtrip_preserves_fallback_events(tmp_path):
+    ir = DocumentIR(
+        "pymupdf-fallback", "1", "hash", 0,
+        fallback_events=[FallbackEvent(
+            service="MinerU", capability="PDF结构解析", fallback="PyMuPDF",
+            message="调用失败，已使用兜底解析",
+        )],
+    )
+    path = tmp_path / "fallback.json"
+    ir.save(path)
+    loaded = DocumentIR.load(path)
+    assert loaded.fallback_events[0].fallback == "PyMuPDF"
+    assert "调用失败" in loaded.fallback_events[0].message
 
 
 def test_mineru_content_list_normalizes_supported_blocks(tmp_path):

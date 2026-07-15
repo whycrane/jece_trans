@@ -16,7 +16,10 @@
   }
   function applyMode(mode){body.dataset.mode=mode;document.querySelectorAll("[data-mode]").forEach(b=>b.classList.toggle("active",b.dataset.mode===mode));}
   fetch(`/api/documents/${doc}/read/${version}`).then(r=>r.json()).then(data=>{
-    blocks=data.blocks||[];flow.innerHTML=blocks.map(renderBlock).join("");
+    blocks=data.blocks||[];
+    const fallbacks=Array.isArray(data.fallback_events)?data.fallback_events:[];
+    const alert=fallbacks.length?`<section class="reader-fallback-alert"><strong>本次解析使用了兜底能力</strong><span>${fallbacks.length} 次模型或服务调用失败，系统已继续解析，建议抽样复核。</span><ul>${fallbacks.map(e=>`<li>${esc(e.service)} ${esc(e.capability)} 调用失败 → 使用 ${esc(e.fallback)}</li>`).join("")}</ul></section>`:"";
+    flow.innerHTML=alert+blocks.map(renderBlock).join("");
     outline.innerHTML=blocks.filter(b=>b.type==="title").map(b=>`<a href="#${b.id}">${esc(b.translation||b.source_content)}</a>`).join("");
     flow.querySelectorAll(".ir-block").forEach(el=>el.addEventListener("click",()=>{
       if(sourcePdf) sourcePdf.src=`/api/documents/${doc}/source#page=${Number(el.dataset.page||0)+1}`;

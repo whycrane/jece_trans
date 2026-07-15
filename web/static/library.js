@@ -53,9 +53,11 @@
     if (!data.documents.length) { list.innerHTML = '<div class="empty">还没有文档，先上传一份PDF。</div>'; return; }
     list.innerHTML = data.documents.map(d => {
       const v=d.latest_version, done=v?.status === "done";
+      const fallbackCount=Number(v?.stats?.fallback_count||0);
       return `<article class="doc-card"><div class="doc-icon">PDF</div><div class="doc-main"><h3>${esc(d.filename)}</h3>
         <p>${esc(d.owner)} · ${new Date(d.created_at).toLocaleString()}</p>
-        <span class="version-state ${esc(v?.status || "none")}">${esc(v?.status || "尚未翻译")}</span></div>
+        <span class="version-state ${esc(v?.status || "none")}">${esc(v?.status || "尚未翻译")}</span>
+        ${fallbackCount?`<span class="fallback-notice">${fallbackCount} 次模型调用失败，已使用兜底解析</span>`:""}</div>
         <div class="doc-actions">${done ? `<a class="btn compact" href="/documents/${d.id}/read/${v.id}">阅读</a>` : ""}
         <button class="btn ghost compact translate" data-id="${d.id}">${v ? "重新翻译" : "开始翻译"}</button>
         ${d.can_manage?`<button class="btn ghost compact share" data-id="${d.id}">分享</button><button class="btn ghost compact remove" data-id="${d.id}">删除</button>`:""}</div></article>`;

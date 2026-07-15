@@ -381,6 +381,24 @@ async def run_document_task_async(task_id: str) -> None:
             ir, progress, cancel, out_dir / "raw_responses",
             cfg=cfg, glossary=glossary_snapshot,
         )
+        fallback_events = [
+            {
+                "service": event.service,
+                "capability": event.capability,
+                "fallback": event.fallback,
+                "message": event.message,
+                "page": event.page,
+                "block_id": event.block_id,
+            }
+            for event in translated.fallback_events
+        ]
+        public_fallback_events = [
+            {key: event[key] for key in ("service", "capability", "fallback", "page")}
+            for event in fallback_events
+        ]
+        stats["fallback_count"] = len(fallback_events)
+        stats["fallback_events"] = fallback_events
+        stats["parse_warnings"] = list(translated.warnings)[:100]
         ir_path = parse_dir / "document_ir.json"
         translated_path = out_dir / "translated_ir.json"
         translated.save(translated_path)
@@ -393,7 +411,18 @@ async def run_document_task_async(task_id: str) -> None:
                 "PDF导出失败 task_id=%s type=%s", task_id, type(export_err).__name__
             )
             stats["export_error"] = True
-        stage = "完成（PDF导出失败，仍可网页阅读）" if stats.get("export_error") else "完成"
+        _atomic_json(out_dir / "quality-report.json", {
+            "status": "warning" if fallback_events or stats.get("export_error") else "passed",
+            "summary": stats,
+            "fallback_events": fallback_events,
+            "warnings": list(translated.warnings),
+        })
+        notices = []
+        if fallback_events:
+            notices.append(f"{len(fallback_events)}次调用失败，已使用兜底解析")
+        if stats.get("export_error"):
+            notices.append("PDF导出失败，仍可网页阅读")
+        stage = f"完成（{'；'.join(notices)}）" if notices else "完成"
         _finish_document_success_resilient(
             task_id, version_id, stage=stage,
             version_values={
@@ -401,7 +430,11 @@ async def run_document_task_async(task_id: str) -> None:
                 "ir_path": str(ir_path), "translated_ir_path": str(translated_path),
                 "pdf_path": pdf_path, "output_path": "", "stats": stats,
             },
-            result={"document_id": document_id, "version_id": version_id},
+            result={
+                "document_id": document_id, "version_id": version_id,
+                "report_path": str(out_dir / "quality-report.json"),
+                "fallback_events": public_fallback_events,
+            },
         )
     except _DocumentCompletionVerificationUnavailable:
         logging.getLogger("uvicorn.error").warning(

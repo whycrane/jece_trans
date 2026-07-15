@@ -553,6 +553,7 @@ def _version(v: TranslationVersion | None) -> dict | None:
         "failed_segments", "skipped_paragraphs", "english_residual_paragraph_count",
         "low_confidence_paragraph_count", "term_issue_count", "textbox_count",
         "image_relationship_count", "section_break_count", "page_break_count",
+        "fallback_count",
     )
     public_stats = {
         key: stats[key] for key in count_fields
@@ -560,6 +561,16 @@ def _version(v: TranslationVersion | None) -> dict | None:
     }
     if stats.get("export_error"):
         public_stats["export_failed"] = True
+    events = stats.get("fallback_events") if isinstance(stats.get("fallback_events"), list) else []
+    public_stats["fallback_events"] = [
+        {
+            key: event[key]
+            for key in ("service", "capability", "fallback", "page")
+            if key in event and isinstance(event[key], (str, int))
+        }
+        for event in events[:100]
+        if isinstance(event, dict)
+    ]
     for section, allowed in (
         ("render_check", ("status", "pages", "reason")),
         ("domain", ("industry", "disciplines", "document_type", "confidence", "evidence_count")),
