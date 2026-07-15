@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <title>JCEC工译 · 质量报告</title>
+  <style>
+    body{max-width:920px;margin:36px auto;padding:0 22px;color:#182235;font:15px/1.65 system-ui,"Microsoft YaHei",sans-serif}
+    h1{margin-bottom:4px}h2{margin-top:30px;border-bottom:1px solid #dce3eb;padding-bottom:7px}.muted{color:#64748b}
+    .level{display:inline-block;padding:6px 12px;border-radius:18px;background:#e9f7ef;color:#17653a;font-weight:700}
+    .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:12px}.card{border:1px solid #dce3eb;border-radius:9px;padding:13px}
+    .value{font-size:24px;font-weight:750}table{width:100%;border-collapse:collapse}th,td{border:1px solid #ccd6e1;padding:7px;text-align:left}th{background:#f3f6f9}
+    code{white-space:pre-wrap}.risk{color:#9b5800}.ok{color:#17653a}@media print{body{margin:0}.card{break-inside:avoid}}
+  </style>
+</head>
+<body>
+  <h1>文档翻译质量报告</h1>
+  <p class="muted">本报告随结果包离线保存，不含服务地址、访问密钥或内部连接信息。</p>
+  <p><span class="level">{{ quality.get('quality_level', quality.get('status', '未知')) }}</span></p>
+  <section class="grid">
+    <div class="card"><div class="muted">翻译覆盖率</div><div class="value">{{ '%.1f%%'|format(quality.get('translation_coverage', 0) * 100) }}</div></div>
+    <div class="card"><div class="muted">保护字段保留率</div><div class="value">{{ '%.1f%%'|format(quality.get('protected_token_retention', 0) * 100) }}</div></div>
+    <div class="card"><div class="muted">证据冲突</div><div class="value">{{ quality.get('conflict_count', 0) }}</div></div>
+    <div class="card"><div class="muted">兜底调用</div><div class="value">{{ quality.get('fallback_count', 0) }}</div></div>
+  </section>
+  <h2>风险页</h2>
+  {% set risk_pages = quality.get('risk_pages', []) %}
+  <p class="{{ 'risk' if risk_pages else 'ok' }}">{{ risk_pages|join('、') if risk_pages else '未发现需要特别复核的页面' }}</p>
+  <h2>产物状态</h2>
+  <table><tr><th>产物</th><th>状态</th></tr>{% for role,status in quality.get('required_artifacts', {}).items() %}<tr><td>{{ role }}</td><td>{{ status }}</td></tr>{% endfor %}</table>
+  <h2>阶段耗时</h2>
+  <table><tr><th>阶段</th><th>毫秒</th></tr>{% for stage,duration in quality.get('stage_timings_ms', {}).items() %}<tr><td>{{ stage }}</td><td>{{ duration }}</td></tr>{% endfor %}</table>
+  <h2>模型版本标签</h2>
+  <table><tr><th>角色</th><th>版本</th></tr>{% for role,version in quality.get('model_versions', versions).items() %}<tr><td>{{ role }}</td><td>{{ version }}</td></tr>{% endfor %}</table>
+  {% if quality.get('image_results') %}<h2>图片处理</h2><pre>{{ quality.get('image_results')|tojson(indent=2) }}</pre>{% endif %}
+</body>
+</html>

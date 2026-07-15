@@ -1,5 +1,6 @@
 import json
 from pathlib import Path
+import zipfile
 
 import fitz
 from docx import Document
@@ -12,6 +13,7 @@ from core.document_export import (
 )
 from core.document_images import export_image_pairs
 from core.document_ir import BlockIR, DocumentIR, PageIR
+from core.document_package import PackageInput, build_package, verify_manifest
 
 
 def _ir(*blocks: BlockIR, pages=None) -> DocumentIR:
@@ -128,3 +130,85 @@ def test_reader_pdf_and_offline_web_contain_full_translation(tmp_path):
     assert full in page
     assert "fetch(" not in (tmp_path / "offline/offline_reader.js").read_text(encoding="utf-8")
     assert (tmp_path / "offline/offline_reader.css").is_file()
+
+
+def _package_input(tmp_path, injected=None):
+    artifacts = {
+        "source": tmp_path / "source.pdf",
+        "layout_pdf": tmp_path / "layout.pdf",
+        "reader_pdf": tmp_path / "reader.pdf",
+        "editable_docx": tmp_path / "translated.docx",
+        "bilingual_web": tmp_path / "reader/index.html",
+        "images": tmp_path / "images/image-map.json",
+    }
+    for role in ("source", "layout_pdf", "reader_pdf"):
+        pdf = fitz.open()
+        pdf.new_page().insert_text((20, 40), role)
+        pdf.save(artifacts[role])
+        pdf.close()
+    document = Document()
+    document.add_paragraph("中文")
+    document.save(artifacts["editable_docx"])
+    artifacts["bilingual_web"].parent.mkdir(parents=True, exist_ok=True)
+    artifacts["bilingual_web"].write_text(
+        "<!doctype html><meta charset='utf-8'><link rel='stylesheet' href='offline.css'>中文",
+        encoding="utf-8",
+    )
+    (artifacts["bilingual_web"].parent / "offline.css").write_text("body{}", encoding="utf-8")
+    artifacts["images"].parent.mkdir(parents=True, exist_ok=True)
+    artifacts["images"].write_text('{"images":[]}', encoding="utf-8")
+    return PackageInput(
+        source_name="source.pdf",
+        source_root=tmp_path,
+        artifacts=artifacts,
+        quality={"status": "pass", **(injected or {})},
+        versions={"workflow": "1"},
+    )
+
+
+def test_package_contains_required_artifacts_and_verified_hashes(tmp_path):
+    result = build_package(_package_input(tmp_path), tmp_path / "publish")
+    manifest = json.loads(result.manifest.read_text(encoding="utf-8"))
+
+    assert {item["role"] for item in manifest["artifacts"]} == {
+        "source", "layout_pdf", "reader_pdf", "editable_docx", "bilingual_web",
+        "images", "quality_html", "quality_json",
+    }
+    assert verify_manifest(result.manifest).ok is True
+    assert result.zip_path.is_file()
+
+
+def test_manifest_and_report_never_contain_credentials_or_internal_urls(tmp_path):
+    result = build_package(_package_input(tmp_path, injected={
+        "api_key": "secret-value", "base_url": "http://mineru.internal:8000",
+    }), tmp_path / "publish")
+    public = (
+        result.manifest.read_text(encoding="utf-8")
+        + result.quality_json.read_text(encoding="utf-8")
+        + result.quality_html.read_text(encoding="utf-8")
+    )
+
+    assert "secret-value" not in public
+    assert "mineru.internal" not in public
+    with zipfile.ZipFile(result.zip_path) as archive:
+        assert not any(Path(item.filename).is_absolute() for item in archive.infolist())
+
+
+def test_manifest_verification_detects_modified_artifact(tmp_path):
+    result = build_package(_package_input(tmp_path), tmp_path / "publish")
+    manifest = json.loads(result.manifest.read_text(encoding="utf-8"))
+    reader = next(item for item in manifest["artifacts"] if item["role"] == "reader_pdf")
+    (result.root / reader["path"]).write_bytes(b"changed")
+
+    verification = verify_manifest(result.manifest)
+
+    assert verification.ok is False
+    assert any("哈希" in error for error in verification.errors)
+
+
+def test_package_zip_is_deterministic_for_identical_inputs(tmp_path):
+    package = _package_input(tmp_path)
+    first = build_package(package, tmp_path / "publish-a")
+    second = build_package(package, tmp_path / "publish-b")
+
+    assert first.zip_path.read_bytes() == second.zip_path.read_bytes()
