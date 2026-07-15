@@ -20,10 +20,11 @@ UPLOAD_DIR = DATA_DIR / "uploads"
 OUTPUT_DIR = DATA_DIR / "outputs"
 CONTENT_DIR = DATA_DIR / "content"
 PARSE_DIR = DATA_DIR / "parsed"
+ACCEPTANCE_DIR = DATA_DIR / "acceptance"
 TRASH_DIR = DATA_DIR / "trash"
 GLOSSARY_PATH = DATA_DIR / "terms.json"
 CONFIG_PATH = DATA_DIR / "config.json"
-for d in (DATA_DIR, UPLOAD_DIR, OUTPUT_DIR, CONTENT_DIR, PARSE_DIR, TRASH_DIR):
+for d in (DATA_DIR, UPLOAD_DIR, OUTPUT_DIR, CONTENT_DIR, PARSE_DIR, ACCEPTANCE_DIR, TRASH_DIR):
     d.mkdir(parents=True, exist_ok=True)
 
 
@@ -69,6 +70,7 @@ class Settings:
     ldap_start_tls: bool = _bool("LDAP_START_TLS", True)
     ldap_validate_cert: bool = _bool("LDAP_VALIDATE_CERT", True)
     recycle_days: int = int(os.getenv("RECYCLE_DAYS", "30"))
+    production_acceptance_seed: int = int(os.getenv("PRODUCTION_ACCEPTANCE_SEED", "20260715"))
 
 
 settings = Settings()
