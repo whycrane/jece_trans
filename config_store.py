@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+import hashlib
 import os
 import tempfile
 import threading
@@ -16,6 +17,17 @@ from config import CONFIG_PATH, LLM_DEFAULTS
 _ALLOWED = set(LLM_DEFAULTS.keys())
 _lock = threading.Lock()
 _cache: dict | None = None
+
+_TEST_FIELDS = (
+    "enabled", "service_kind", "engine", "base_url", "api_key", "model", "timeout",
+)
+_REQUIRED_CAPABILITIES = {
+    "translation_model": ("translation",),
+    "general_vision_model": ("vision",),
+    "mineru_api": ("health", "parse"),
+    "paddle_ocr_vl": ("layout",),
+    "unlimited_ocr": ("single", "multi"),
+}
 
 
 def _read_file() -> dict:
@@ -33,9 +45,7 @@ def get() -> dict:
     global _cache
     with _lock:
         if _cache is None:
-            merged = {**LLM_DEFAULTS, **_read_file()}
-            _cache = {k: merged[k] for k in _ALLOWED}
-            _normalize(_cache)
+            _cache = _load_current()
             if not CONFIG_PATH.exists():
                 _write(_cache)
         return dict(_cache)
@@ -45,7 +55,7 @@ def save(patch: dict) -> dict:
     """合并更新允许的字段并持久化，返回最新完整配置。"""
     global _cache
     with _lock:
-        current = dict(_cache) if _cache is not None else {**LLM_DEFAULTS, **_read_file()}
+        current = dict(_cache) if _cache is not None else _load_current()
         old = dict(current)
         for k, v in patch.items():
             if k in _ALLOWED and v is not None:
@@ -74,7 +84,7 @@ def mark_connection(status: str, error: str = "") -> dict:
     """记录最近一次真实连接测试结果。status: connected | failed | unverified | mock。"""
     global _cache
     with _lock:
-        current = dict(_cache) if _cache is not None else {**LLM_DEFAULTS, **_read_file()}
+        current = dict(_cache) if _cache is not None else _load_current()
         current = {k: current.get(k, LLM_DEFAULTS[k]) for k in _ALLOWED}
         current["connection_status"] = status
         current["connection_error"] = error or ""
@@ -91,7 +101,7 @@ def mark_ocr(status: str, error: str = "") -> dict:
     """记录最近一次 OCR 服务测试结果。status: connected | failed | unverified。"""
     global _cache
     with _lock:
-        current = dict(_cache) if _cache is not None else {**LLM_DEFAULTS, **_read_file()}
+        current = dict(_cache) if _cache is not None else _load_current()
         current = {k: current.get(k, LLM_DEFAULTS[k]) for k in _ALLOWED}
         current["ocr_status"] = status
         current["ocr_error"] = error or ""
@@ -105,7 +115,7 @@ def mark_bbox(status: str, error: str = "") -> dict:
     """记录最近一次 BBox 检测测试结果。status: connected | failed | unverified。"""
     global _cache
     with _lock:
-        current = dict(_cache) if _cache is not None else {**LLM_DEFAULTS, **_read_file()}
+        current = dict(_cache) if _cache is not None else _load_current()
         current = {k: current.get(k, LLM_DEFAULTS[k]) for k in _ALLOWED}
         current["bbox_status"] = status
         current["bbox_error"] = error or ""
@@ -143,8 +153,16 @@ def _normalize(cfg: dict) -> None:
         item["enabled"] = bool(item.get("enabled"))
         item["timeout"] = float(item.get("timeout", 600 if "ocr" in role else 60))
         item["concurrency"] = max(1, int(item.get("concurrency", 1)))
+        if role == "paddle_ocr_vl" and item.get("service_kind") not in {
+            "full_pipeline", "needs_confirmation",
+        }:
+            item["service_kind"] = "full_pipeline"
+        if role == "unlimited_ocr" and item.get("engine") not in {"vllm", "sglang"}:
+            item["engine"] = "vllm"
         merged_profiles[role] = item
     cfg["model_profiles"] = merged_profiles
+    if not isinstance(cfg.get("service_test_results"), dict):
+        cfg["service_test_results"] = {}
     if cfg.get("ocr_backend") not in {"vision", "unlimited"}:
         cfg["ocr_backend"] = "vision"
     if cfg.get("bbox_backend") not in {"none", "paddleocr"}:
@@ -178,6 +196,151 @@ def _normalize(cfg: dict) -> None:
     cfg["bbox_status"] = bbox_status
     if bbox_status != "failed":
         cfg["bbox_error"] = ""
+    _sync_legacy_aliases(cfg)
+
+
+def _load_current() -> dict:
+    raw = _read_file()
+    merged = {**LLM_DEFAULTS, **raw}
+    _migrate_legacy(merged, raw)
+    current = {k: merged.get(k, LLM_DEFAULTS[k]) for k in _ALLOWED}
+    _normalize(current)
+    return current
+
+
+def _migrate_legacy(cfg: dict, raw: dict) -> None:
+    """Copy legacy connection fields into canonical profiles without deleting old keys."""
+    raw_profiles = raw.get("model_profiles") if isinstance(raw.get("model_profiles"), dict) else {}
+    profiles = {k: dict(v) for k, v in raw_profiles.items() if isinstance(v, dict)}
+
+    if "translation_model" not in profiles:
+        profiles["translation_model"] = {
+            "enabled": not bool(raw.get("use_mock", cfg.get("use_mock", False))),
+            "base_url": raw.get("base_url", cfg.get("base_url", "")),
+            "api_key": raw.get("api_key", cfg.get("api_key", "")),
+            "model": raw.get("model", cfg.get("model", "")),
+        }
+    if "general_vision_model" not in profiles:
+        vision_model = raw.get("vision_model", cfg.get("vision_model", ""))
+        profiles["general_vision_model"] = {
+            "enabled": bool(vision_model),
+            "base_url": raw.get("base_url", cfg.get("base_url", "")),
+            "api_key": raw.get("api_key", cfg.get("api_key", "")),
+            "model": vision_model,
+        }
+    if "unlimited_ocr" not in profiles:
+        profiles["unlimited_ocr"] = {
+            "enabled": raw.get("ocr_backend") == "unlimited",
+            "engine": "vllm",
+            "base_url": raw.get("ocr_base_url", cfg.get("ocr_base_url", "")),
+            "api_key": raw.get("ocr_api_key", cfg.get("ocr_api_key", "")),
+            "model": raw.get("ocr_model", cfg.get("ocr_model", "Unlimited-OCR")),
+        }
+    else:
+        profiles["unlimited_ocr"].setdefault("engine", "vllm")
+
+    paddle = profiles.get("paddle_ocr_vl")
+    if paddle is not None:
+        base_url = str(paddle.get("base_url") or "").rstrip("/")
+        paddle.setdefault(
+            "service_kind", "needs_confirmation" if base_url.endswith("/v1") else "full_pipeline"
+        )
+    cfg["model_profiles"] = profiles
+
+
+def _sync_legacy_aliases(cfg: dict) -> None:
+    profiles = cfg.get("model_profiles") or {}
+    translation = profiles.get("translation_model") or {}
+    vision = profiles.get("general_vision_model") or {}
+    unlimited = profiles.get("unlimited_ocr") or {}
+    cfg.update(
+        base_url=translation.get("base_url", ""),
+        api_key=translation.get("api_key", ""),
+        model=translation.get("model", ""),
+        vision_model=vision.get("model", "") if vision.get("enabled") else "",
+        ocr_backend="unlimited" if unlimited.get("enabled") else "vision",
+        ocr_base_url=unlimited.get("base_url", ""),
+        ocr_api_key=unlimited.get("api_key", ""),
+        ocr_model=unlimited.get("model", ""),
+    )
+
+
+def service_fingerprint(profile: dict) -> str:
+    payload = {key: profile.get(key) for key in _TEST_FIELDS}
+    raw = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def record_service_test(role: str, capability: str, profile: dict, result: dict) -> None:
+    global _cache
+    if role not in _REQUIRED_CAPABILITIES or capability not in _REQUIRED_CAPABILITIES[role]:
+        raise ValueError("未知模型服务测试能力")
+    status = str(result.get("status") or "failed")
+    if status not in {"connected", "failed"}:
+        status = "failed"
+    allowed = {
+        "status": status,
+        "latency_ms": max(0, int(result.get("latency_ms") or 0)),
+        "tested_at": str(result.get("tested_at") or ""),
+        "error": str(result.get("error") or "")[:500],
+    }
+    with _lock:
+        current = dict(_cache) if _cache is not None else _load_current()
+        results = dict(current.get("service_test_results") or {})
+        fingerprint = service_fingerprint(profile)
+        previous = results.get(role) if isinstance(results.get(role), dict) else {}
+        capabilities = (
+            dict(previous.get("capabilities") or {})
+            if previous.get("fingerprint") == fingerprint else {}
+        )
+        capabilities[capability] = allowed
+        results[role] = {"fingerprint": fingerprint, "capabilities": capabilities}
+        current["service_test_results"] = results
+        _write(current)
+        _cache = current
+
+
+def service_test_view(role: str, profile: dict) -> dict:
+    if role not in _REQUIRED_CAPABILITIES:
+        return _unverified_test_view()
+    stored = (get().get("service_test_results") or {}).get(role) or {}
+    if stored.get("fingerprint") != service_fingerprint(profile):
+        return _unverified_test_view()
+    items = stored.get("capabilities") if isinstance(stored.get("capabilities"), dict) else {}
+    required = _REQUIRED_CAPABILITIES[role]
+    passed = [
+        name for name in required if (items.get(name) or {}).get("status") == "connected"
+    ]
+    attempted = [name for name in required if name in items]
+    status = (
+        "connected" if len(passed) == len(required)
+        else "partial" if passed
+        else "failed" if attempted
+        else "unverified"
+    )
+    return {
+        "status": status,
+        "passed_capabilities": passed,
+        "latency_ms": sum(int((items.get(name) or {}).get("latency_ms") or 0) for name in attempted),
+        "tested_at": max(
+            [str((items.get(name) or {}).get("tested_at") or "") for name in attempted],
+            default="",
+        ),
+        "error": "；".join(
+            str((items.get(name) or {}).get("error") or "")
+            for name in attempted if (items.get(name) or {}).get("error")
+        )[:500],
+    }
+
+
+def _unverified_test_view() -> dict:
+    return {
+        "status": "unverified",
+        "passed_capabilities": [],
+        "latency_ms": 0,
+        "tested_at": "",
+        "error": "",
+    }
 
 
 def _write(cfg: dict) -> None:

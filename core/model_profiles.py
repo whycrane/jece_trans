@@ -19,8 +19,10 @@ def resolve_profile(role: str, cfg: dict | None = None) -> tuple[str, dict]:
     """Return the canonical runtime role and profile without mutating public config."""
     cfg = cfg or config_store.get()
     profile = copy.deepcopy((cfg.get("model_profiles") or {}).get(role) or {})
-    if role == "engineering_context_model" and not _complete(profile):
+    if role in {"engineering_context_model", "text_review_model"} and not _complete(profile):
         return "translation_model", _profile_for_role("translation_model", cfg)
+    if role == "vision_review_model" and not _complete(profile):
+        return "general_vision_model", _profile_for_role("general_vision_model", cfg)
     return role, _profile_for_role(role, cfg, profile)
 
 
@@ -29,12 +31,12 @@ def _profile_for_role(role: str, cfg: dict, profile: dict | None = None) -> dict
     if role == "translation_model" and not profile.get("base_url"):
         profile.update(enabled=not cfg.get("use_mock"), base_url=cfg.get("base_url", ""),
                        api_key=cfg.get("api_key", ""), model=cfg.get("model", ""))
+    elif role == "general_vision_model" and not profile.get("base_url") and cfg.get("vision_model"):
+        profile.update(enabled=True, base_url=cfg.get("base_url", ""),
+                       api_key=cfg.get("api_key", ""), model=cfg.get("vision_model", ""))
     elif role == "unlimited_ocr" and not profile.get("base_url") and cfg.get("ocr_backend") == "unlimited":
         profile.update(enabled=True, base_url=cfg.get("ocr_base_url", ""),
                        api_key=cfg.get("ocr_api_key", ""), model=cfg.get("ocr_model", ""))
-    elif role == "paddle_ocr_vl" and not profile.get("base_url") and cfg.get("vision_model"):
-        profile.update(enabled=True, base_url=cfg.get("base_url", ""), api_key=cfg.get("api_key", ""),
-                       model=cfg.get("vision_model", ""))
     profile.setdefault("enabled", False)
     profile.setdefault("timeout", settings.ocr_timeout if "ocr" in role else settings.timeout)
     profile.setdefault("concurrency", settings.max_concurrency)

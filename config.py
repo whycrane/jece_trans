@@ -94,12 +94,14 @@ LLM_DEFAULTS: dict = {
     "bbox_backend": os.getenv("BBOX_BACKEND", "none"),  # none | paddleocr
     "bbox_status": "unverified",
     "bbox_error": "",
+    "service_test_results": {},
     "model_profiles": {
         "mineru_api": {"enabled": _bool("MINERU_ENABLED", False), "base_url": os.getenv("MINERU_API_URL", ""), "api_key": os.getenv("MINERU_API_KEY", ""), "model": ""},
         "mineru_vlm": {"enabled": _bool("MINERU_ENABLED", False), "base_url": os.getenv("MINERU_VLM_URL", ""), "api_key": os.getenv("MINERU_VLM_API_KEY", ""), "model": os.getenv("MINERU_VLM_MODEL", "MinerU2.5-Pro")},
-        "paddle_ocr_vl": {"enabled": _bool("PADDLE_OCR_VL_ENABLED", False), "base_url": os.getenv("PADDLE_OCR_VL_URL", ""), "api_key": os.getenv("PADDLE_OCR_VL_API_KEY", ""), "model": os.getenv("PADDLE_OCR_VL_MODEL", "PaddleOCR-VL-1.6")},
-        "unlimited_ocr": {"enabled": _bool("UNLIMITED_OCR_ENABLED", False), "base_url": os.getenv("OCR_BASE_URL", ""), "api_key": os.getenv("OCR_API_KEY", ""), "model": os.getenv("OCR_MODEL", "Unlimited-OCR")},
+        "paddle_ocr_vl": {"enabled": _bool("PADDLE_OCR_VL_ENABLED", False), "service_kind": "full_pipeline", "base_url": os.getenv("PADDLE_OCR_VL_URL", ""), "api_key": os.getenv("PADDLE_OCR_VL_API_KEY", ""), "model": "", "timeout": 600, "concurrency": 1},
+        "unlimited_ocr": {"enabled": _bool("UNLIMITED_OCR_ENABLED", False), "engine": os.getenv("UNLIMITED_OCR_ENGINE", "vllm"), "base_url": os.getenv("OCR_BASE_URL", ""), "api_key": os.getenv("OCR_API_KEY", ""), "model": os.getenv("OCR_MODEL", "Unlimited-OCR"), "timeout": 1200, "concurrency": 1},
         "translation_model": {"enabled": True, "base_url": os.getenv("LLM_BASE_URL", ""), "api_key": os.getenv("LLM_API_KEY", ""), "model": os.getenv("LLM_MODEL", "")},
+        "general_vision_model": {"enabled": bool(os.getenv("LLM_VISION_MODEL", "")), "base_url": os.getenv("LLM_BASE_URL", ""), "api_key": os.getenv("LLM_API_KEY", ""), "model": os.getenv("LLM_VISION_MODEL", ""), "timeout": 120, "concurrency": 1},
         "engineering_context_model": {"enabled": _bool("ENGINEERING_CONTEXT_ENABLED", False), "base_url": os.getenv("ENGINEERING_CONTEXT_URL", ""), "api_key": os.getenv("ENGINEERING_CONTEXT_API_KEY", ""), "model": os.getenv("ENGINEERING_CONTEXT_MODEL", "")},
         "vision_review_model": {"enabled": _bool("VISION_REVIEW_ENABLED", False), "base_url": os.getenv("VISION_REVIEW_URL", ""), "api_key": os.getenv("VISION_REVIEW_API_KEY", ""), "model": os.getenv("VISION_REVIEW_MODEL", "")},
         "text_review_model": {"enabled": _bool("TEXT_REVIEW_ENABLED", False), "base_url": os.getenv("TEXT_REVIEW_URL", ""), "api_key": os.getenv("TEXT_REVIEW_API_KEY", ""), "model": os.getenv("TEXT_REVIEW_MODEL", "")},
