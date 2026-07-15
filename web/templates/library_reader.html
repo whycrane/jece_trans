@@ -3,7 +3,21 @@
 <body class="reader-app" data-document="{{ document_id }}" data-version="{{ version_id }}">
 <header class="reader-top"><a href="/documents">← 文档库</a><strong>{{ filename }}</strong>
   <div><button data-mode="zh">中文</button><button data-mode="bi" class="active">双语</button><button data-mode="en">原文</button>
-  <button id="reader-bookmark">书签</button><input id="reader-search" placeholder="搜索">{% if pdf_ready %}<a href="/api/documents/{{ document_id }}/exports/{{ version_id }}/pdf">下载中文PDF</a>{% endif %}</div></header>
+  <label class="reader-risk-control"><input type="checkbox" id="reader-risk-only">只看需复核</label>
+  <button id="reader-bookmark">书签</button><input id="reader-search" placeholder="搜索中英文、位号或设备号">
+  {% if package_ready %}<details class="reader-downloads"><summary>下载结果</summary><div>
+    <a href="/api/documents/{{ document_id }}/exports/{{ version_id }}/layout-pdf">固定版PDF</a>
+    <a href="/api/documents/{{ document_id }}/exports/{{ version_id }}/reader-pdf">阅读版PDF</a>
+    <a href="/api/documents/{{ document_id }}/exports/{{ version_id }}/word">可编辑Word</a>
+    <a href="/api/documents/{{ document_id }}/exports/{{ version_id }}/images">图片对照</a>
+    <a href="/api/documents/{{ document_id }}/exports/{{ version_id }}/quality-html">质量报告</a>
+    <a href="/api/documents/{{ document_id }}/exports/{{ version_id }}/package">完整结果包</a>
+  </div></details>{% elif pdf_ready %}<a href="/api/documents/{{ document_id }}/exports/{{ version_id }}/pdf">下载中文PDF</a>{% endif %}</div></header>
+<nav class="reader-image-tabs" aria-label="图片显示方式">
+  <button data-image-mode="original">原图</button>
+  <button data-image-mode="translated" class="active">译图</button>
+  <button data-image-mode="labels">标注对照</button>
+</nav>
 <main class="reader-shell"><aside id="reader-outline"></aside>
   <section class="reader-source"><iframe id="source-pdf" title="PDF原页" src="/api/documents/{{ document_id }}/source#page=1"></iframe></section>
   <article id="reader-flow"><p>正在加载…</p></article>

@@ -253,6 +253,7 @@ def _clear_asset_records(db: Session, asset: Asset) -> None:
     for version in versions:
         version.ir_path = version.translated_ir_path = ""
         version.pdf_path = version.output_path = ""
+        version.package_manifest_path = ""
         version.status, version.error = "deleted", ""
         version.deleted_at = version.deleted_at or deleted_at
         version.stats = {}

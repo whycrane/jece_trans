@@ -24,6 +24,7 @@ import worker
 from app import app
 from auth import current_user
 from core.document_ir import BlockIR, DocumentIR, PageIR
+from core.document_package import PackageInput, build_package
 from core.layout_docx_translator import LayoutDocxResult
 from database import get_db
 from models import (
@@ -542,7 +543,6 @@ def test_pdf_download_isolated_per_version_and_old_route_uses_same_guard(db_sess
     unified = f"/api/documents/{document.id}/translations/{first.id}/download"
     legacy = f"/api/documents/{document.id}/exports/{first.id}/pdf"
     assert client.get(unified).status_code == client.get(legacy).status_code == 404
-
     first_root = library_env.parsed / document.asset_id / "versions" / first.id
     first_root.mkdir(parents=True); first_file = first_root / "translated.pdf"; first_file.write_bytes(_pdf_bytes())
     first.pdf_path = str(first_file); db_session.commit()
@@ -557,6 +557,65 @@ def test_pdf_download_isolated_per_version_and_old_route_uses_same_guard(db_sess
     first_file.symlink_to(outside); first.pdf_path = str(first_file); db_session.commit()
     assert client.get(unified).status_code == client.get(legacy).status_code == 404
 
+
+def test_pdf_completion_requires_verified_package_manifest(db_session, library_env):
+    client = _client(db_session, library_env.alice)
+    response = client.post("/api/documents", files={"file": ("source.pdf", _pdf_bytes())})
+    document = db_session.get(UserDocument, response.json()["document_id"])
+    version = TranslationVersion(
+        asset_id=document.asset_id, created_by_id=library_env.alice.id,
+        signature="8" * 64, status="running",
+    )
+    task = TaskRecord(
+        kind="document_translation", user_id=library_env.alice.id,
+        document_id=document.id, version_id=version.id, status="running",
+    )
+    db_session.add_all((version, task)); db_session.commit()
+
+    with pytest.raises(RuntimeError, match="manifest"):
+        worker._finish_document_success(
+            task.id, version.id,
+            version_values={"package_manifest_path": "", "output_path": ""},
+            result={"document_id": document.id, "version_id": version.id},
+        )
+
+
+def test_authenticated_complete_package_download_uses_verified_manifest(db_session, library_env):
+    client = _client(db_session, library_env.alice)
+    response = client.post("/api/documents", files={"file": ("source.pdf", _pdf_bytes())})
+    document = db_session.get(UserDocument, response.json()["document_id"])
+    source = Path(db_session.get(Asset, document.asset_id).storage_path)
+    work = library_env.parsed / document.asset_id / "package-input"
+    work.mkdir(parents=True)
+    artifacts = {
+        "source": source,
+        "layout_pdf": work / "layout.pdf", "reader_pdf": work / "reader.pdf",
+        "editable_docx": work / "translated.docx",
+        "bilingual_web": work / "web/index.html",
+        "images": work / "images/image-map.json",
+    }
+    artifacts["layout_pdf"].write_bytes(_pdf_bytes())
+    artifacts["reader_pdf"].write_bytes(_pdf_bytes())
+    Document().save(artifacts["editable_docx"])
+    artifacts["bilingual_web"].parent.mkdir(); artifacts["bilingual_web"].write_text("<!doctype html>中文")
+    artifacts["images"].parent.mkdir(); artifacts["images"].write_text('{"images":[]}')
+    package = build_package(PackageInput(
+        source_name="source.pdf", source_root=library_env.data,
+        artifacts=artifacts, quality={"status": "pass"}, versions={"workflow": "test"},
+    ), work / "publish")
+    version = TranslationVersion(
+        asset_id=document.asset_id, created_by_id=library_env.alice.id,
+        signature="9" * 64, status="done", output_path=str(package.zip_path),
+        package_manifest_path=str(package.manifest), pdf_path=str(artifacts["layout_pdf"]),
+        stats={"quality_level": "可靠"},
+    )
+    db_session.add(version); db_session.commit()
+
+    downloaded = client.get(f"/api/documents/{document.id}/exports/{version.id}/package")
+
+    assert downloaded.status_code == 200
+    assert downloaded.headers["content-type"] == "application/zip"
+    assert downloaded.content.startswith(b"PK")
 
 @pytest.mark.parametrize("failure_point", ["register", "commit"])
 def test_failed_upload_registration_compensates_new_blob(db_session, library_env, monkeypatch, failure_point):

@@ -69,6 +69,7 @@ def test_asset_and_version_paths_sync_to_indexed_references(db_session, tmp_path
         asset_id=asset.id, created_by_id=user.id, signature="b" * 64,
         ir_path="parsed/v1/ir.json", translated_ir_path="outputs/v1/translated.json",
         pdf_path="outputs/v1/translated.pdf", output_path="outputs/v1/bundle.zip",
+        package_manifest_path="outputs/v1/package/manifest.json",
     )
     db_session.add(version)
     db_session.commit()
@@ -80,6 +81,7 @@ def test_asset_and_version_paths_sync_to_indexed_references(db_session, tmp_path
         ("version", "translated_ir_path"),
         ("version", "pdf_path"),
         ("version", "output_path"),
+        ("version", "package_manifest_path"),
     }
     inspector = sa_inspect(db_session.bind)
     asset_indexes = {item["name"] for item in inspector.get_indexes("assets")}
@@ -90,6 +92,7 @@ def test_asset_and_version_paths_sync_to_indexed_references(db_session, tmp_path
         "ix_translation_versions_translated_ir_path",
         "ix_translation_versions_pdf_path",
         "ix_translation_versions_output_path",
+        "ix_translation_versions_package_manifest_path",
     } <= version_indexes
 
 

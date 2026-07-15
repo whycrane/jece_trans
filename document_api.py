@@ -22,6 +22,7 @@ import config_store
 from config import OUTPUT_DIR, PARSE_DIR, settings
 from auth import authenticate, current_admin, current_user, find_directory_user, normalize_username
 from core.document_ir import DocumentIR
+from core.document_package import verify_manifest, verify_zip_against_manifest
 from core.ooxml_excel import scan_workbook
 from core.term_memory import (
     ConcurrentTermChangeError, DuplicateTermError,
@@ -46,6 +47,14 @@ from worker import run_document_task_async
 
 router = APIRouter()
 _TERM_IMPORT_LIMIT = 500
+EXPORT_ROLES = {
+    "layout-pdf": "layout_pdf",
+    "reader-pdf": "reader_pdf",
+    "word": "editable_docx",
+    "images": "images",
+    "quality-html": "quality_html",
+    "quality-json": "quality_json",
+}
 
 
 def _templates(request: Request):
@@ -202,6 +211,7 @@ async def create_translation(
         version.model_fingerprint, version.glossary_version = model_fp, glossary_fp
         version.parser_version = DOCX_PIPELINE_VERSION if asset.suffix == ".docx" else ""
         version.ir_path = version.translated_ir_path = version.pdf_path = version.output_path = ""
+        version.package_manifest_path = ""
         version.stats = {}
     else:
         version = TranslationVersion(
@@ -359,6 +369,7 @@ async def reader_page(request: Request, document_id: str, version_id: str,
     return _templates(request).TemplateResponse(request, "library_reader.html", {
         "document_id": doc.id, "version_id": version.id, "filename": doc.filename,
         "pdf_ready": bool(version.pdf_path and Path(version.pdf_path).is_file()),
+        "package_ready": _package_ready(version),
     })
 
 
@@ -371,7 +382,66 @@ async def reader_data(document_id: str, version_id: str, db: Session = Depends(g
     version = db.get(TranslationVersion, version_id)
     if not version or version.asset_id != doc.asset_id or not version.translated_ir_path:
         raise HTTPException(404, "阅读数据不存在")
-    return JSONResponse(DocumentIR.load(Path(version.translated_ir_path)).to_dict())
+    payload = DocumentIR.load(Path(version.translated_ir_path)).to_dict()
+    _attach_image_urls(payload, version, doc.id)
+    return JSONResponse(payload)
+
+
+def _attach_image_urls(payload: dict, version: TranslationVersion, document_id: str) -> None:
+    if not version.package_manifest_path:
+        return
+    try:
+        manifest_path, manifest = _load_verified_manifest(version.package_manifest_path)
+        images_dir = _manifest_export_path(manifest_path, manifest, "images")
+        mapping = json.loads((images_dir / "image-map.json").read_text(encoding="utf-8"))
+    except (HTTPException, OSError, ValueError, json.JSONDecodeError):
+        return
+    records = {
+        str(item.get("block_id")): item for item in mapping.get("images", [])
+        if isinstance(item, dict) and item.get("block_id")
+    }
+    for block in payload.get("blocks", []):
+        if not isinstance(block, dict) or block.get("id") not in records:
+            continue
+        record = records[block["id"]]
+        structured = block.setdefault("structured_content", {})
+        for field, target in (("original", "original_image_url"), ("translated", "translated_image_url")):
+            relative = str(record.get(field) or "")
+            if relative:
+                structured[target] = (
+                    f"/api/documents/{document_id}/package-assets/{version.id}/"
+                    f"{quote(relative, safe='/')}"
+                )
+
+
+@router.get("/api/documents/{document_id}/package-assets/{version_id}/{name:path}")
+async def package_image_asset(
+    document_id: str, version_id: str, name: str,
+    db: Session = Depends(get_db), user: User = Depends(current_user),
+):
+    doc = require_document(db, user, document_id)
+    version = db.get(TranslationVersion, version_id)
+    if not version or version.asset_id != doc.asset_id or version.status != "done":
+        raise HTTPException(404, "图片资源不存在")
+    manifest_path, manifest = _load_verified_manifest(version.package_manifest_path)
+    images_dir = _manifest_export_path(manifest_path, manifest, "images")
+    try:
+        mapping = json.loads((images_dir / "image-map.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError, json.JSONDecodeError):
+        raise HTTPException(404, "图片资源不存在") from None
+    allowed = {
+        str(item.get(field))
+        for item in mapping.get("images", []) if isinstance(item, dict)
+        for field in ("original", "translated") if item.get(field)
+    }
+    if name not in allowed:
+        raise HTTPException(404, "图片资源不存在")
+    try:
+        path = (images_dir / name).resolve(strict=True)
+        path.relative_to(images_dir.resolve(strict=True))
+    except (OSError, ValueError):
+        raise HTTPException(404, "图片资源不存在") from None
+    return FileResponse(path)
 
 
 @router.get("/api/documents/{document_id}/source")
@@ -505,6 +575,102 @@ async def download_pdf(document_id: str, version_id: str, db: Session = Depends(
     return _download_response(descriptor, size, filename, media)
 
 
+@router.get("/api/documents/{document_id}/exports/{version_id}/{export_role}")
+async def download_export(
+    document_id: str, version_id: str, export_role: str,
+    db: Session = Depends(get_db), user: User = Depends(current_user),
+):
+    doc = require_document(db, user, document_id)
+    version = db.get(TranslationVersion, version_id)
+    if (
+        not version or version.asset_id != doc.asset_id or version.deleted_at is not None
+        or version.status != "done"
+    ):
+        raise HTTPException(404, "翻译版本不存在")
+    manifest_path, manifest = _load_verified_manifest(version.package_manifest_path)
+    if export_role == "package":
+        path = Path(version.output_path)
+        try:
+            resolved = path.resolve(strict=True)
+            resolved.relative_to(manifest_path.parent.resolve(strict=True))
+            if path.is_symlink():
+                raise ValueError
+            path = resolved
+        except (OSError, ValueError):
+            raise HTTPException(409, "结果包路径异常") from None
+        if not verify_zip_against_manifest(path, manifest_path).ok:
+            raise HTTPException(409, "结果包校验失败，请重新生成")
+        media = "application/zip"
+    else:
+        role = EXPORT_ROLES.get(export_role)
+        if role is None:
+            raise HTTPException(404, "下载类型不存在")
+        path = _manifest_export_path(manifest_path, manifest, role)
+        if export_role == "images":
+            path = path / "图片对照.zip"
+        media = {
+            "layout-pdf": "application/pdf",
+            "reader-pdf": "application/pdf",
+            "word": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            "images": "application/zip",
+            "quality-html": "text/html; charset=utf-8",
+            "quality-json": "application/json; charset=utf-8",
+        }[export_role]
+    if not path.is_file():
+        raise HTTPException(404, "结果文件不存在")
+    db.add(AuditEvent(
+        actor_id=user.id, action="translation_export_download", asset_id=doc.asset_id,
+        metadata_json={"version_id": version.id, "role": export_role},
+    ))
+    return FileResponse(
+        path, media_type=media,
+        filename=_download_name(doc.filename, export_role, path),
+    )
+
+
+def _load_verified_manifest(path_value: str) -> tuple[Path, dict]:
+    if not path_value:
+        raise HTTPException(404, "结果包尚未生成")
+    path = Path(path_value)
+    verification = verify_manifest(path)
+    if not verification.ok:
+        raise HTTPException(409, "结果包校验失败，请重新生成")
+    try:
+        return path.resolve(strict=True), json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, json.JSONDecodeError):
+        raise HTTPException(409, "结果包校验失败，请重新生成") from None
+
+
+def _manifest_export_path(manifest_path: Path, manifest: dict, role: str) -> Path:
+    record = next((
+        item for item in manifest.get("artifacts", [])
+        if isinstance(item, dict) and item.get("role") == role
+    ), None)
+    if not record:
+        raise HTTPException(404, "结果文件不存在")
+    relative = Path(str(record.get("path") or ""))
+    if relative.is_absolute() or ".." in relative.parts:
+        raise HTTPException(409, "结果包路径异常")
+    root = manifest_path.parent.resolve(strict=True)
+    try:
+        path = (root / relative).resolve(strict=True)
+        path.relative_to(root)
+    except (OSError, ValueError):
+        raise HTTPException(409, "结果包路径异常") from None
+    return path
+
+
+def _download_name(filename: str, role: str, path: Path) -> str:
+    stem = Path(filename).stem
+    labels = {
+        "package": "完整翻译结果包", "layout-pdf": "固定版中文",
+        "reader-pdf": "完整阅读版", "word": "可编辑中文版",
+        "images": "图片对照", "quality-html": "质量报告",
+        "quality-json": "质量数据",
+    }
+    return f"{stem}_{labels.get(role, '翻译结果')}{path.suffix}"
+
+
 @router.post("/api/documents/{document_id}/exports")
 async def create_export(document_id: str, body: dict, db: Session = Depends(get_db),
                         user: User = Depends(current_user)):
@@ -555,6 +721,7 @@ def _version(v: TranslationVersion | None) -> dict | None:
         "low_confidence_paragraph_count", "term_issue_count", "textbox_count",
         "image_relationship_count", "section_break_count", "page_break_count",
         "fallback_count",
+        "conflict_count", "adjudicated_count", "translated_blocks",
     )
     public_stats = {
         key: stats[key] for key in count_fields
@@ -581,10 +748,41 @@ def _version(v: TranslationVersion | None) -> dict | None:
             key: source[key] for key in allowed
             if isinstance(source.get(key), (str, int, float, bool, list))
         }
+    quality_level = stats.get("quality_level")
+    if quality_level in {"可靠", "可用，建议抽查", "存在风险"}:
+        public_stats["quality_level"] = quality_level
+    coverage = stats.get("translation_coverage")
+    if isinstance(coverage, (int, float)) and 0 <= coverage <= 1:
+        public_stats["translation_coverage"] = float(coverage)
+    package_ready = _package_ready(v)
+    artifact_roles = []
+    if package_ready:
+        try:
+            manifest = json.loads(Path(v.package_manifest_path).read_text(encoding="utf-8"))
+            artifact_roles = sorted(
+                str(item["role"]) for item in manifest.get("artifacts", [])
+                if isinstance(item, dict) and item.get("role") in set(EXPORT_ROLES.values()) | {"source"}
+            )
+        except (OSError, ValueError, json.JSONDecodeError):
+            package_ready = False
     return {"id": v.id, "status": v.status, "created_at": v.created_at.isoformat(),
             "stats": public_stats, "error": "翻译失败，请联系管理员查看任务记录" if v.error else "",
             "parser_version": v.parser_version,
-            "pdf_ready": bool(v.pdf_path), "download_ready": bool(v.output_path or v.pdf_path)}
+            "pdf_ready": bool(v.pdf_path), "download_ready": bool(v.output_path or v.pdf_path),
+            "package_ready": package_ready, "artifact_roles": artifact_roles}
+
+
+def _package_ready(version: TranslationVersion) -> bool:
+    if not version.package_manifest_path or not version.output_path:
+        return False
+    try:
+        return (
+            bool((version.stats or {}).get("package_verified"))
+            and Path(version.package_manifest_path).is_file()
+            and Path(version.output_path).is_file()
+        )
+    except (OSError, ValueError):
+        return False
 
 
 @router.get("/api/admin/documents", dependencies=[Depends(current_admin)])

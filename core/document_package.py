@@ -88,6 +88,10 @@ def build_package(value: PackageInput, output_root: Path) -> PackageResult:
         raise ValueError("结果包校验失败：" + "；".join(verification.errors))
     zip_path = output_root / f"{_safe_stem(value.source_name)}-翻译结果包.zip"
     _write_deterministic_zip(output_root, zip_path)
+    zip_verification = verify_zip_against_manifest(zip_path, manifest)
+    if not zip_verification.ok:
+        zip_path.unlink(missing_ok=True)
+        raise ValueError("结果包 ZIP 校验失败：" + "；".join(zip_verification.errors))
     return PackageResult(output_root, manifest, quality_json, quality_html, zip_path)
 
 
@@ -154,6 +158,43 @@ def verify_manifest(manifest_path: Path) -> ManifestVerification:
     return ManifestVerification(not errors, tuple(errors))
 
 
+def verify_zip_against_manifest(zip_path: Path, manifest_path: Path) -> ManifestVerification:
+    manifest_result = verify_manifest(manifest_path)
+    if not manifest_result.ok:
+        return manifest_result
+    errors: list[str] = []
+    root = manifest_path.parent.resolve(strict=True)
+    try:
+        expected = {
+            path.relative_to(root).as_posix(): (path.stat().st_size, _hash_path(path))
+            for path in root.rglob("*")
+            if path.is_file() and path.resolve() != zip_path.resolve()
+        }
+        with zipfile.ZipFile(zip_path) as archive:
+            files = [item for item in archive.infolist() if not item.is_dir()]
+            names = [item.filename for item in files]
+            if len(names) != len(set(names)):
+                errors.append("ZIP 包含重复文件名")
+            for name in names:
+                relative = Path(name)
+                if relative.is_absolute() or ".." in relative.parts:
+                    errors.append(f"ZIP 路径不安全：{name}")
+            if set(names) != set(expected):
+                missing = sorted(set(expected) - set(names))
+                extra = sorted(set(names) - set(expected))
+                errors.append(f"ZIP 成员不一致：缺少={missing}，多出={extra}")
+            for item in files:
+                if item.filename not in expected:
+                    continue
+                payload = archive.read(item)
+                size, digest = expected[item.filename]
+                if len(payload) != size or hashlib.sha256(payload).hexdigest() != digest:
+                    errors.append(f"ZIP 文件校验失败：{item.filename}")
+    except Exception as exc:
+        errors.append(f"ZIP 无法读取：{exc}")
+    return ManifestVerification(not errors, tuple(errors))
+
+
 def _copy_inputs(value: PackageInput, root: Path) -> dict[str, Path]:
     targets = {
         "source": root / "source" / Path(value.source_name).name,
@@ -169,6 +210,7 @@ def _copy_inputs(value: PackageInput, root: Path) -> dict[str, Path]:
         shutil.copy2(value.artifacts[role], target)
     shutil.copytree(Path(value.artifacts["bilingual_web"]).parent, targets["bilingual_web"])
     shutil.copytree(Path(value.artifacts["images"]).parent, targets["images"])
+    _write_deterministic_zip(targets["images"], targets["images"] / "图片对照.zip")
     return targets
 
 

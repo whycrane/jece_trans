@@ -84,6 +84,7 @@ class TranslationVersion(Base):
     translated_ir_path: Mapped[str] = mapped_column(Text, default="", index=True)
     pdf_path: Mapped[str] = mapped_column(Text, default="", index=True)
     output_path: Mapped[str] = mapped_column(Text, default="", server_default="", index=True)
+    package_manifest_path: Mapped[str] = mapped_column(Text, default="", server_default="", index=True)
     stats: Mapped[dict] = mapped_column(JSON, default=dict)
     error: Mapped[str] = mapped_column(Text, default="")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
@@ -189,7 +190,7 @@ def _desired_storage_references(owner, data_dir):
         raw = (("storage_path", path),) if path else ()
     elif isinstance(owner, TranslationVersion):
         raw = []
-        for role in ("ir_path", "translated_ir_path", "pdf_path", "output_path"):
+        for role in ("ir_path", "translated_ir_path", "pdf_path", "output_path", "package_manifest_path"):
             path = normalize_storage_path(getattr(owner, role, ""), data_dir)
             if path:
                 raw.append((role, path))

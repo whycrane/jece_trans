@@ -33,7 +33,7 @@ def test_bootstrap_stamps_complete_legacy_initial_schema(monkeypatch, tmp_path):
     migration_bootstrap.upgrade_head()
     assert "storage_references" in inspect(engine).get_table_names()
     with engine.connect() as db:
-        assert db.execute(text("SELECT version_num FROM alembic_version")).scalar() == "20260715_0004"
+        assert db.execute(text("SELECT version_num FROM alembic_version")).scalar() == "20260715_0005"
 
 
 def test_bootstrap_rejects_unknown_schema_without_stamping(monkeypatch, tmp_path):
@@ -61,7 +61,7 @@ def test_bootstrap_stamps_complete_base_metadata_schema_with_empty_version(monke
     migration_bootstrap.upgrade_head()
     assert "storage_references" in inspect(engine).get_table_names()
     with engine.connect() as db:
-        assert db.execute(text("SELECT version_num FROM alembic_version")).scalar() == "20260715_0004"
+        assert db.execute(text("SELECT version_num FROM alembic_version")).scalar() == "20260715_0005"
 
 
 def test_bootstrap_accepts_unique_indexes_but_not_plain_indexes(monkeypatch, tmp_path):
@@ -88,4 +88,4 @@ def test_bootstrap_cli_upgrades_safe_copy_of_real_app_db(tmp_path):
     )
     assert result.returncode == 0, result.stderr
     with create_engine(f"sqlite:///{database}").connect() as db:
-        assert db.execute(text("SELECT version_num FROM alembic_version")).scalar() == "20260715_0004"
+        assert db.execute(text("SELECT version_num FROM alembic_version")).scalar() == "20260715_0005"

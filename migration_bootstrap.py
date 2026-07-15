@@ -81,6 +81,52 @@ def _legacy_metadata_schema(engine) -> bool:
     })
 
 
+def _legacy_pre_package_schema(engine) -> bool:
+    """Recognize Base.create_all databases made immediately before revision 0005."""
+    tables = {
+        table.name: {column.name for column in table.columns}
+        for table in Base.metadata.sorted_tables
+    }
+    tables["translation_versions"].discard("package_manifest_path")
+    return _matches_schema(engine, tables, {
+        "users": (("username",),),
+        "assets": (("sha256",),),
+        "user_documents": (("asset_id", "user_id"),),
+        "document_grants": (("asset_id", "grantee_id", "granted_by_id"),),
+        "translation_versions": (("asset_id", "signature"),),
+        "term_memories": (("source_key", "target", "discipline"),),
+        "reading_states": (("user_id", "asset_id"),),
+        "storage_references": (("owner_type", "owner_id", "role", "normalized_path_hash"),),
+    })
+
+
+def _legacy_pre_output_package_schema(engine) -> bool:
+    """Recognize a short-lived 0004 metadata build that missed output_path."""
+    tables = {
+        table.name: {column.name for column in table.columns}
+        for table in Base.metadata.sorted_tables
+    }
+    tables["translation_versions"].difference_update({"output_path", "package_manifest_path"})
+    common = _matches_schema(engine, tables, {
+        "users": (("username",),),
+        "assets": (("sha256",),),
+        "user_documents": (("asset_id", "user_id"),),
+        "translation_versions": (("asset_id", "signature"),),
+        "term_memories": (("source_key", "target", "discipline"),),
+        "reading_states": (("user_id", "asset_id"),),
+        "storage_references": (("owner_type", "owner_id", "role", "normalized_path_hash"),),
+    })
+    if not common:
+        return False
+    inspector = inspect(engine)
+    grant_shape = _has_unique_columns(
+        inspector, "document_grants", ("asset_id", "grantee_id")
+    ) or _has_unique_columns(
+        inspector, "document_grants", ("asset_id", "grantee_id", "granted_by_id")
+    )
+    return grant_shape
+
+
 def upgrade_head() -> None:
     engine = create_engine(settings.database_url)
     try:
@@ -97,6 +143,30 @@ def upgrade_head() -> None:
             return
         if _legacy_metadata_schema(engine):
             command.stamp(Config("alembic.ini"), "head")
+            command.upgrade(Config("alembic.ini"), "head")
+            return
+        if _legacy_pre_package_schema(engine):
+            command.stamp(Config("alembic.ini"), "20260715_0004")
+            command.upgrade(Config("alembic.ini"), "head")
+            return
+        if _legacy_pre_output_package_schema(engine):
+            inspector = inspect(engine)
+            pre_owner_scope = _has_unique_columns(
+                inspector, "document_grants", ("asset_id", "grantee_id")
+            )
+            with engine.begin() as connection:
+                connection.execute(text(
+                    "ALTER TABLE translation_versions "
+                    "ADD COLUMN output_path TEXT NOT NULL DEFAULT ''"
+                ))
+                connection.execute(text(
+                    "CREATE INDEX ix_translation_versions_output_path "
+                    "ON translation_versions (output_path)"
+                ))
+            command.stamp(
+                Config("alembic.ini"),
+                "20260715_0003" if pre_owner_scope else "20260715_0004",
+            )
             command.upgrade(Config("alembic.ini"), "head")
             return
         if not _legacy_initial_schema(engine):

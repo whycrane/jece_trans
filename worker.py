@@ -21,7 +21,14 @@ from config import CONTENT_DIR, DATA_DIR, OUTPUT_DIR, PARSE_DIR
 from core.engineering_context import DOMAIN_OVERRIDE_PROFILES
 from core.engineering_excel_translator import DefaultEngineeringServices, translate_engineering_excel
 from core.glossary import load_glossary
-from core.document_export import export_pdf
+from core.document_export import (
+    export_bilingual_web, export_editable_docx, export_fixed_layout_pdf,
+    export_reader_pdf, export_pdf,
+)
+from core.document_images import export_image_pairs
+from core.document_package import (
+    PackageInput, build_package, verify_manifest, verify_zip_against_manifest,
+)
 from core.document_quality import evaluate_release
 from core.document_ir import DocumentIR
 from core.document_pipeline import FOUR_MODEL_PIPELINE_VERSION, build_document_ir
@@ -180,6 +187,18 @@ def _finish_document_success(
         task = db.get(TaskRecord, task_id)
         if not version or not task or version.status != "running":
             raise RuntimeError("翻译版本状态已变更")
+        asset = db.get(Asset, version.asset_id)
+        if asset and asset.suffix == ".pdf":
+            manifest_value = str(version_values.get("package_manifest_path") or "")
+            output_value = str(version_values.get("output_path") or "")
+            if not manifest_value or not output_value:
+                raise RuntimeError("PDF翻译版本缺少已验证的结果包 manifest")
+            verification = verify_manifest(Path(manifest_value))
+            if (
+                not verification.ok
+                or not verify_zip_against_manifest(Path(output_value), Path(manifest_value)).ok
+            ):
+                raise RuntimeError("PDF翻译版本的结果包 manifest 校验失败")
         for key, value in version_values.items():
             setattr(version, key, value)
         version.status, version.error = "done", ""
@@ -207,10 +226,19 @@ def _published_document_success(task_id: str, version_id: str) -> _CompletionOut
             published_paths = [
                 Path(value) for value in (
                     version.ir_path, version.translated_ir_path,
-                    version.pdf_path, version.output_path,
+                    version.pdf_path, version.output_path, version.package_manifest_path,
                 ) if value
             ]
             if not published_paths or not all(path.is_file() for path in published_paths):
+                return _CompletionOutcome.COMMITTED_INVALID
+            asset = db.get(Asset, version.asset_id)
+            if asset and asset.suffix == ".pdf" and not verify_manifest(
+                Path(version.package_manifest_path)
+            ).ok:
+                return _CompletionOutcome.COMMITTED_INVALID
+            if asset and asset.suffix == ".pdf" and not verify_zip_against_manifest(
+                Path(version.output_path), Path(version.package_manifest_path)
+            ).ok:
                 return _CompletionOutcome.COMMITTED_INVALID
             return _CompletionOutcome.COMMITTED_VALID
     except Exception as verify_err:
@@ -227,7 +255,7 @@ def _mark_document_completion_invalid(task_id: str, version_id: str) -> None:
         version = db.get(TranslationVersion, version_id)
         task = db.get(TaskRecord, task_id)
         if version:
-            for field in ("ir_path", "translated_ir_path", "pdf_path", "output_path"):
+            for field in ("ir_path", "translated_ir_path", "pdf_path", "output_path", "package_manifest_path"):
                 value = getattr(version, field, "")
                 if value and not Path(value).is_file():
                     setattr(version, field, "")
@@ -324,10 +352,14 @@ async def run_document_task_async(task_id: str) -> None:
             raise _DocumentConfigChanged
         parse_key = _parse_fingerprint(cfg)
         parse_dir = PARSE_DIR / asset_id / f"parse-{parse_key[:16]}"
+        final_dir = PARSE_DIR / asset_id / "versions" / version_id
         out_dir = (
             OUTPUT_DIR / "documents" / asset_id / version_id
-            if suffix == ".docx" else PARSE_DIR / asset_id / "versions" / version_id
+            if suffix == ".docx"
+            else final_dir.parent / f".{version_id}.building-{task_id}"
         )
+        if suffix == ".pdf" and out_dir.exists():
+            shutil.rmtree(out_dir)
         out_dir.mkdir(parents=True, exist_ok=True)
         src = _document_source_path(seed["source_path"], suffix)
         if suffix == ".docx":
@@ -392,7 +424,6 @@ async def run_document_task_async(task_id: str) -> None:
             raise RuntimeError(
                 f"翻译模型调用失败，仍有{int(stats['untranslated'])}个内容单元未得到译文"
             )
-        stats.update(evaluate_release(translated, required_artifacts={}))
         fallback_events = [
             {
                 "service": event.service,
@@ -414,37 +445,107 @@ async def run_document_task_async(task_id: str) -> None:
         ir_path = parse_dir / "locked_english_ir.json"
         translated_path = out_dir / "translated_ir.json"
         translated.save(translated_path)
-        update_task(task_id, status="running", stage="生成中文PDF…", done=0, total=0)
-        pdf_path = ""
-        try:
-            pdf_path = str(await asyncio.to_thread(export_pdf, translated, out_dir, out_dir / "translated.pdf"))
-        except Exception as export_err:
-            logging.getLogger("uvicorn.error").warning(
-                "PDF导出失败 task_id=%s type=%s", task_id, type(export_err).__name__
-            )
-            stats["export_error"] = True
-        _atomic_json(out_dir / "quality-report.json", {
-            "status": "warning" if fallback_events or stats.get("export_error") else "passed",
-            "summary": stats,
+        layout_path = out_dir / "fixed-layout.pdf"
+        reader_path = out_dir / "reader.pdf"
+        word_path = out_dir / "translated.docx"
+        images_dir = out_dir / "images"
+        web_dir = out_dir / "bilingual-web"
+        completed_exports = 0
+        export_lock = asyncio.Lock()
+
+        async def run_export(stage_name, function, *args, **kwargs):
+            nonlocal completed_exports
+            update_task(task_id, status="running", stage=stage_name, done=completed_exports, total=5)
+            result = await asyncio.to_thread(function, *args, **kwargs)
+            async with export_lock:
+                completed_exports += 1
+                update_task(
+                    task_id, status="running", stage=stage_name,
+                    done=completed_exports, total=5,
+                )
+            return result
+
+        layout, reader, word, images, web = await asyncio.gather(
+            run_export("生成中文原版式PDF…", export_fixed_layout_pdf, translated, src, layout_path),
+            run_export("生成中文阅读版PDF…", export_reader_pdf, translated, reader_path, base_dir=out_dir),
+            run_export("生成可编辑Word…", export_editable_docx, translated, word_path, base_dir=out_dir),
+            run_export("生成中文图片…", export_image_pairs, translated, images_dir, base_dir=out_dir),
+            run_export("生成双语网页…", export_bilingual_web, translated, web_dir, base_dir=out_dir),
+        )
+        if cancel():
+            raise asyncio.CancelledError
+        required_artifacts = {
+            "layout_pdf": layout.path,
+            "reader_pdf": reader,
+            "editable_docx": word,
+            "images": images.image_map,
+            "bilingual_web": web,
+        }
+        quality = evaluate_release(
+            translated,
+            required_artifacts=required_artifacts,
+            model_versions=_public_model_versions(cfg),
+        )
+        quality.update({
             "fallback_events": fallback_events,
             "warnings": list(translated.warnings),
+            "image_results": {
+                "exported": list(images.exported), "failed": list(images.failed),
+                "shortened_fixed_layout_blocks": list(layout.shortened_blocks),
+            },
         })
-        notices = []
-        if fallback_events:
-            notices.append(f"{len(fallback_events)}次调用失败，已使用兜底解析")
-        if stats.get("export_error"):
-            notices.append("PDF导出失败，仍可网页阅读")
+        stats.update(quality)
+        update_task(task_id, status="running", stage="核验并打包结果…", done=0, total=1)
+        package = await asyncio.to_thread(
+            build_package,
+            PackageInput(
+                source_name=src.name,
+                source_root=DATA_DIR,
+                artifacts={
+                    "source": src,
+                    "layout_pdf": layout.path,
+                    "reader_pdf": reader,
+                    "editable_docx": word,
+                    "bilingual_web": web,
+                    "images": images.image_map,
+                },
+                quality=quality,
+                versions={"workflow": FOUR_MODEL_PIPELINE_VERSION, **_public_model_versions(cfg)},
+            ),
+            out_dir / "package",
+        )
+        if (
+            not verify_manifest(package.manifest).ok
+            or not verify_zip_against_manifest(package.zip_path, package.manifest).ok
+        ):
+            raise RuntimeError("结果包核验失败")
+        stats["package_verified"] = True
+        update_task(task_id, status="running", stage="核验并打包结果…", done=1, total=1)
+        if final_dir.exists():
+            raise RuntimeError("翻译版本发布目录已存在")
+        out_dir.rename(final_dir)
+        translated_path = final_dir / translated_path.relative_to(out_dir)
+        manifest_path = final_dir / package.manifest.relative_to(out_dir)
+        zip_path = final_dir / package.zip_path.relative_to(out_dir)
+        # The package builder uses stable public names rather than temporary exporter names.
+        manifest_data = json.loads(manifest_path.read_text(encoding="utf-8"))
+        layout_record = next(item for item in manifest_data["artifacts"] if item["role"] == "layout_pdf")
+        fixed_pdf_path = manifest_path.parent / layout_record["path"]
+        notices = [f"{len(fallback_events)}次调用失败，已使用兜底解析"] if fallback_events else []
         stage = f"完成（{'；'.join(notices)}）" if notices else "完成"
         _finish_document_success_resilient(
             task_id, version_id, stage=stage,
             version_values={
                 "parser_version": f"{ir.parser_name}:{ir.parser_version}",
                 "ir_path": str(ir_path), "translated_ir_path": str(translated_path),
-                "pdf_path": pdf_path, "output_path": "", "stats": stats,
+                "pdf_path": str(fixed_pdf_path), "output_path": str(zip_path),
+                "package_manifest_path": str(manifest_path), "stats": stats,
             },
             result={
                 "document_id": document_id, "version_id": version_id,
-                "report_path": str(out_dir / "quality-report.json"),
+                "output_path": str(zip_path),
+                "package_manifest_path": str(manifest_path),
+                "report_path": str(manifest_path.parent / "quality-report.json"),
                 "fallback_events": public_fallback_events,
             },
         )
@@ -465,7 +566,7 @@ async def run_document_task_async(task_id: str) -> None:
             task_id, version_id, status="cancelled", stage="已停止"
         )
     except Exception as err:
-        if out_dir is not None:
+        if out_dir is not None and suffix == ".docx":
             shutil.rmtree(out_dir, ignore_errors=True)
         logging.getLogger("uvicorn.error").warning(
             "文档翻译任务失败 task_id=%s type=%s", task_id, type(err).__name__
@@ -714,3 +815,18 @@ def _parse_fingerprint(cfg: dict) -> str:
     }
     safe["pipeline_version"] = FOUR_MODEL_PIPELINE_VERSION
     return hashlib.sha256(json.dumps(safe, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+
+
+def _public_model_versions(cfg: dict) -> dict[str, str]:
+    profiles = cfg.get("model_profiles") if isinstance(cfg.get("model_profiles"), dict) else {}
+    roles = (
+        "mineru_api", "unlimited_ocr", "paddle_ocr_vl", "vision_review_model",
+        "translation_model", "engineering_context_model", "text_review_model",
+    )
+    result = {}
+    for role in roles:
+        profile = profiles.get(role) if isinstance(profiles.get(role), dict) else {}
+        model = str(profile.get("model") or profile.get("backend") or profile.get("engine") or "").strip()
+        if model:
+            result[role] = model[:160]
+    return result
