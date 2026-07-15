@@ -690,3 +690,71 @@ def test_render_publish_first_rename_failure_preserves_old_render_set(tmp_path: 
     with pytest.raises(OSError): qa.run(output_dir)
     assert {path.name for path in old.iterdir()} == {"old.marker"}
     assert not list(output_dir.glob(".render-check-*"))
+
+
+def _qa_concurrency_fixture(tmp_path: Path, monkeypatch):
+    output = tmp_path / "out"; output.mkdir()
+    spec = translate.SampleSpec("one", tmp_path / "source.xlsx", "out.xlsx", "quality.json", "xlsx")
+    _xlsx(spec.source); shutil.copy2(spec.source, output / spec.output_name)
+    (output / spec.report_name).write_text(json.dumps(_good_report("xlsx")))
+    monkeypatch.setattr(qa, "SAMPLE_SPECS", (spec,)); monkeypatch.setattr(qa.shutil, "which", lambda _: "/bin/true")
+    def render(_source, destination, _binary):
+        page = destination / "sheet-001" / "page-001.png"; page.parent.mkdir(parents=True); page.write_bytes(b"png")
+        return {"status": "PASS", "sheet_count": 1, "sheets": [{"index": 1, "name": "SheetA", "pages": 1}], "pages": 1}
+    monkeypatch.setattr(qa, "render_xlsx_sheets", render)
+    return output
+
+
+def test_concurrent_qa_runs_finish_with_matching_manifest_and_root_report(tmp_path: Path, monkeypatch):
+    output = _qa_concurrency_fixture(tmp_path, monkeypatch)
+    results = []
+    threads = [threading.Thread(target=lambda: results.append(qa.run(output))) for _ in range(2)]
+    for thread in threads: thread.start()
+    for thread in threads: thread.join(timeout=10)
+    assert len(results) == 2
+    manifest = json.loads((output / "render-check" / "manifest.json").read_text())
+    report = json.loads((output / "golden-qa-report.json").read_text())
+    assert manifest["run_id"] == report["render_run"]["run_id"]
+    assert manifest["qa_report"] == report
+
+
+def test_translation_publish_waits_for_qa_artifact_lock_and_cannot_mix_inputs(tmp_path: Path, monkeypatch):
+    output = _qa_concurrency_fixture(tmp_path, monkeypatch)
+    entered, release, published = threading.Event(), threading.Event(), threading.Event()
+    original = qa.render_xlsx_sheets
+    def slow_render(*args):
+        entered.set(); release.wait(timeout=5); return original(*args)
+    monkeypatch.setattr(qa, "render_xlsx_sheets", slow_render)
+    qa_thread = threading.Thread(target=lambda: qa.run(output)); qa_thread.start(); assert entered.wait(timeout=2)
+    staging = tmp_path / "translation-stage"; staging.mkdir(); (staging / "new-complete.marker").write_text("new")
+    def publisher():
+        with translate.artifact_lock(output): translate.publish_directory(staging, output)
+        published.set()
+    publish_thread = threading.Thread(target=publisher); publish_thread.start(); time.sleep(0.05)
+    assert not published.is_set() and staging.is_dir()
+    release.set(); qa_thread.join(timeout=10); publish_thread.join(timeout=10)
+    assert published.is_set() and {path.name for path in output.iterdir()} == {"new-complete.marker"}
+
+
+def test_canonical_manifest_repairs_root_report_after_commit_gap(tmp_path: Path, monkeypatch):
+    output = _qa_concurrency_fixture(tmp_path, monkeypatch)
+    real_atomic = qa._atomic_json; fail_root = {"enabled": True}
+    def crash_gap(path, payload):
+        if fail_root["enabled"] and path == output / "golden-qa-report.json": raise OSError("crash gap")
+        return real_atomic(path, payload)
+    monkeypatch.setattr(qa, "_atomic_json", crash_gap)
+    with pytest.raises(OSError): qa.run(output)
+    manifest = json.loads((output / "render-check" / "manifest.json").read_text())
+    fail_root["enabled"] = False; monkeypatch.setattr(qa.shutil, "which", lambda _: None)
+    with pytest.raises(RuntimeError): qa.run(output)
+    repaired = json.loads((output / "golden-qa-report.json").read_text())
+    assert repaired == manifest["qa_report"]
+    assert repaired["render_run"]["run_id"] == manifest["run_id"]
+
+
+def test_artifact_lock_refuses_symlink(tmp_path: Path):
+    output = tmp_path / "out"; victim = tmp_path / "victim"; victim.write_text("safe")
+    (tmp_path / ".out.artifact.lock").symlink_to(victim)
+    with pytest.raises(OSError):
+        with translate.artifact_lock(output): pass
+    assert victim.read_text() == "safe"

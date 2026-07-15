@@ -417,6 +417,22 @@ def _publication_lock(final: Path):
         finally: os.close(descriptor)
 
 
+@contextmanager
+def artifact_lock(output_dir: Path):
+    """Stable suite-wide lock stored beside, never inside, the replaceable tree."""
+    lock_path = output_dir.parent / f".{output_dir.name}.artifact.lock"
+    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+    descriptor = os.open(lock_path, flags, 0o600)
+    try:
+        if not stat.S_ISREG(os.fstat(descriptor).st_mode): raise RuntimeError("产物总锁类型不安全")
+        os.fchmod(descriptor, 0o600)
+        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        yield
+    finally:
+        try: fcntl.flock(descriptor, fcntl.LOCK_UN)
+        finally: os.close(descriptor)
+
+
 def _validate_and_sync_tree(root: Path, parent: Path) -> None:
     root_stat = os.lstat(root)
     if not stat.S_ISDIR(root_stat.st_mode) or root_stat.st_dev != os.lstat(parent).st_dev:
@@ -520,7 +536,7 @@ def _validate_translation_result(spec: SampleSpec, result: object) -> None:
 
 async def run(output_dir: Path = DEFAULT_OUTPUT_DIR) -> list[Path]:
     if output_dir.parent.exists():
-        recover_directory_publication(output_dir)
+        with artifact_lock(output_dir): recover_directory_publication(output_dir)
     result = preflight(output_dir)
     output_dir.parent.mkdir(parents=True, exist_ok=True)
     staging = Path(tempfile.mkdtemp(prefix=f".{output_dir.name}.batch-", dir=output_dir.parent))
@@ -542,7 +558,7 @@ async def run(output_dir: Path = DEFAULT_OUTPUT_DIR) -> list[Path]:
         finally:
             excel_module.llm = previous_llm
             await secure_llm.close()
-        publish_directory(staging, output_dir)
+        with artifact_lock(output_dir): publish_directory(staging, output_dir)
     finally:
         if staging.exists():
             _remove_tree(staging)

@@ -29,7 +29,8 @@ from core.ooxml_docx import scan_docx
 from core.ooxml_docx import _paragraph_segments
 from core.ooxml_excel import scan_workbook, workbook_snapshot
 from scripts.translate_engineering_samples import (
-    DEFAULT_OUTPUT_DIR, SAMPLE_SPECS, publish_directory, recover_directory_publication,
+    DEFAULT_OUTPUT_DIR, SAMPLE_SPECS, artifact_lock, publish_directory,
+    recover_directory_publication,
 )
 from scripts.engineering_sample_quality import validate_quality_report
 
@@ -393,15 +394,41 @@ def _atomic_json(path: Path, payload: dict[str, Any]) -> None:
             pass
 
 
-def run(output_dir: Path, soffice: str = "soffice") -> dict[str, Any]:
+def _repair_root_report_from_canonical(output_dir: Path) -> None:
+    manifest_path = output_dir / "render-check" / "manifest.json"
+    root_path = output_dir / "golden-qa-report.json"
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        canonical = manifest["qa_report"]
+        if not isinstance(canonical, dict) or canonical.get("render_run", {}).get("run_id") != manifest.get("run_id"):
+            return
+    except (OSError, json.JSONDecodeError, KeyError, TypeError):
+        return
+    try: current = json.loads(root_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError): current = {}
+    current_run = current.get("render_run", {})
+    if current_run.get("canonical_current") is False and current_run.get("canonical_run_id") == manifest["run_id"]:
+        return
+    if current_run.get("run_id") != manifest["run_id"]:
+        _atomic_json(root_path, canonical)
+
+
+def _run_locked(output_dir: Path, soffice: str = "soffice") -> dict[str, Any]:
     render_root = output_dir / "render-check"
     if output_dir.exists():
         recover_directory_publication(render_root)
+        _repair_root_report_from_canonical(output_dir)
     binary = shutil.which(soffice)
     if not binary:
         raise RuntimeError("LibreOffice/soffice 不可用")
     render_stage = Path(tempfile.mkdtemp(prefix=".render-check-", dir=output_dir))
     try:
+        try:
+            previous_canonical_run_id = json.loads(
+                (render_root / "manifest.json").read_text(encoding="utf-8")
+            ).get("run_id")
+        except (OSError, json.JSONDecodeError, AttributeError):
+            previous_canonical_run_id = None
         run_id = uuid.uuid4().hex
         records = []
         render_complete = True
@@ -453,21 +480,8 @@ def run(output_dir: Path, soffice: str = "soffice") -> dict[str, Any]:
                 "translation_quality": quality, "render": render,
                 "digests": {"source_sha256": _sha256(spec.source), "output_sha256": _sha256(output)},
             })
-        canonical_current = False
-        if render_complete:
-            manifest = {
-                "status": "PASS",
-                "run_id": run_id,
-                "canonical_current": True,
-                "samples": [
-                    {"label": item["label"], "render": item["render"], "digests": item["digests"]}
-                    for item in records
-                ],
-            }
-            _atomic_json(render_stage / "manifest.json", manifest)
-            rendered_pngs = len(list(render_stage.rglob("*.png")))
-            publish_directory(render_stage, render_root)
-            canonical_current = True
+        canonical_current = render_complete
+        if render_complete: rendered_pngs = len(list(render_stage.rglob("*.png")))
         manual_review = {
             "status": "WARN",
             "message": (
@@ -479,7 +493,10 @@ def run(output_dir: Path, soffice: str = "soffice") -> dict[str, Any]:
         report = {
             "status": _aggregate((*records, manual_review)),
             "manual_visual_review": manual_review,
-            "render_run": {"run_id": run_id, "canonical_current": canonical_current},
+            "render_run": {
+                "run_id": run_id, "canonical_current": canonical_current,
+                "canonical_run_id": run_id if canonical_current else previous_canonical_run_id,
+            },
             "samples": records,
             "counts": {
                 "samples": len(records),
@@ -489,11 +506,28 @@ def run(output_dir: Path, soffice: str = "soffice") -> dict[str, Any]:
                 "rendered_pngs": rendered_pngs,
             },
         }
+        if render_complete:
+            manifest = {
+                "status": "PASS", "run_id": run_id, "canonical_current": True,
+                "samples": [
+                    {"label": item["label"], "render": item["render"], "digests": item["digests"]}
+                    for item in records
+                ],
+                "qa_report": report,
+            }
+            _atomic_json(render_stage / "manifest.json", manifest)
+            publish_directory(render_stage, render_root)
         _atomic_json(output_dir / "golden-qa-report.json", report)
         return report
     finally:
         if render_stage.exists():
             shutil.rmtree(render_stage)
+
+
+def run(output_dir: Path, soffice: str = "soffice") -> dict[str, Any]:
+    if not output_dir.parent.exists(): raise RuntimeError("输出父目录不存在")
+    with artifact_lock(output_dir):
+        return _run_locked(output_dir, soffice)
 
 
 def main(argv: list[str] | None = None) -> int:
