@@ -133,10 +133,158 @@
   }
   if (typeof document === "undefined") return;
 
-  const file = document.getElementById("library-file"), upload = document.getElementById("library-upload");
-  const drop = document.getElementById("library-drop"), msg = document.getElementById("library-message");
+  const root = document.getElementById("document-library-app");
+  if (!root) return;
+
+  const file = document.getElementById("library-file");
+  const upload = document.getElementById("library-upload");
+  const drop = document.getElementById("library-drop");
+  const msg = document.getElementById("library-message");
   const list = document.getElementById("document-list");
-  const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+  const taskbar = document.getElementById("document-taskbar");
+  const taskFilename = document.getElementById("document-task-filename");
+  const taskStage = document.getElementById("document-task-stage");
+  const taskPercent = document.getElementById("document-task-percent");
+  const taskMeter = document.getElementById("document-task-meter");
+  const taskMeterBar = document.getElementById("document-task-meter-bar");
+  const taskCount = document.getElementById("document-task-count");
+  const taskWarning = document.getElementById("document-task-warning");
+  const taskLive = document.getElementById("document-task-live");
+  const taskStageItems = Array.from(document.querySelectorAll("[data-stage-index]"));
+  const userKey = document.body.dataset.userKey || "anonymous";
+  const storage = (() => {
+    try { return window.localStorage; }
+    catch (_) { return {getItem: () => null, setItem: () => {}, removeItem: () => {}}; }
+  })();
+  const registry = new ActiveTaskRegistry(
+    storage,
+    `jcec:document-library:active-tasks:${userKey}`,
+    20,
+  );
+  const tasks = new Map();
+  const stageHistory = new Map();
+  const backoffs = new Map();
+  const pollTimers = new Map();
+  const inFlight = new Set();
+  const connectionLost = new Set();
+  let documentsById = new Map();
+  let transientTerminal = null;
+  let liveKey = "";
+  const esc = value => String(value ?? "").replace(
+    /[&<>"']/g,
+    character => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[character]),
+  );
+
+  function statusLabel(status) {
+    return {
+      queued: "排队中",
+      running: "翻译中",
+      done: "已完成",
+      error: "翻译未完成",
+      cancelled: "已停止",
+    }[status] || "尚未翻译";
+  }
+
+  function viewFor(task) {
+    const view = DocumentProgressModel.view(task, stageHistory.get(task.id) || 0);
+    stageHistory.set(task.id, view.stageIndex);
+    return view;
+  }
+
+  function activeTasks() {
+    return Array.from(tasks.values()).filter(task => ACTIVE_STATES.has(task.status));
+  }
+
+  function renderTaskbar() {
+    const active = activeTasks();
+    const primary = DocumentProgressModel.selectPrimary(active);
+    const terminalVisible = transientTerminal && (
+      transientTerminal.expiresAt === null || transientTerminal.expiresAt > Date.now()
+    );
+    const display = primary || (terminalVisible ? transientTerminal.task : null);
+    if (!display) {
+      taskbar.hidden = true;
+      return;
+    }
+    const view = viewFor(display);
+    const reconnecting = connectionLost.has(display.id);
+    const detail = reconnecting
+      ? "连接中断，正在重试"
+      : (display.status === "error" ? (display.error || "翻译未完成")
+        : (display.status === "cancelled" ? "已停止" : view.detail));
+    taskbar.hidden = false;
+    taskbar.classList.toggle("is-error", display.status === "error");
+    taskFilename.textContent = display._filename || "文档翻译任务";
+    taskStage.textContent = detail;
+    taskPercent.textContent = view.determinate && !reconnecting ? `${view.percent}%` : "";
+    taskMeter.classList.toggle("indeterminate", !view.determinate && !reconnecting);
+    taskMeterBar.style.width = view.determinate ? `${view.percent}%` : "35%";
+    if (view.determinate) {
+      taskMeter.setAttribute("aria-valuenow", String(view.percent));
+      taskMeter.setAttribute("aria-valuetext", `${view.stageLabel} ${view.percent}%`);
+    } else {
+      taskMeter.removeAttribute("aria-valuenow");
+      taskMeter.setAttribute("aria-valuetext", detail);
+    }
+    taskStageItems.forEach((item, index) => {
+      item.classList.toggle("done", index < view.stageIndex || display.status === "done");
+      item.classList.toggle("current", index === view.stageIndex && display.status !== "done");
+    });
+    taskCount.hidden = active.length < 2;
+    taskCount.textContent = `${active.length} 个任务进行中`;
+    const warning = DocumentProgressModel.fallbackText(display.result?.fallback_events);
+    taskWarning.hidden = !warning;
+    taskWarning.textContent = warning;
+    const nextLiveKey = `${display.id}:${display.status}:${view.stageIndex}:${reconnecting}:${detail}`;
+    if (nextLiveKey !== liveKey) {
+      taskLive.textContent = `${taskFilename.textContent}，${detail}`;
+      liveKey = nextLiveKey;
+    }
+  }
+
+  function taskForDocument(documentId) {
+    const rank = {running: 0, queued: 1, error: 2, cancelled: 3};
+    return Array.from(tasks.values())
+      .filter(task => task.document_id === documentId && task.status !== "done")
+      .sort((left, right) => {
+        const statusOrder = (rank[left.status] ?? 4) - (rank[right.status] ?? 4);
+        if (statusOrder) return statusOrder;
+        return Date.parse(right.created_at || 0) - Date.parse(left.created_at || 0);
+      })[0] || null;
+  }
+
+  function renderDocumentActivity(task) {
+    if (!task || task.status === "done") return "";
+    const view = viewFor(task);
+    const reconnecting = connectionLost.has(task.id);
+    const failed = task.status === "error" || task.status === "cancelled";
+    const label = reconnecting
+      ? "连接中断，正在重试"
+      : (task.status === "error" ? (task.error || "翻译未完成")
+        : (task.status === "cancelled" ? "已停止" : view.detail));
+    const warning = DocumentProgressModel.fallbackText(task.result?.fallback_events);
+    const progressText = view.determinate ? `${view.countText} · ${view.percent}%` : "";
+    const meter = view.determinate
+      ? `<div class="doc-progress-meter"><span style="width:${view.percent}%"></span></div>`
+      : `<div class="doc-progress-meter"><span style="width:35%"></span></div>`;
+    const detail = failed
+      ? `<details><summary>查看详情</summary><p>${esc(label)} · 任务 ${esc(task.id)}</p></details>`
+      : "";
+    return `<div class="doc-progress ${failed ? "error" : ""}">
+      <div class="doc-progress-head"><span>${esc(failed ? statusLabel(task.status) : label)}</span><span>${esc(progressText)}</span></div>
+      ${meter}
+      ${warning ? `<p class="doc-progress-note">${esc(warning)}</p>` : ""}
+      ${reconnecting ? '<p class="doc-progress-note">保留最后一次进度，连接恢复后自动继续。</p>' : ""}
+      ${detail}
+    </div>`;
+  }
+
+  function renderDocumentActivities() {
+    list.querySelectorAll("[data-document-activity]").forEach(slot => {
+      slot.innerHTML = renderDocumentActivity(taskForDocument(slot.dataset.documentActivity));
+    });
+  }
+
   file.onchange = () => {
     upload.disabled = !file.files[0];
     drop.classList.toggle("has-file", !!file.files[0]);
@@ -156,20 +304,173 @@
   async function createVersion(id, force=false) {
     const r = await fetch(`/api/documents/${id}/translations?force=${force}`, {method:"POST"});
     const out = await r.json(); if (!r.ok) throw new Error(out.detail || r.status);
-    if (out.reused && out.version.status === "done") location.href = `/documents/${id}/read/${out.version.id}`;
-    else if (out.task_id) poll(out.task_id, id);
+    if (out.reused && out.version.status === "done") {
+      location.href = `/documents/${id}/read/${out.version.id}`;
+      return;
+    }
+    if (out.task_id) {
+      const documentRow = documentsById.get(id);
+      trackCreatedTask({
+        task_id: out.task_id,
+        document_id: id,
+        version_id: out.version.id,
+        filename: documentRow?.filename || "文档翻译任务",
+        created_at: new Date().toISOString(),
+      });
+    } else if (out.reused) {
+      msg.className = "msg";
+      msg.textContent = "该翻译任务正在进行，状态会在文档卡片中更新。";
+    }
     await load();
   }
-  async function poll(taskId, docId) {
-    msg.className = "msg"; msg.textContent = "翻译任务已开始…";
-    for (;;) {
-      await new Promise(r => setTimeout(r, 1500));
-      const r = await fetch(`/api/tasks/${taskId}`), t = await r.json();
-      msg.textContent = `${t.stage} ${t.total ? `${t.done}/${t.total}` : ""}`;
-      if (t.status === "done") { msg.className="msg ok"; await load(); return; }
-      if (["error","cancelled"].includes(t.status)) { msg.className="msg err"; msg.textContent=t.error || t.stage; return; }
+
+  function recordFor(taskId) {
+    return registry.list().find(item => item.task_id === taskId) || null;
+  }
+
+  function schedulePoll(taskId, delay) {
+    clearTimeout(pollTimers.get(taskId));
+    pollTimers.set(taskId, setTimeout(() => pollTask(taskId), delay));
+  }
+
+  function stopTracking(taskId) {
+    clearTimeout(pollTimers.get(taskId));
+    pollTimers.delete(taskId);
+    backoffs.delete(taskId);
+    connectionLost.delete(taskId);
+    registry.remove(taskId);
+  }
+
+  async function pollTask(taskId) {
+    const record = recordFor(taskId);
+    if (!record || inFlight.has(taskId)) return;
+    inFlight.add(taskId);
+    const backoff = backoffs.get(taskId) || new PollBackoff();
+    backoffs.set(taskId, backoff);
+    try {
+      const response = await fetch(`/api/tasks/${encodeURIComponent(taskId)}`);
+      if (response.status === 401 || response.status === 403) {
+        location.href = "/login";
+        return;
+      }
+      if (response.status === 404) {
+        stopTracking(taskId);
+        tasks.delete(taskId);
+        renderTaskbar();
+        renderDocumentActivities();
+        return;
+      }
+      const task = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(task.detail || response.status);
+      if (task.kind !== "document_translation") {
+        stopTracking(taskId);
+        tasks.delete(taskId);
+        renderTaskbar();
+        renderDocumentActivities();
+        return;
+      }
+      task._filename = record.filename;
+      connectionLost.delete(taskId);
+      tasks.set(taskId, task);
+      renderTaskbar();
+      renderDocumentActivities();
+      if (["done", "error", "cancelled"].includes(task.status)) {
+        stopTracking(taskId);
+        await load();
+        if (task.status === "done") {
+          tasks.delete(taskId);
+          if (!activeTasks().length) {
+            transientTerminal = {task: task, expiresAt: Date.now() + 3000};
+            renderTaskbar();
+            setTimeout(() => {
+              if (transientTerminal?.task.id === task.id) transientTerminal = null;
+              renderTaskbar();
+            }, 3000);
+          }
+        } else {
+          transientTerminal = {task: task, expiresAt: null};
+          renderTaskbar();
+          renderDocumentActivities();
+        }
+        return;
+      }
+      schedulePoll(taskId, backoff.success(document.hidden));
+    } catch (_) {
+      connectionLost.add(taskId);
+      renderTaskbar();
+      renderDocumentActivities();
+      schedulePoll(taskId, backoff.failure());
+    } finally {
+      inFlight.delete(taskId);
     }
   }
+
+  function trackCreatedTask(record) {
+    transientTerminal = null;
+    tasks.forEach((task, taskId) => {
+      if (task.document_id !== record.document_id || ACTIVE_STATES.has(task.status)) return;
+      tasks.delete(taskId);
+      stageHistory.delete(taskId);
+    });
+    registry.upsert(record);
+    tasks.set(record.task_id, {
+      id: record.task_id,
+      kind: "document_translation",
+      status: "queued",
+      stage: "排队中…",
+      done: 0,
+      total: 0,
+      result: {},
+      document_id: record.document_id,
+      version_id: record.version_id,
+      created_at: record.created_at,
+      _filename: record.filename,
+    });
+    msg.className = "msg";
+    msg.textContent = "翻译任务已开始。";
+    renderTaskbar();
+    renderDocumentActivities();
+    void pollTask(record.task_id);
+  }
+
+  async function mapLimit(values, limit, operation) {
+    let cursor = 0;
+    async function workerLoop() {
+      while (cursor < values.length) {
+        const index = cursor;
+        cursor += 1;
+        await operation(values[index]);
+      }
+    }
+    await Promise.all(Array.from(
+      {length: Math.min(limit, values.length)},
+      () => workerLoop(),
+    ));
+  }
+
+  async function restoreActiveTasks() {
+    const records = registry.list();
+    records.forEach(record => {
+      if (tasks.has(record.task_id)) return;
+      tasks.set(record.task_id, {
+        id: record.task_id,
+        kind: "document_translation",
+        status: "queued",
+        stage: "正在恢复任务状态…",
+        done: 0,
+        total: 0,
+        result: {},
+        document_id: record.document_id,
+        version_id: record.version_id,
+        created_at: record.created_at,
+        _filename: record.filename,
+      });
+    });
+    renderTaskbar();
+    renderDocumentActivities();
+    await mapLimit(records, 4, record => pollTask(record.task_id));
+  }
+
   async function shareDocument(id) {
     const username=prompt("输入要分享的LDAP用户名："); if(!username) return;
     const data=new FormData(); data.append("username",username.trim());
@@ -182,19 +483,23 @@
     if(!r.ok) throw new Error(out.detail||r.status); msg.className="msg ok"; msg.textContent="已移入回收站。"; await load();
   }
   async function load() {
-    const r = await fetch("/api/documents"), data = await r.json();
+    const r = await fetch("/api/documents");
+    const data = await r.json().catch(() => ({}));
     if (!r.ok) { list.innerHTML = `<div class="empty">${esc(data.detail || r.status)}</div>`; return; }
-    if (!data.documents.length) { list.innerHTML = '<div class="empty">还没有文档，先上传一份PDF。</div>'; return; }
-    list.innerHTML = data.documents.map(d => {
+    const documents = Array.isArray(data.documents) ? data.documents : [];
+    documentsById = new Map(documents.map(documentRow => [documentRow.id, documentRow]));
+    if (!documents.length) { list.innerHTML = '<div class="empty">还没有文档，先上传一份PDF。</div>'; return; }
+    list.innerHTML = documents.map(d => {
       const v=d.latest_version, done=v?.status === "done";
       const fallbackCount=Number(v?.stats?.fallback_count||0);
       const quality=v?.stats?.quality_level||"";
       const exports=v?.package_ready?`<div class="result-links"><a href="/api/documents/${d.id}/exports/${v.id}/layout-pdf">固定版PDF</a><a href="/api/documents/${d.id}/exports/${v.id}/reader-pdf">阅读版PDF</a><a href="/api/documents/${d.id}/exports/${v.id}/word">Word</a><a href="/api/documents/${d.id}/exports/${v.id}/images">图片</a><a href="/api/documents/${d.id}/exports/${v.id}/quality-html">质量报告</a><a href="/api/documents/${d.id}/exports/${v.id}/package">完整结果包</a></div>`:"";
       return `<article class="doc-card"><div class="doc-icon">PDF</div><div class="doc-main"><h3>${esc(d.filename)}</h3>
         <p>${esc(d.owner)} · ${new Date(d.created_at).toLocaleString()}</p>
-        <span class="version-state ${esc(v?.status || "none")}">${esc(v?.status || "尚未翻译")}</span>
+        <span class="version-state ${esc(v?.status || "none")}">${esc(v?.status === "error" ? (v.error || "翻译未完成") : statusLabel(v?.status))}</span>
         ${quality?`<span class="quality-level">质量：${esc(quality)}</span>`:""}${v?.package_ready?`<span class="package-ready">完整结果包已核验</span>`:""}
-        ${fallbackCount?`<span class="fallback-notice">${fallbackCount} 次模型调用失败，已使用兜底解析</span>`:""}${exports}</div>
+        ${fallbackCount?`<span class="fallback-notice">${fallbackCount} 次模型调用失败，已使用兜底解析</span>`:""}${exports}
+        <div class="document-activity" data-document-activity="${esc(d.id)}">${renderDocumentActivity(taskForDocument(d.id))}</div></div>
         <div class="doc-actions">${done ? `<a class="btn compact" href="/documents/${d.id}/read/${v.id}">阅读</a>` : ""}
         <button class="btn ghost compact translate" data-id="${d.id}">${v ? "重新翻译" : "开始翻译"}</button>
         ${d.can_manage?`<button class="btn ghost compact share" data-id="${d.id}">分享</button><button class="btn ghost compact remove" data-id="${d.id}">删除</button>`:""}</div></article>`;
@@ -203,5 +508,18 @@
     list.querySelectorAll(".share").forEach(b => b.onclick = () => shareDocument(b.dataset.id).catch(e=>{msg.className="msg err";msg.textContent=e.message;}));
     list.querySelectorAll(".remove").forEach(b => b.onclick = () => deleteDocument(b.dataset.id).catch(e=>{msg.className="msg err";msg.textContent=e.message;}));
   }
-  document.getElementById("library-refresh").onclick = load; load();
+  document.getElementById("library-refresh").onclick = async () => {
+    await load();
+    await restoreActiveTasks();
+  };
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) registry.list().forEach(record => schedulePoll(record.task_id, 0));
+  });
+  window.addEventListener("beforeunload", () => {
+    pollTimers.forEach(timer => clearTimeout(timer));
+  });
+  (async function bootstrap() {
+    await load();
+    await restoreActiveTasks();
+  })();
 })();

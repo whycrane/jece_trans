@@ -114,3 +114,20 @@ def test_library_exposes_accessible_progress_surface():
     assert ".document-taskbar" in styles
     assert ".document-task-meter.indeterminate" in styles
     assert "prefers-reduced-motion" in styles
+
+
+def test_library_script_tracks_restores_and_renders_document_tasks():
+    script = (ROOT / "web/static/library.js").read_text(encoding="utf-8")
+
+    for token in (
+        "jcec:document-library:active-tasks:",
+        "restoreActiveTasks",
+        "pollTask",
+        "renderTaskbar",
+        "renderDocumentActivity",
+        "visibilitychange",
+        "document-task-meter",
+        "fallback_events",
+    ):
+        assert token in script
+    assert "queue_position" not in script
