@@ -225,6 +225,106 @@ def _zh_doc(src, blocks, translations) -> "fitz.Document":
     return pdf
 
 
+def export_ir_layout_pdf(ir, source: Path, dst: Path) -> tuple[Path, list[str]]:
+    """Render translated IR in source positions while marking every shortened block.
+
+    This is the shared fixed-layout implementation for the evidence pipeline.  The
+    legacy renderer above deliberately reuses the same redaction and textbox
+    primitives so the two paths cannot silently develop different clipping rules.
+    """
+    pdf = fitz.open(source)
+    renderable: list[tuple[object, fitz.Rect, str]] = []
+    shortened: list[str] = []
+    try:
+        for block in ir.blocks:
+            if block.page < 0 or block.page >= pdf.page_count:
+                continue
+            text = _ir_translation_text(block)
+            if not text or block.type in {"figure", "chart", "drawing"}:
+                continue
+            page = pdf[block.page]
+            rect = _ir_block_rect(page, block)
+            if rect is None:
+                continue
+            renderable.append((block, rect, text))
+            page.add_redact_annot(rect)
+        for page in pdf:
+            page.apply_redactions(
+                images=fitz.PDF_REDACT_IMAGE_NONE,
+                graphics=fitz.PDF_REDACT_LINE_ART_NONE,
+            )
+        for block, rect, text in renderable:
+            page = pdf[block.page]
+            candidate = _estimate_clip(text, rect.width, rect.height, _MIN_FONT)
+            if candidate != text:
+                shortened.append(block.id)
+                visible = _estimate_clip(text + " ↗", rect.width, rect.height, _MIN_FONT)
+                _fit_textbox(page, rect, visible, 10, (0, 0, 0), rect.y1)
+            else:
+                _fit_textbox(page, rect, text, 10, (0, 0, 0), rect.y1)
+        for page_no in sorted({b.page for b, _, _ in renderable if b.id in shortened}):
+            page = pdf[page_no]
+            marker = "↗ 完整译文见阅读版"
+            box = fitz.Rect(4, max(4, page.rect.y1 - 16), page.rect.x1 - 4, page.rect.y1 - 2)
+            page.draw_rect(box, color=(0.75, 0.45, 0), fill=(1, 0.97, 0.88), width=0.4, overlay=True)
+            page.insert_textbox(
+                box, marker, fontname="china-s", fontsize=6.5,
+                color=(0.55, 0.25, 0), align=0, overlay=True,
+            )
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        pdf.save(dst, garbage=3, deflate=True)
+    finally:
+        pdf.close()
+    return dst, shortened
+
+
+def _ir_translation_text(block) -> str:
+    if block.type == "table":
+        rows = block.structured_content.get("translated_rows") or []
+        return "\n".join(" | ".join(str(cell) for cell in row) for row in rows)
+    if block.type == "list":
+        items = block.structured_content.get("translated_items") or []
+        return "\n".join(f"• {item}" for item in items)
+    value = block.translation
+    return str(value).strip() if value is not None else ""
+
+
+def _ir_block_rect(page, block) -> fitz.Rect | None:
+    if not block.bbox or len(block.bbox) < 4:
+        return None
+    raw = fitz.Rect(block.bbox[:4])
+    normalized = fitz.Rect(
+        raw.x0 / 1000 * page.rect.width,
+        raw.y0 / 1000 * page.rect.height,
+        raw.x1 / 1000 * page.rect.width,
+        raw.y1 / 1000 * page.rect.height,
+    )
+    # MinerU stores 0..1000 coordinates.  Native fallbacks store PDF points.
+    # Exact source-text geometry resolves ambiguous small MinerU boxes.
+    searches = page.search_for(block.source_content[:120]) if block.source_content else []
+    if searches:
+        target = searches[0]
+        raw_score = _rect_iou(raw, target)
+        norm_score = _rect_iou(normalized, target)
+        rect = normalized if norm_score > raw_score else raw
+    elif raw.x1 > page.rect.width + 1 or raw.y1 > page.rect.height + 1:
+        rect = normalized
+    elif block.source in {"mineru", "unlimited_ocr"}:
+        rect = normalized
+    else:
+        rect = raw
+    rect &= page.rect
+    return rect if rect.width >= 2 and rect.height >= 2 else None
+
+
+def _rect_iou(left: fitz.Rect, right: fitz.Rect) -> float:
+    intersection = left & right
+    if intersection.is_empty:
+        return 0.0
+    union = left.get_area() + right.get_area() - intersection.get_area()
+    return intersection.get_area() / union if union > 0 else 0.0
+
+
 def _avail_bottom(bbox, siblings, page_bottom: float) -> float:
     """该块中文可向下延伸到的 y：碰到下方「水平重叠」的邻块就止住，从机制上杜绝重叠/重影。"""
     x0, y0, x1, y1 = bbox

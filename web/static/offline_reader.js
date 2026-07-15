@@ -1,0 +1,102 @@
+(() => {
+  "use strict";
+  const data = window.__DOCUMENT__ || {blocks: []};
+  const root = document.querySelector("#document");
+  const language = document.querySelector("#language-mode");
+  const imageMode = document.querySelector("#image-mode");
+  const search = document.querySelector("#search");
+  const riskOnly = document.querySelector("#risk-only");
+  const count = document.querySelector("#count");
+
+  const sourceText = block => String(block.source_content || "");
+  const translatedText = block => {
+    if (block.type === "table") return (block.structured_content.translated_rows || []).flat().join(" ");
+    if (block.type === "list") return (block.structured_content.translated_items || []).join(" ");
+    return String(block.translation || "");
+  };
+  const risky = block => (block.warnings || []).length > 0 || ["low", "failed"].includes(block.confidence_level);
+
+  function textNode(tag, className, value) {
+    const element = document.createElement(tag);
+    element.className = className;
+    element.textContent = value;
+    return element;
+  }
+
+  function renderTable(block, article) {
+    const rows = language.value === "en"
+      ? (block.structured_content.rows || [])
+      : (block.structured_content.translated_rows || block.structured_content.rows || []);
+    const table = document.createElement("table");
+    rows.forEach(row => {
+      const tr = document.createElement("tr");
+      row.forEach(cell => tr.append(textNode("td", "", String(cell))));
+      table.append(tr);
+    });
+    article.append(table);
+  }
+
+  function renderVisual(block, article) {
+    const figure = document.createElement("figure");
+    const asset = String(block.asset_ref || "");
+    if (asset && imageMode.value !== "labels") {
+      const img = document.createElement("img");
+      const translated = block.structured_content.translated_asset_ref;
+      img.src = "assets/" + (imageMode.value === "translated" && translated ? translated : asset);
+      img.alt = sourceText(block) || block.type;
+      figure.append(img);
+    }
+    const originals = block.structured_content.labels || [];
+    const translations = block.structured_content.translated_labels || [];
+    if (imageMode.value === "labels" && originals.length) {
+      const table = document.createElement("table");
+      const heading = document.createElement("tr");
+      heading.append(textNode("th", "", "原文标注"), textNode("th", "", "中文"));
+      table.append(heading);
+      originals.forEach((raw, index) => {
+        const row = document.createElement("tr");
+        row.append(
+          textNode("td", "", String(raw.text || raw)),
+          textNode("td", "", String(translations[index] || raw.text || raw))
+        );
+        table.append(row);
+      });
+      figure.append(table);
+    }
+    article.append(figure);
+  }
+
+  function render() {
+    const query = search.value.trim().toLocaleLowerCase();
+    root.replaceChildren();
+    let visible = 0;
+    (data.blocks || []).forEach(block => {
+      const en = sourceText(block);
+      const zh = translatedText(block);
+      const haystack = `${en}\n${zh}\n${JSON.stringify(block.structured_content || {})}`.toLocaleLowerCase();
+      if (query && !haystack.includes(query)) return;
+      if (riskOnly.checked && !risky(block)) return;
+      visible += 1;
+      const article = document.createElement("article");
+      article.className = `block type-${block.type}${risky(block) ? " risk" : ""}`;
+      article.dataset.blockId = block.id;
+      article.append(textNode("div", "meta", `第 ${Number(block.page || 0) + 1} 页 · ${block.id}`));
+      if (["figure", "chart", "drawing"].includes(block.type)) {
+        renderVisual(block, article);
+      } else if (block.type === "table") {
+        renderTable(block, article);
+      } else {
+        if (language.value !== "zh" && en) article.append(textNode("div", "source", en));
+        if (language.value !== "en" && zh) article.append(textNode("div", "translation", zh));
+      }
+      if (risky(block)) article.append(textNode("div", "warning", `需复核：${(block.warnings || []).join("；") || "识别置信度较低"}`));
+      root.append(article);
+    });
+    if (!visible) root.append(document.querySelector("#empty").content.cloneNode(true));
+    count.textContent = `${visible} 个内容单元`;
+  }
+
+  [language, imageMode, riskOnly].forEach(control => control.addEventListener("change", render));
+  search.addEventListener("input", render);
+  render();
+})();

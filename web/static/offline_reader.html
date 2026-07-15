@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>JCEC工译 · 离线双语阅读</title>
+  <link rel="stylesheet" href="offline_reader.css">
+</head>
+<body>
+  <header class="toolbar">
+    <div class="brand">JCEC工译 <span>离线双语阅读</span></div>
+    <label>显示
+      <select id="language-mode">
+        <option value="bilingual">双语</option>
+        <option value="zh">仅中文</option>
+        <option value="en">仅英文</option>
+      </select>
+    </label>
+    <label>图片
+      <select id="image-mode">
+        <option value="translated">译图</option>
+        <option value="original">原图</option>
+        <option value="labels">标注对照</option>
+      </select>
+    </label>
+    <input id="search" type="search" placeholder="搜索中文、英文、位号…">
+    <label class="check"><input id="risk-only" type="checkbox">只看需复核</label>
+    <span id="count"></span>
+  </header>
+  <main id="document"></main>
+  <template id="empty"><section class="empty">没有符合当前筛选条件的内容。</section></template>
+  <script>window.__DOCUMENT__ = __DOCUMENT_PAYLOAD__;</script>
+  <script src="offline_reader.js"></script>
+</body>
+</html>

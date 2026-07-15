@@ -1,0 +1,15 @@
+:root { color-scheme: light; --ink:#142033; --muted:#64748b; --line:#dbe3ec; --paper:#fff; --bg:#f3f6f9; --blue:#165dff; --risk:#a75a00; }
+* { box-sizing:border-box; }
+body { margin:0; color:var(--ink); background:var(--bg); font:15px/1.7 system-ui,-apple-system,"Microsoft YaHei",sans-serif; }
+.toolbar { position:sticky; top:0; z-index:2; display:flex; gap:14px; align-items:center; flex-wrap:wrap; padding:12px 20px; background:rgba(255,255,255,.96); border-bottom:1px solid var(--line); box-shadow:0 3px 16px rgba(20,32,51,.07); }
+.brand { margin-right:auto; font-weight:750; font-size:18px; }.brand span { color:var(--muted); font-size:13px; font-weight:500; }
+select,input[type="search"] { border:1px solid #cbd5e1; border-radius:7px; padding:7px 9px; background:#fff; }
+input[type="search"] { width:min(280px,45vw); }.check { white-space:nowrap; }#count { color:var(--muted); font-size:13px; }
+#document { width:min(980px,calc(100% - 32px)); margin:24px auto 64px; }
+.block { background:var(--paper); margin:0 0 14px; padding:18px 22px; border:1px solid var(--line); border-radius:10px; box-shadow:0 3px 10px rgba(20,32,51,.035); }
+.block.risk { border-left:4px solid #e59a36; }.meta { color:var(--muted); font-size:12px; margin-bottom:8px; }.source { color:#405069; border-left:3px solid #cbd5e1; padding-left:12px; }.translation { margin-top:8px; font-size:16px; }.source + .translation { border-top:1px dashed var(--line); padding-top:8px; }
+.warning { color:var(--risk); background:#fff8e9; padding:7px 10px; border-radius:6px; margin-top:10px; font-size:13px; }
+table { width:100%; border-collapse:collapse; font-size:14px; }th,td { border:1px solid #b9c5d2; padding:7px 9px; vertical-align:top; }th { background:#eef4fb; }
+figure { margin:8px 0; }img { max-width:100%; height:auto; display:block; margin:auto; }.empty { text-align:center; color:var(--muted); padding:80px 20px; }
+@media (max-width:680px) { .toolbar { align-items:flex-start; }.brand { width:100%; }.block { padding:14px; } }
+@media print { .toolbar { display:none; }#document { width:100%; margin:0; }.block { break-inside:avoid; box-shadow:none; } }

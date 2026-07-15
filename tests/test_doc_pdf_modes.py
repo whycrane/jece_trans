@@ -2,6 +2,8 @@ import asyncio
 from pathlib import Path
 
 import core.doc_translator as dt
+from core.document_export import export_fixed_layout_pdf
+from core.document_ir import BlockIR, DocumentIR, PageIR
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -47,3 +49,27 @@ def test_layout_uses_legacy_pdf_extractor(monkeypatch, tmp_path):
     assert called["extract_pdf"]
     assert out["viewer"] == tmp_path / "viewer"
     assert out["bilingual"] == tmp_path / "sample_bilingual.pdf"
+
+
+def test_ir_fixed_layout_converts_normalized_bbox(tmp_path):
+    source = tmp_path / "source.pdf"
+    pdf = dt.fitz.open()
+    page = pdf.new_page(width=400, height=200)
+    page.insert_textbox(dt.fitz.Rect(40, 20, 360, 70), "Operating instruction", fontsize=10)
+    pdf.save(source)
+    pdf.close()
+    ir = DocumentIR(
+        "four-model-fusion", "1", "hash", 1,
+        [PageIR(0, 400, 200)],
+        [BlockIR(
+            "p0-b0", "paragraph", 0, 0, [100, 100, 900, 350],
+            source="mineru", source_content="Operating instruction",
+            translation="操作说明", locked=True, translation_status="translated",
+        )],
+    )
+
+    result = export_fixed_layout_pdf(ir, source, tmp_path / "layout.pdf")
+
+    assert result.path.is_file()
+    with dt.fitz.open(result.path) as output:
+        assert "操作说明" in output[0].get_text()

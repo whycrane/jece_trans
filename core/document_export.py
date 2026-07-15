@@ -1,8 +1,16 @@
-"""Render a translated DocumentIR as a complete reflowed Chinese PDF."""
+"""Render translated DocumentIR into complete, reusable document formats."""
 from __future__ import annotations
 
 import html
+import json
+import shutil
+from dataclasses import dataclass
 from pathlib import Path
+
+from docx import Document
+from docx.oxml import OxmlElement
+from docx.oxml.ns import qn
+from docx.shared import Inches
 
 from core.document_ir import DocumentIR
 
@@ -67,9 +75,248 @@ def render_html(ir: DocumentIR, *, base_dir: Path) -> str:
     return "".join(parts)
 
 
-def export_pdf(ir: DocumentIR, base_dir: Path, dst: Path) -> Path:
-    from weasyprint import HTML
+@dataclass(frozen=True)
+class FixedLayoutResult:
+    path: Path
+    shortened_blocks: list[str]
 
+
+def export_reader_pdf(ir: DocumentIR, dst: Path, *, base_dir: Path) -> Path:
     dst.parent.mkdir(parents=True, exist_ok=True)
-    HTML(string=render_html(ir, base_dir=base_dir), base_url=str(base_dir)).write_pdf(dst)
+    try:
+        from weasyprint import HTML
+        HTML(string=render_html(ir, base_dir=base_dir), base_url=str(base_dir)).write_pdf(dst)
+    except (ImportError, OSError):
+        _export_reader_pdf_fitz(ir, dst, base_dir=base_dir)
     return dst
+
+
+def export_pdf(ir: DocumentIR, base_dir: Path, dst: Path) -> Path:
+    """Backward-compatible name for the full reflowed reader PDF."""
+    return export_reader_pdf(ir, dst, base_dir=base_dir)
+
+
+def export_editable_docx(ir: DocumentIR, dst: Path, *, base_dir: Path) -> Path:
+    document = Document()
+    for block in sorted(ir.blocks, key=lambda item: (item.page, item.order)):
+        anchor = _append_docx_block(document, block, base_dir)
+        messages = list(block.warnings)
+        if block.translation_status not in {"pending", "translated", "not_required"}:
+            messages.append(f"翻译状态：{block.translation_status}")
+        if messages and anchor is not None:
+            document.add_comment(anchor, text="；".join(dict.fromkeys(messages)), author="JCEC工译", initials="JCEC")
+    document.core_properties.comments = "由JCEC工译生成；服务地址和密钥未写入文档"
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    document.save(dst)
+    return dst
+
+
+def _append_docx_block(document: Document, block, base_dir: Path):
+    if block.type == "title":
+        level = min(9, max(1, int(block.structured_content.get("level") or 1)))
+        paragraph = document.add_heading(str(block.translation or block.source_content), level=level)
+        return paragraph.runs[0] if paragraph.runs else paragraph.add_run("")
+    if block.type == "paragraph":
+        paragraph = document.add_paragraph(str(block.translation or block.source_content))
+        return paragraph.runs[0] if paragraph.runs else paragraph.add_run("")
+    if block.type == "list":
+        values = block.structured_content.get("translated_items") or block.structured_content.get("items") or []
+        first = None
+        for value in values:
+            paragraph = document.add_paragraph(str(value), style="List Bullet")
+            first = first or (paragraph.runs[0] if paragraph.runs else paragraph.add_run(""))
+        return first
+    if block.type == "table":
+        rows = block.structured_content.get("translated_rows") or block.structured_content.get("rows") or []
+        if not rows:
+            return document.add_paragraph("").add_run("")
+        width = max((len(row) for row in rows), default=1)
+        table = document.add_table(rows=len(rows), cols=max(1, width))
+        table.style = "Table Grid"
+        for ri, row in enumerate(rows):
+            for ci, value in enumerate(row):
+                table.cell(ri, ci).text = str(value)
+        return table.cell(0, 0).paragraphs[0].runs[0]
+    if block.type == "equation":
+        paragraph = document.add_paragraph()
+        latex = str(block.translation or block.structured_content.get("latex") or block.source_content)
+        _append_editable_equation(paragraph, latex)
+        return paragraph.runs[0] if paragraph.runs else paragraph.add_run(latex)
+    if block.type in {"figure", "chart", "drawing"}:
+        paragraph = document.add_paragraph()
+        asset = base_dir / block.asset_ref if block.asset_ref and not Path(block.asset_ref).is_absolute() else Path(block.asset_ref or "")
+        if asset.is_file():
+            run = paragraph.add_run()
+            run.add_picture(str(asset), width=Inches(6.2))
+            anchor = run
+        else:
+            anchor = paragraph.add_run("[原图资源不可用]")
+        captions = block.structured_content.get("translated_caption") or block.structured_content.get("caption") or []
+        if captions:
+            document.add_paragraph(" ".join(str(value) for value in captions), style="Caption")
+        labels = block.structured_content.get("translated_labels") or []
+        originals = block.structured_content.get("labels") or []
+        if labels:
+            table = document.add_table(rows=len(labels) + 1, cols=2)
+            table.style = "Table Grid"
+            table.cell(0, 0).text, table.cell(0, 1).text = "原文标注", "中文"
+            for index, value in enumerate(labels, start=1):
+                raw = originals[index - 1] if index - 1 < len(originals) else ""
+                source = raw.get("text", "") if isinstance(raw, dict) else raw
+                table.cell(index, 0).text = str(source)
+                table.cell(index, 1).text = str(value)
+        return anchor
+    paragraph = document.add_paragraph(str(block.translation or block.source_content))
+    return paragraph.runs[0] if paragraph.runs else paragraph.add_run("")
+
+
+def _append_editable_equation(paragraph, text: str) -> None:
+    """Write a simple editable OMML math run; complex source remains as editable text."""
+    math = OxmlElement("m:oMath")
+    run = OxmlElement("m:r")
+    value = OxmlElement("m:t")
+    value.set(qn("xml:space"), "preserve")
+    value.text = text
+    run.append(value)
+    math.append(run)
+    paragraph._p.append(math)
+
+
+def export_bilingual_web(ir: DocumentIR, dst_dir: Path, *, base_dir: Path) -> Path:
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    static = Path(__file__).parents[1] / "web" / "static"
+    payload = json.dumps(ir.to_dict(), ensure_ascii=False).replace("</", "<\\/")
+    shell = (static / "offline_reader.html").read_text(encoding="utf-8")
+    (dst_dir / "index.html").write_text(
+        shell.replace("__DOCUMENT_PAYLOAD__", payload), encoding="utf-8",
+    )
+    shutil.copy2(static / "offline_reader.js", dst_dir / "offline_reader.js")
+    shutil.copy2(static / "offline_reader.css", dst_dir / "offline_reader.css")
+    _copy_web_assets(ir, dst_dir, base_dir)
+    return dst_dir / "index.html"
+
+
+def _copy_web_assets(ir: DocumentIR, dst_dir: Path, base_dir: Path) -> None:
+    assets = dst_dir / "assets"
+    for block in ir.blocks:
+        if not block.asset_ref:
+            continue
+        source = Path(block.asset_ref)
+        if not source.is_absolute():
+            source = base_dir / source
+        if not source.is_file():
+            continue
+        relative = Path(block.asset_ref) if not Path(block.asset_ref).is_absolute() else Path(source.name)
+        target = assets / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(source, target)
+
+
+def export_fixed_layout_pdf(ir: DocumentIR, source: Path, dst: Path) -> FixedLayoutResult:
+    from core.doc_translator import export_ir_layout_pdf
+
+    path, shortened = export_ir_layout_pdf(ir, source, dst)
+    return FixedLayoutResult(path, shortened)
+
+
+def _export_reader_pdf_fitz(ir: DocumentIR, dst: Path, *, base_dir: Path) -> None:
+    """Dependency-light reflow fallback used when Pango/WeasyPrint is unavailable."""
+    import fitz
+
+    pdf = fitz.open()
+    page = None
+    y = 0.0
+    width, height, margin = 595.0, 842.0, 44.0
+
+    def ensure_page(required: float = 24.0):
+        nonlocal page, y
+        if page is None or y + required > height - margin:
+            page = pdf.new_page(width=width, height=height)
+            y = margin
+        return page
+
+    def add_text(value: str, size: float = 10.5, gap: float = 8.0, color=(0.08, 0.12, 0.18)):
+        nonlocal y
+        value = str(value or "").strip()
+        if not value:
+            return
+        lines = _wrap_pdf_text(value, width - 2 * margin, size)
+        line_height = size * 1.55
+        for line in lines:
+            ensure_page(line_height)
+            page.insert_text(
+                fitz.Point(margin, y + size), line,
+                fontname="china-s", fontsize=size, color=color,
+            )
+            y += line_height
+        y += gap
+
+    try:
+        for block in sorted(ir.blocks, key=lambda item: (item.page, item.order)):
+            if block.type == "title":
+                level = min(3, max(1, int(block.structured_content.get("level") or 1)))
+                add_text(block.translation or block.source_content, {1: 18, 2: 15, 3: 12.5}[level], 12)
+            elif block.type == "paragraph":
+                add_text(block.translation or block.source_content)
+            elif block.type == "list":
+                values = block.structured_content.get("translated_items") or block.structured_content.get("items") or []
+                for value in values:
+                    add_text(f"• {value}", 10.5, 2)
+                y += 6
+            elif block.type == "table":
+                rows = block.structured_content.get("translated_rows") or block.structured_content.get("rows") or []
+                for row in rows:
+                    add_text("  │  ".join(str(value) for value in row), 8.5, 2)
+                y += 7
+            elif block.type == "equation":
+                add_text(block.translation or block.structured_content.get("latex") or block.source_content, 11, 10)
+            elif block.type in {"figure", "chart", "drawing"}:
+                asset = Path(block.asset_ref or "")
+                if asset and not asset.is_absolute():
+                    asset = base_dir / asset
+                if asset.is_file():
+                    pix = fitz.Pixmap(str(asset))
+                    draw_width = min(width - 2 * margin, float(pix.width))
+                    draw_height = draw_width * pix.height / max(1, pix.width)
+                    if draw_height > height - 2 * margin:
+                        draw_height = height - 2 * margin
+                        draw_width = draw_height * pix.width / max(1, pix.height)
+                    ensure_page(draw_height + 12)
+                    page.insert_image(fitz.Rect(margin, y, margin + draw_width, y + draw_height), pixmap=pix)
+                    y += draw_height + 8
+                captions = block.structured_content.get("translated_caption") or block.structured_content.get("caption") or []
+                for caption in captions:
+                    add_text(caption, 9, 3, color=(0.25, 0.31, 0.4))
+                labels = block.structured_content.get("translated_labels") or []
+                originals = block.structured_content.get("labels") or []
+                for index, value in enumerate(labels):
+                    raw = originals[index] if index < len(originals) else ""
+                    source = raw.get("text", "") if isinstance(raw, dict) else raw
+                    add_text(f"{source}  →  {value}", 8.5, 2)
+            if block.warnings:
+                add_text("需复核：" + "；".join(block.warnings), 8, 6, color=(0.62, 0.32, 0))
+        if pdf.page_count == 0:
+            ensure_page()
+        pdf.save(dst, garbage=3, deflate=True)
+    finally:
+        pdf.close()
+
+
+def _wrap_pdf_text(text: str, width: float, size: float) -> list[str]:
+    import fitz
+
+    font = fitz.Font("china-s")
+    lines: list[str] = []
+    current = ""
+    for char in text:
+        if char == "\n":
+            lines.append(current)
+            current = ""
+        elif current and font.text_length(current + char, fontsize=size) > width:
+            lines.append(current)
+            current = char
+        else:
+            current += char
+    if current or not lines:
+        lines.append(current)
+    return lines
