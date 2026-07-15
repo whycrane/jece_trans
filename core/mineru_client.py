@@ -16,6 +16,36 @@ class MinerUError(RuntimeError):
     pass
 
 
+def _headers(profile: dict) -> dict[str, str]:
+    return {"Authorization": f"Bearer {profile['api_key']}"} if profile.get("api_key") else {}
+
+
+async def health_check(profile: dict, *, transport=None) -> dict:
+    """Validate a MinerU API root through its official health endpoint."""
+    if not profile.get("enabled") or not profile.get("base_url"):
+        raise MinerUError("MinerU服务未配置")
+    url = profile["base_url"].rstrip("/") + "/health"
+    timeout = httpx.Timeout(float(profile.get("timeout") or 60), connect=30)
+    try:
+        async with httpx.AsyncClient(
+            timeout=timeout, transport=transport, trust_env=False,
+        ) as client:
+            response = await client.get(url, headers=_headers(profile))
+        if response.status_code >= 400:
+            raise MinerUError(
+                f"MinerU健康检查失败：HTTP {response.status_code} {response.text[:300]}"
+            )
+        payload = response.json()
+    except MinerUError:
+        raise
+    except Exception as err:
+        raise MinerUError(f"MinerU健康检查失败：{err}") from err
+    required = {"protocol_version", "processing_window_size", "max_concurrent_requests"}
+    if not isinstance(payload, dict) or not required.issubset(payload):
+        raise MinerUError("MinerU /health 返回缺少协议能力字段")
+    return payload
+
+
 class _TableParser(HTMLParser):
     def __init__(self):
         super().__init__()
@@ -49,7 +79,14 @@ def table_html_rows(value: str) -> list[list[str]]:
     return parser.rows
 
 
-async def parse_document(src: Path, out_dir: Path, source_hash: str, cfg: dict | None = None) -> DocumentIR:
+async def parse_document(
+    src: Path,
+    out_dir: Path,
+    source_hash: str,
+    cfg: dict | None = None,
+    *,
+    transport=None,
+) -> DocumentIR:
     api = get_profile("mineru_api", cfg)
     vlm = get_profile("mineru_vlm", cfg)
     if not api.get("enabled") or not api.get("base_url"):
@@ -57,18 +94,28 @@ async def parse_document(src: Path, out_dir: Path, source_hash: str, cfg: dict |
     out_dir.mkdir(parents=True, exist_ok=True)
     url = api["base_url"].rstrip("/") + "/file_parse"
     data = {
-        "backend": "hybrid-http-client", "parse_method": "auto", "method": "auto",
-        "effort": "high", "formula_enable": "true", "table_enable": "true",
-        "image_analysis": "true", "server_url": vlm.get("base_url", ""),
+        "parse_method": "auto", "method": "auto", "effort": "high",
+        "formula_enable": "true", "table_enable": "true", "image_analysis": "true",
         "return_md": "true", "return_middle_json": "true", "return_content_list": "true",
         "response_format_zip": "true",
     }
-    headers = {"Authorization": f"Bearer {api['api_key']}"} if api.get("api_key") else {}
+    backend = str(api.get("backend") or "").strip()
+    if backend and backend != "service-default":
+        data["backend"] = backend
+        if backend in {"hybrid-http-client", "vlm-http-client"} and vlm.get("base_url"):
+            data["server_url"] = vlm["base_url"]
     timeout = httpx.Timeout(float(api.get("timeout") or 7200), connect=30)
     async with role_limit("mineru_api", cfg):
-        async with httpx.AsyncClient(timeout=timeout, trust_env=False) as client:
+        async with httpx.AsyncClient(
+            timeout=timeout, transport=transport, trust_env=False,
+        ) as client:
             with src.open("rb") as handle:
-                response = await client.post(url, data=data, files={"files": (src.name, handle, "application/pdf")}, headers=headers)
+                response = await client.post(
+                    url,
+                    data=data,
+                    files={"files": (src.name, handle, "application/pdf")},
+                    headers=_headers(api),
+                )
     if response.status_code >= 400:
         raise MinerUError(f"MinerU解析失败：HTTP {response.status_code} {response.text[:300]}")
     archive = out_dir / "mineru-raw.zip"

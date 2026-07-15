@@ -1,0 +1,107 @@
+import asyncio
+import io
+import json
+import zipfile
+
+import httpx
+import pytest
+
+from core.mineru_client import MinerUError, health_check, parse_document
+
+
+def _profile():
+    return {
+        "enabled": True,
+        "base_url": "http://mineru:8000",
+        "api_key": "secret",
+        "model": "",
+        "timeout": 60,
+        "concurrency": 1,
+    }
+
+
+def _zip_result() -> bytes:
+    stream = io.BytesIO()
+    with zipfile.ZipFile(stream, "w") as archive:
+        archive.writestr("sample_content_list.json", json.dumps([
+            {"type": "text", "text": "Pump station", "page_idx": 0, "bbox": [10, 10, 100, 30]},
+            {"type": "table", "table_body": "<table><tr><td>Tag</td></tr></table>", "page_idx": 0, "bbox": [10, 40, 100, 80]},
+        ]))
+        archive.writestr("sample_middle.json", json.dumps({
+            "_version_name": "test",
+            "pdf_info": [{"page_idx": 0, "page_size": [200, 300]}],
+        }))
+    return stream.getvalue()
+
+
+def test_health_uses_official_endpoint_and_validates_shape():
+    seen = []
+
+    async def handler(request):
+        seen.append(request)
+        return httpx.Response(200, json={
+            "protocol_version": "1",
+            "processing_window_size": 1,
+            "max_concurrent_requests": 1,
+            "tasks": {},
+        })
+
+    result = asyncio.run(health_check(_profile(), transport=httpx.MockTransport(handler)))
+
+    assert seen[0].url.path == "/health"
+    assert seen[0].headers["Authorization"] == "Bearer secret"
+    assert result["protocol_version"] == "1"
+
+
+def test_health_rejects_non_mineru_payload():
+    async def handler(request):
+        return httpx.Response(200, json={"status": "ok"})
+
+    with pytest.raises(MinerUError, match="协议能力字段"):
+        asyncio.run(health_check(_profile(), transport=httpx.MockTransport(handler)))
+
+
+def test_parse_document_posts_official_multipart_and_normalizes_zip(tmp_path):
+    source = tmp_path / "sample.pdf"
+    source.write_bytes(b"%PDF-test")
+    captured = {}
+
+    async def handler(request):
+        captured["path"] = request.url.path
+        captured["body"] = await request.aread()
+        captured["content_type"] = request.headers["content-type"]
+        return httpx.Response(200, content=_zip_result())
+
+    cfg = {"model_profiles": {"mineru_api": _profile(), "mineru_vlm": {"enabled": False}}}
+    result = asyncio.run(parse_document(
+        source,
+        tmp_path / "out",
+        "hash",
+        cfg,
+        transport=httpx.MockTransport(handler),
+    ))
+
+    assert captured["path"] == "/file_parse"
+    assert "multipart/form-data" in captured["content_type"]
+    for field in (b"return_md", b"return_middle_json", b"return_content_list", b"response_format_zip"):
+        assert field in captured["body"]
+    assert result.parser_name == "mineru"
+    assert [block.type for block in result.blocks] == ["paragraph", "table"]
+
+
+def test_parse_document_rejects_invalid_zip(tmp_path):
+    source = tmp_path / "sample.pdf"
+    source.write_bytes(b"%PDF-test")
+
+    async def handler(request):
+        return httpx.Response(200, content=b"not-a-zip")
+
+    cfg = {"model_profiles": {"mineru_api": _profile(), "mineru_vlm": {"enabled": False}}}
+    with pytest.raises(MinerUError, match="有效ZIP"):
+        asyncio.run(parse_document(
+            source,
+            tmp_path / "out",
+            "hash",
+            cfg,
+            transport=httpx.MockTransport(handler),
+        ))

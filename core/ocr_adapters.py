@@ -7,7 +7,10 @@ import re
 
 from openai import AsyncOpenAI
 
+from core.mineru_client import table_html_rows
 from core.model_profiles import get_profile, role_limit
+from core.paddleocr_vl_client import parse_image as parse_paddle_image
+from core.unlimited_ocr_client import parse_pages as parse_unlimited_pages
 
 
 def _image_content(images: list[bytes]) -> list[dict]:
@@ -47,29 +50,47 @@ def _json_value(text: str):
 
 async def paddle_region(image: bytes, task: str, cfg: dict | None = None) -> dict:
     profile = get_profile("paddle_ocr_vl", cfg)
-    prompts = {
-        "table": "Recognize this table exactly. Return JSON only: {\"rows\":[[\"cell\"]]}. Preserve empty and merged cells.",
-        "chart": "Extract every English title, axis label, legend and data label. Return JSON only: {\"labels\":[{\"text\":\"...\",\"bbox\":[x0,y0,x1,y1]}],\"summary\":\"\"}.",
-        "spotting": "Spot all English text. Return JSON only: {\"labels\":[{\"text\":\"...\",\"bbox\":[x0,y0,x1,y1]}]}.",
-        "ocr": "Extract all English text in reading order. Return JSON only: {\"text\":\"...\"}.",
+    async with role_limit("paddle_ocr_vl", cfg):
+        parsed = await parse_paddle_image(image, profile)
+    blocks = parsed.get("blocks") or []
+    raw = json.dumps(
+        {"markdown": parsed.get("markdown", ""), "blocks": blocks},
+        ensure_ascii=False,
+    )
+    if task == "table":
+        rows = []
+        for block in blocks:
+            if "table" not in str(block.get("label") or ""):
+                continue
+            if isinstance(block.get("rows"), list):
+                rows = block["rows"]
+            else:
+                rows = table_html_rows(str(block.get("content") or ""))
+            if rows:
+                break
+        return {"task": task, "data": {"rows": rows}, "raw": raw}
+    labels = [
+        {
+            "text": str(block.get("content") or "").strip(),
+            "bbox": block.get("bbox") or [],
+        }
+        for block in blocks
+        if str(block.get("content") or "").strip()
+    ]
+    if task == "ocr":
+        text = str(parsed.get("markdown") or "").strip() or "\n".join(x["text"] for x in labels)
+        return {"task": task, "data": {"text": text}, "raw": raw}
+    return {
+        "task": task,
+        "data": {"labels": labels, "summary": str(parsed.get("markdown") or "").strip()},
+        "raw": raw,
     }
-    raw = await _chat(profile, prompts.get(task, prompts["ocr"]), [image], role="paddle_ocr_vl")
-    parsed = _json_value(raw)
-    return {"task": task, "data": parsed if isinstance(parsed, (dict, list)) else {}, "raw": raw}
 
 
 async def unlimited_pages(images: list[bytes], cfg: dict | None = None) -> dict:
     profile = get_profile("unlimited_ocr", cfg)
-    multi = len(images) > 1
-    raw = await _chat(
-        profile, "Multi page parsing." if multi else "document parsing.", images,
-        role="unlimited_ocr", extra_body={
-            "skip_special_tokens": False,
-            "images_config": {"image_mode": "base" if multi else "gundam"},
-            "custom_params": {"ngram_size": 35, "window_size": 1024 if multi else 128},
-        },
-    )
-    return {"text": raw, "pages": len(images), "mode": "base" if multi else "gundam"}
+    async with role_limit("unlimited_ocr", cfg):
+        return await parse_unlimited_pages(images, profile)
 
 
 async def vision_review(image: bytes, recognized: dict, cfg: dict | None = None) -> dict:

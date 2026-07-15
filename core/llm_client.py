@@ -256,33 +256,19 @@ class LLMClient:
         cfg = cfg or config_store.get()
         if cfg["use_mock"]:
             return "Pump station inlet\nFlow control valve\nPressure gauge"
-        if cfg.get("ocr_backend") != "unlimited":
+        _, profile = resolve_profile("unlimited_ocr", cfg)
+        if not (
+            profile.get("enabled") and profile.get("base_url") and profile.get("model")
+        ):
             return await self.vision_extract(image_bytes, cfg)
-        model = (cfg.get("ocr_model") or "").strip()
-        base_url = (cfg.get("ocr_base_url") or "").strip()
-        if not model or not base_url:
-            return ""
-        b64 = base64.b64encode(image_bytes).decode()
-        prompt = "Multi page parsing." if multi_page else "document parsing."
-        messages = [{"role": "user", "content": [
-            {"type": "text", "text": prompt},
-            {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64}"}},
-        ]}]
-        client = self._client(base_url, cfg.get("ocr_api_key") or "EMPTY", settings.ocr_timeout)
+        from core.ocr_adapters import unlimited_pages
+
         last_err: Exception | None = None
         attempts = max(1, settings.ocr_max_retries)
         for attempt in range(attempts):
             try:
-                resp = await client.chat.completions.create(
-                    model=model,
-                    temperature=0,
-                    messages=messages,
-                    extra_body={
-                        "images_config": {"image_mode": "base" if multi_page else "gundam"},
-                        "custom_params": {"ngram_size": 35, "window_size": 1024 if multi_page else 128},
-                    },
-                )
-                return (resp.choices[0].message.content or "").strip()
+                result = await unlimited_pages([image_bytes], cfg)
+                return str(result.get("text") or "").strip()
             except Exception as err:
                 last_err = err
                 await asyncio.sleep(min(2**attempt, 10))
