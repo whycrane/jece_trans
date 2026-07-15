@@ -27,7 +27,7 @@ from app import app
 from auth import current_user
 from core.engineering_excel_translator import EngineeringExcelResult
 from database import get_db
-from models import AuditEvent, TaskRecord, User, utcnow
+from models import AuditEvent, TaskRecord, User, new_id, utcnow
 
 
 def _xlsx_bytes(text="Flow meter") -> bytes:
@@ -352,6 +352,102 @@ def test_download_rejects_traversal_and_symlink(db_session, users, isolated_path
     task.result = {**task.result, "output_path": link.relative_to(isolated_paths.data).as_posix()}
     db_session.commit()
     assert client.get(f"/api/engineering-excel/tasks/{task.id}/download").status_code == 404
+
+
+@pytest.mark.parametrize("rq_state", ("finished", "missing"))
+def test_reconcile_engineering_repairs_only_controlled_complete_publication(
+    db_session, users, isolated_paths, monkeypatch, rq_state,
+):
+    alice, *_ = users
+    task_id = new_id()
+    root = isolated_paths.outputs / task_id
+    root.mkdir()
+    output = root / "translated.xlsx"
+    output.write_bytes(_xlsx_bytes("中文"))
+    report = root / "quality-report.json"
+    report.write_text(json.dumps({
+        "total_text_cells": 1, "translated_cells": 1,
+        "skipped_cells": 0, "failed_cells": 0,
+        "raw_prompt": "must not be copied",
+    }), encoding="utf-8")
+    task = TaskRecord(
+        id=task_id, kind="engineering_excel", user_id=alice.id, status="running",
+        result={"original_filename": "plant.xlsx", "upload_path": "uploads/input.xlsx", "api_key": "secret"},
+    )
+    db_session.add(task); db_session.commit()
+    monkeypatch.setattr(task_queue, "DATA_DIR", isolated_paths.data)
+    monkeypatch.setattr(task_queue, "OUTPUT_DIR", isolated_paths.outputs)
+    monkeypatch.setattr(task_queue, "settings", SimpleNamespace(
+        use_inline_tasks=False, redis_url="redis://unused", task_queue="translations",
+    ))
+    from rq.job import Job
+    monkeypatch.setattr(Job, "fetch", staticmethod(lambda *_args, **_kwargs: SimpleNamespace(
+        get_status=lambda refresh=True: rq_state,
+    )))
+
+    assert task_queue.reconcile_rq_tasks() == 1
+    db_session.expire_all()
+    repaired = db_session.get(TaskRecord, task_id)
+    assert repaired.status == "done" and repaired.done == repaired.total == 1
+    assert repaired.result == {
+        "original_filename": "plant.xlsx", "upload_path": "uploads/input.xlsx",
+        "expires_at": None, "domain_override": None, "client_upload_id": None,
+        "config_fingerprint": None,
+        "output_path": f"outputs/{task_id}/translated.xlsx",
+        "report_path": f"outputs/{task_id}/quality-report.json",
+        "report_summary": {
+            "total_text_cells": 1, "translated_cells": 1,
+            "skipped_cells": 0, "failed_cells": 0,
+        },
+    }
+    public = _client(db_session, alice).get(f"/api/engineering-excel/tasks/{task_id}").json()
+    assert "output_path" not in public["result"] and "api_key" not in json.dumps(public)
+    assert _client(db_session, users[1]).get(
+        f"/api/engineering-excel/tasks/{task_id}/download"
+    ).status_code == 404
+
+
+@pytest.mark.parametrize("case", ("bad_id", "path_escape", "ancestor_symlink", "credential_report", "missing_required_field"))
+def test_reconcile_engineering_rejects_untrusted_or_incomplete_publication(
+    db_session, users, isolated_paths, monkeypatch, case,
+):
+    alice, *_ = users
+    task_id = "not-a-uuid" if case == "bad_id" else ("../escape" if case == "path_escape" else new_id())
+    root = isolated_paths.outputs / task_id
+    actual_root = isolated_paths.outputs / "published"
+    if case == "ancestor_symlink":
+        actual_root.mkdir()
+        root.symlink_to(actual_root, target_is_directory=True)
+        root = actual_root
+    else:
+        root.mkdir()
+    (root / "translated.xlsx").write_bytes(_xlsx_bytes("中文"))
+    report = {
+        "total_text_cells": 1, "translated_cells": 1,
+        "skipped_cells": 0, "failed_cells": 0,
+    }
+    if case == "credential_report":
+        report["nested"] = {"api_key": "secret"}
+    if case == "missing_required_field":
+        del report["failed_cells"]
+    (root / "quality-report.json").write_text(json.dumps(report), encoding="utf-8")
+    task = TaskRecord(id=task_id, kind="engineering_excel", user_id=alice.id, status="running")
+    db_session.add(task); db_session.commit()
+    monkeypatch.setattr(task_queue, "DATA_DIR", isolated_paths.data)
+    monkeypatch.setattr(task_queue, "OUTPUT_DIR", isolated_paths.outputs)
+    monkeypatch.setattr(task_queue, "settings", SimpleNamespace(
+        use_inline_tasks=False, redis_url="redis://unused", task_queue="translations",
+    ))
+    from rq.job import Job
+    monkeypatch.setattr(Job, "fetch", staticmethod(lambda *_args, **_kwargs: SimpleNamespace(
+        get_status=lambda refresh=True: "finished",
+    )))
+
+    assert task_queue.reconcile_rq_tasks() == 1
+    db_session.expire_all()
+    saved = db_session.get(TaskRecord, task_id)
+    assert saved.status == "error" and saved.result == {}
+    assert saved.error == "worker已结束但翻译结果未完成；原始文档和中间产物仍保留，可安全重试。"
 
 
 def test_worker_uses_persistent_services_override_and_safe_result(

@@ -121,9 +121,9 @@ def _repair_engineering_output(task: TaskRecord) -> dict | None:
         from core.ooxml_excel import scan_workbook
         scan_workbook(output)
         payload = json.loads(report.read_text(encoding="utf-8"))
-        if not isinstance(payload, dict) or "api_key" in payload:
+        if not isinstance(payload, dict) or _contains_credential_key(payload):
             return None
-        required = ("translated_cells",)
+        required = ("total_text_cells", "translated_cells", "skipped_cells", "failed_cells")
         if any(type(payload.get(key)) is not int or payload[key] < 0 for key in required):
             return None
     except (OSError, ValueError, json.JSONDecodeError):
@@ -143,6 +143,18 @@ def _repair_engineering_output(task: TaskRecord) -> dict | None:
         "report_path": report.relative_to(DATA_DIR.resolve()).as_posix(),
         "report_summary": summary,
     }
+
+
+def _contains_credential_key(value) -> bool:
+    if isinstance(value, dict):
+        return any(
+            str(key).lower() in {"api_key", "apikey", "token", "password", "secret"}
+            or _contains_credential_key(item)
+            for key, item in value.items()
+        )
+    if isinstance(value, list):
+        return any(_contains_credential_key(item) for item in value)
+    return False
 
 
 def reconcile_rq_tasks() -> int:

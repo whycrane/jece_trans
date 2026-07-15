@@ -281,7 +281,7 @@ async def list_shares(document_id: str, db: Session = Depends(get_db), user: Use
     doc = require_document(db, user, document_id, write=True)
     rows = db.execute(select(DocumentGrant, User).join(User, User.id == DocumentGrant.grantee_id).where(
         DocumentGrant.asset_id == doc.asset_id,
-        *(() if user.is_admin else (DocumentGrant.granted_by_id == doc.user_id,))
+        DocumentGrant.granted_by_id == doc.user_id,
     )).all()
     return {"shares": [{"user_id": grant.grantee_id, "username": target.username,
                         "display_name": target.display_name, "created_at": grant.created_at.isoformat()}
@@ -293,7 +293,7 @@ async def revoke_share(document_id: str, target_user_id: str, db: Session = Depe
     doc = require_document(db, user, document_id, write=True)
     grant = db.scalar(select(DocumentGrant).where(
         DocumentGrant.asset_id == doc.asset_id, DocumentGrant.grantee_id == target_user_id,
-        *(() if user.is_admin else (DocumentGrant.granted_by_id == doc.user_id,))
+        DocumentGrant.granted_by_id == doc.user_id,
     ))
     if grant:
         db.delete(grant)

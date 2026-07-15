@@ -300,6 +300,58 @@ def test_docx_share_download_revoke_and_guessed_ids_are_404(db_session, library_
     assert _client(db_session, library_env.bob).get(f"/api/documents/{'f' * 32}").status_code == 404
 
 
+def test_admin_share_represents_selected_owner_and_is_idempotent(db_session, library_env):
+    owner = _client(db_session, library_env.alice)
+    document_id = _upload(owner).json()["document_id"]
+    document = db_session.get(UserDocument, document_id)
+    admin = User(username="admin", display_name="Admin", is_admin=True)
+    carol = User(username="carol", display_name="Carol", email="carol@example.invalid")
+    bob_document = UserDocument(asset_id=document.asset_id, user_id=library_env.bob.id, filename="bob.docx")
+    db_session.add_all((admin, carol, bob_document)); db_session.flush()
+    db_session.add(DocumentGrant(
+        asset_id=document.asset_id, grantee_id=carol.id, granted_by_id=library_env.bob.id,
+    ))
+    db_session.commit()
+
+    admin_client = _client(db_session, admin)
+    endpoint = f"/api/documents/{document_id}/shares"
+    assert admin_client.post(endpoint, data={"username": "carol"}).status_code == 200
+    db_session.commit()
+    # Repeating the same representative share must not trip the unique grant key.
+    assert admin_client.post(endpoint, data={"username": "carol"}).status_code == 200
+    db_session.commit()
+    grants = db_session.scalars(select(DocumentGrant).where(
+        DocumentGrant.asset_id == document.asset_id, DocumentGrant.grantee_id == carol.id,
+    )).all()
+    assert {grant.granted_by_id for grant in grants} == {library_env.alice.id, library_env.bob.id}
+    assert len([grant for grant in grants if grant.granted_by_id == library_env.alice.id]) == 1
+
+    assert _client(db_session, library_env.alice).get(endpoint).json()["shares"] == [{
+        "user_id": carol.id, "username": "carol", "display_name": "Carol",
+        "created_at": db_session.scalar(select(DocumentGrant.created_at).where(
+            DocumentGrant.asset_id == document.asset_id,
+            DocumentGrant.grantee_id == carol.id,
+            DocumentGrant.granted_by_id == library_env.alice.id,
+        )).isoformat(),
+    }]
+    assert [item["user_id"] for item in _client(db_session, admin).get(endpoint).json()["shares"]] == [carol.id]
+    assert admin_client.delete(f"{endpoint}/{carol.id}").status_code == 200
+    db_session.commit()
+    assert db_session.scalar(select(DocumentGrant).where(
+        DocumentGrant.asset_id == document.asset_id,
+        DocumentGrant.grantee_id == carol.id,
+        DocumentGrant.granted_by_id == library_env.alice.id,
+    )) is None
+    assert db_session.scalar(select(DocumentGrant).where(
+        DocumentGrant.asset_id == document.asset_id,
+        DocumentGrant.grantee_id == carol.id,
+        DocumentGrant.granted_by_id == library_env.bob.id,
+    )) is not None
+    audit = db_session.scalars(select(AuditEvent).where(AuditEvent.action.in_(("share", "share_revoke")))).all()
+    assert all(event.actor_id == admin.id for event in audit)
+    assert all("carol@example.invalid" not in json.dumps(event.metadata_json) for event in audit)
+
+
 def test_download_rejects_wrong_asset_queued_traversal_and_symlink(db_session, library_env, tmp_path):
     client = _client(db_session, library_env.alice)
     first = db_session.get(UserDocument, _upload(client, name="first.docx").json()["document_id"])
