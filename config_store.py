@@ -151,6 +151,9 @@ def _normalize(cfg: dict) -> None:
     cfg["temperature"] = float(cfg.get("temperature", LLM_DEFAULTS["temperature"]))
     cfg["json_mode"] = bool(cfg.get("json_mode", LLM_DEFAULTS["json_mode"]))
     cfg["use_mock"] = bool(cfg.get("use_mock", LLM_DEFAULTS["use_mock"]))
+    cfg["enable_document_context"] = bool(
+        cfg.get("enable_document_context", LLM_DEFAULTS["enable_document_context"])
+    )
     profiles = cfg.get("model_profiles")
     if not isinstance(profiles, dict):
         profiles = {}

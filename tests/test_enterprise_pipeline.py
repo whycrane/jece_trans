@@ -2,6 +2,7 @@ import asyncio
 from pathlib import Path
 
 import fitz
+import pytest
 
 import core.document_pipeline as pipeline
 import core.versioned_translation as versioned_translation
@@ -143,14 +144,14 @@ def test_translation_failure_is_counted_instead_of_succeeding_silently(monkeypat
 
     monkeypatch.setattr(versioned_translation.llm, "translate_batch", fail_batch)
     monkeypatch.setattr(versioned_translation.llm, "translate_text", fail_single)
-    translated, stats = asyncio.run(versioned_translation.translate_ir(
-        ir,
-        cfg={"model_profiles": {"translation_model": {
-            "enabled": True, "base_url": "http://llm/v1", "model": "translate",
-            "concurrency": 1,
-        }}},
-        glossary={},
-    ))
-    assert stats["untranslated"] == 1
-    assert "translation_failed" in translated.blocks[0].warnings
-    assert translated.blocks[0].translation_status == "warning"
+    with pytest.raises(versioned_translation.TranslationIncomplete) as error:
+        asyncio.run(versioned_translation.translate_ir(
+            ir,
+            cfg={"use_mock": False, "model_profiles": {"translation_model": {
+                "enabled": True, "base_url": "http://llm/v1", "model": "translate",
+                "concurrency": 1,
+            }}},
+            glossary={},
+        ))
+
+    assert error.value.failed_ids == ("p0-b0",)

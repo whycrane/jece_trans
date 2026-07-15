@@ -82,6 +82,7 @@ LLM_DEFAULTS: dict = {
     "temperature": float(os.getenv("LLM_TEMPERATURE", "0.2")),
     "json_mode": _bool("LLM_JSON_MODE", False),
     "use_mock": _bool("USE_MOCK", True),
+    "enable_document_context": _bool("ENABLE_DOCUMENT_CONTEXT", True),
     "connection_status": "mock" if _bool("USE_MOCK", True) else "unverified",
     "connection_error": "",
     "connected_at": "",

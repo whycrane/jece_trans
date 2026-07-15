@@ -678,13 +678,18 @@ def test_running_pdf_uses_frozen_cfg_and_glossary(db_session, library_env, monke
         library_env.cfg["model_profiles"]["translation_model"]["model"] = "mutated-during-pdf"
         glossary_state["flow meter"] = "流量计"
         ir = DocumentIR("fake", "1", source_hash, 1, [PageIR(0, 100, 100)], [
-            BlockIR("b1", "paragraph", 0, 0, [0, 0, 10, 10], source_content="Flow meter")
+            BlockIR(
+                "b1", "paragraph", 0, 0, [0, 0, 10, 10],
+                source_content="Flow meter", locked=True,
+            )
         ])
-        ir.save(Path(parse_dir) / "document_ir.json")
+        ir.save(Path(parse_dir) / "locked_english_ir.json")
         return ir
 
     async def translate(ir, _progress, _cancelled, _raw, *, cfg, glossary):
         observed.append((cfg["model_profiles"]["translation_model"]["model"], dict(glossary)))
+        ir.blocks[0].translation = "流量计"
+        ir.blocks[0].translation_status = "done"
         return ir, {"total": 1, "failed": 0}
 
     def export(_ir, _out_dir, target):

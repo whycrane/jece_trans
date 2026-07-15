@@ -22,6 +22,7 @@ from core.engineering_context import DOMAIN_OVERRIDE_PROFILES
 from core.engineering_excel_translator import DefaultEngineeringServices, translate_engineering_excel
 from core.glossary import load_glossary
 from core.document_export import export_pdf
+from core.document_quality import evaluate_release
 from core.document_ir import DocumentIR
 from core.document_pipeline import FOUR_MODEL_PIPELINE_VERSION, build_document_ir
 from core.layout_docx_translator import translate_layout_docx
@@ -391,6 +392,7 @@ async def run_document_task_async(task_id: str) -> None:
             raise RuntimeError(
                 f"翻译模型调用失败，仍有{int(stats['untranslated'])}个内容单元未得到译文"
             )
+        stats.update(evaluate_release(translated, required_artifacts={}))
         fallback_events = [
             {
                 "service": event.service,

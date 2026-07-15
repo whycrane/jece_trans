@@ -1,0 +1,70 @@
+import pytest
+
+from core.document_ir import BlockIR, DocumentIR, FallbackEvent
+from core.document_quality import PublicationBlocked, evaluate_release
+
+
+def _ir(rows):
+    blocks = []
+    for order, (block_id, source, translated) in enumerate(rows):
+        blocks.append(BlockIR(
+            block_id,
+            "paragraph",
+            0,
+            order,
+            [0, order * 20, 100, order * 20 + 15],
+            source_content=source,
+            translation=translated,
+            locked=True,
+            confidence_level="high",
+            translation_status="done",
+        ))
+    return DocumentIR("four-model-fusion", "1", "hash", 1, blocks=blocks)
+
+
+def test_release_rejects_source_echo_and_missing_translation():
+    ir = _ir([
+        ("b1", "Control valve", "Control valve"),
+        ("b2", "Pump station", ""),
+    ])
+
+    with pytest.raises(PublicationBlocked, match="真实中文译文"):
+        evaluate_release(ir, required_artifacts={})
+
+
+def test_release_rejects_changed_protected_tokens():
+    ir = _ir([("b1", "FV-101 at 12 MPa", "FV-107，压力为12 MPa")])
+
+    with pytest.raises(PublicationBlocked, match="位号、数字、单位或标准号"):
+        evaluate_release(ir, required_artifacts={})
+
+
+def test_release_accepts_protected_only_cell_unchanged():
+    result = evaluate_release(_ir([("b1", "FV-101", "FV-101")]), required_artifacts={})
+
+    assert result["translation_coverage"] == 1.0
+    assert result["protected_token_retention"] == 1.0
+
+
+def test_release_summary_contains_quality_level_and_risk_pages(tmp_path):
+    artifact = tmp_path / "reader.pdf"
+    artifact.write_bytes(b"readable")
+    ir = _ir([("b1", "Pump station", "泵站")])
+    ir.blocks[0].page = 1
+    ir.blocks[0].confidence_level = "low"
+    ir.fallback_events.append(FallbackEvent(
+        "MinerU", "解析", "Unlimited-OCR", "调用失败", page=1,
+    ))
+
+    result = evaluate_release(ir, required_artifacts={"reader_pdf": artifact})
+
+    assert result["quality_level"] == "可用，建议抽查"
+    assert result["risk_pages"] == [2]
+    assert result["fallback_count"] == 1
+
+
+def test_release_rejects_missing_required_artifact(tmp_path):
+    ir = _ir([("b1", "Pump station", "泵站")])
+
+    with pytest.raises(PublicationBlocked, match="结果文件"):
+        evaluate_release(ir, required_artifacts={"reader_pdf": tmp_path / "missing.pdf"})

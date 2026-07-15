@@ -448,6 +448,7 @@ def _resolve(body: dict) -> dict:
     cfg = config_store.get()
     for k in (
         "base_url", "model", "vision_model", "temperature", "json_mode", "use_mock",
+        "enable_document_context",
         "ocr_backend", "ocr_base_url", "ocr_model", "bbox_backend",
     ):
         if k in body and body[k] is not None:

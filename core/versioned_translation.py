@@ -15,11 +15,21 @@ from core.glossary import build_glossary_prompt, load_glossary
 from core.llm_client import llm
 from core.text_protection import protect, restore
 from core.translation_quality import validate_translation
+from core.document_quality import is_real_chinese, requires_chinese
+from core.engineering_context import detect_domain, plan_terms
 
 
-PROMPT_VERSION = "document-ir-v1"
+PROMPT_VERSION = "document-ir-v2"
 DOCX_PIPELINE_VERSION = "layout_docx:1"
 DOCX_PROMPT_VERSION = "layout-docx-v1"
+
+
+class TranslationIncomplete(RuntimeError):
+    def __init__(self, failed_ids: list[str]):
+        self.failed_ids = tuple(dict.fromkeys(failed_ids))
+        super().__init__(
+            f"翻译模型调用失败，仍有{len(self.failed_ids)}个内容单元未得到真实中文译文"
+        )
 
 
 def glossary_fingerprint(glossary: dict | None = None) -> str:
@@ -104,18 +114,25 @@ async def translate_ir(ir: DocumentIR, progress=None, cancelled=lambda: False,
     glossary = deepcopy(glossary) if glossary is not None else load_glossary()
     output = deepcopy(ir)
     units, slots = _units(output)
+    if output.parser_name == "four-model-fusion":
+        unlocked = [key for key, slot in slots.items() if not slot[0].locked]
+        if unlocked:
+            raise TranslationIncomplete(unlocked)
     contexts = _unit_contexts(output, slots)
     protected = {key: protect(value) for key, value in units.items()}
-    gp = build_glossary_prompt(list(units.values()), glossary)
+    gp, context_stats = await _task_translation_context(units, glossary, cfg)
     from core.model_profiles import role_limit
-    batches = _make_batches(protected, settings.doc_chunk_chars)
+    translatable = {
+        key: value for key, value in protected.items() if requires_chinese(units[key])
+    }
+    batches = _make_batches(translatable, settings.doc_chunk_chars)
     got: dict[str, str] = {}
     if raw_dir:
         raw_dir.mkdir(parents=True, exist_ok=True)
     for batch_no, batch in enumerate(batches):
         if cancelled():
             raise asyncio.CancelledError
-        payload = {key: protected[key].text for key in batch}
+        payload = {key: translatable[key].text for key in batch}
         context_prompt = _context_prompt(batch, contexts)
         try:
             async with role_limit("translation_model", cfg):
@@ -132,8 +149,8 @@ async def translate_ir(ir: DocumentIR, progress=None, cancelled=lambda: False,
     for idx, (key, source) in enumerate(units.items()):
         if cancelled():
             raise asyncio.CancelledError
-        translated = got.get(key, "")
-        if not translated:
+        translated = source if not requires_chinese(source) else got.get(key, "")
+        if requires_chinese(source) and not translated:
             try:
                 async with role_limit("translation_model", cfg):
                     translated = await llm.translate_text(
@@ -143,7 +160,7 @@ async def translate_ir(ir: DocumentIR, progress=None, cancelled=lambda: False,
                     )
             except Exception:
                 translated = ""
-        if not translated:
+        if requires_chinese(source) and not translated:
             untranslated.append(key)
         translated, missing = restore(translated, protected[key].tokens)
         issues = validate_translation(source, translated, glossary)
@@ -166,18 +183,60 @@ async def translate_ir(ir: DocumentIR, progress=None, cancelled=lambda: False,
                 review_issues.extend(persistent_issues)
                 if len(review_issues) <= len(issues):
                     translated, issues = reviewed, review_issues
-        if not translated and "translation_failed" not in issues:
+        if not is_real_chinese(source, translated) and "translation_failed" not in issues:
             issues.append("translation_failed")
-        _assign(slots[key], translated or source, issues)
+            untranslated.append(key)
+        if missing and key not in untranslated:
+            untranslated.append(key)
+        if any(issue in {"numbers_changed", "tags_changed"} for issue in issues) and key not in untranslated:
+            untranslated.append(key)
+        _assign(slots[key], translated, issues)
         if issues:
             failed.append({"id": key, "issues": issues})
         if progress:
             value = progress("翻译与质量检查…", idx + 1, len(units))
             if hasattr(value, "__await__"):
                 await value
+    if untranslated:
+        raise TranslationIncomplete(untranslated)
     return output, {
         "total": len(units), "failed": len(failed), "failed_units": failed,
         "untranslated": len(untranslated), "untranslated_units": untranslated,
+        "test_only": bool(cfg.get("use_mock")),
+        **context_stats,
+    }
+
+
+async def _task_translation_context(
+    units: dict[str, str], glossary: dict[str, str], cfg: dict
+) -> tuple[str, dict]:
+    base_prompt = build_glossary_prompt(list(units.values()), glossary)
+    if not cfg.get("enable_document_context") or cfg.get("use_mock"):
+        return base_prompt, {
+            "domain": {"prompt_profile": "化工通用工程", "confidence": 0.0},
+            "term_plan": {"term_count": len(glossary), "conflict_count": 0},
+        }
+    profile = await detect_domain(list(units.values()), llm, cfg)
+    try:
+        term_plan = await plan_terms(
+            units.values(), profile, glossary, (), llm, cfg
+        )
+        planned = {term.source: term.target for term in term_plan.terms}
+        merged = {**planned, **glossary}
+        term_prompt = build_glossary_prompt(list(units.values()), merged)
+        conflicts = len(term_plan.conflicts)
+    except Exception:
+        merged = dict(glossary)
+        term_prompt = base_prompt
+        conflicts = 0
+    profile_prompt = (
+        "文档专业画像："
+        f"{profile.prompt_profile}；文档类型：{profile.document_type}；"
+        f"专业：{'、'.join(profile.disciplines)}。\n"
+    )
+    return profile_prompt + term_prompt, {
+        "domain": profile.to_dict(),
+        "term_plan": {"term_count": len(merged), "conflict_count": conflicts},
     }
 
 
