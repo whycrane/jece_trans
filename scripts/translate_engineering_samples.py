@@ -28,6 +28,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 import config_store
+from config import settings
 import core.engineering_excel_translator as excel_module
 from core.engineering_excel_translator import (
     DefaultEngineeringServices, EngineeringExcelResult, translate_engineering_excel,
@@ -348,6 +349,31 @@ class HardenedLLMClient(LLMClient):
                 http_client=transport_client,
             )
         return self._clients[key]
+
+    async def _call(
+        self,
+        messages: list,
+        model: str,
+        cfg: dict,
+        response_format=None,
+        *,
+        attempts: int | None = None,
+    ) -> str:
+        """Preserve typed failures as causes without exposing their details."""
+        kwargs = dict(model=model, temperature=cfg["temperature"], messages=messages)
+        if response_format:
+            kwargs["response_format"] = response_format
+        client = self._client(cfg["base_url"], cfg["api_key"], cfg.get("timeout"))
+        last_err: Exception | None = None
+        total_attempts = max(1, settings.max_retries if attempts is None else attempts)
+        for attempt in range(total_attempts):
+            try:
+                response = await client.chat.completions.create(**kwargs)
+                return response.choices[0].message.content or ""
+            except Exception as err:
+                last_err = err
+                await asyncio.sleep(min(2**attempt, 10))
+        raise RuntimeError("私有模型调用失败") from last_err
 
     async def close(self) -> None:
         for client in tuple(self._clients.values()):

@@ -187,6 +187,96 @@ def test_extended_transport_errors_never_fall_to_other(error, expected):
     assert translate.classify_model_failure(error) == expected
 
 
+@pytest.mark.parametrize("failure_kind,expected", [
+    ("http_4xx", "http_4xx"),
+    ("http_5xx", "http_5xx"),
+    ("timeout", "connect_timeout"),
+    ("connection", "connect_error"),
+])
+def test_hardened_client_preserves_failure_cause_for_safe_classification(
+    monkeypatch, failure_kind: str, expected: str,
+):
+    from openai import APIConnectionError, APIStatusError, APITimeoutError
+
+    request = httpx.Request(
+        "POST", "https://secret-key@models.internal/v1/chat/completions",
+    )
+    if failure_kind.startswith("http_"):
+        status = 429 if failure_kind == "http_4xx" else 503
+        error = APIStatusError(
+            "secret response body: api-key-123",
+            response=httpx.Response(status, request=request, text="secret response body"),
+            body={"secret": "api-key-123"},
+        )
+    elif failure_kind == "timeout":
+        error = APITimeoutError(request)
+    else:
+        error = APIConnectionError(message="secret endpoint api-key-123", request=request)
+
+    class Completions:
+        async def create(self, **_kwargs):
+            raise error
+
+    client = translate.HardenedLLMClient({})
+    monkeypatch.setattr(
+        client, "_client",
+        lambda *_args: SimpleNamespace(chat=SimpleNamespace(completions=Completions())),
+    )
+    cfg = {
+        "base_url": "https://models.internal/v1", "api_key": "api-key-123",
+        "temperature": 0.1, "timeout": 1,
+    }
+    with pytest.raises(RuntimeError) as caught:
+        asyncio.run(client._call([], "private-model", cfg, attempts=1))
+
+    assert str(caught.value) == "私有模型调用失败"
+    assert translate.classify_model_failure(caught.value) == expected
+    rendered = str(caught.value)
+    assert "models.internal" not in rendered
+    assert "api-key-123" not in rendered
+    assert "secret response body" not in rendered
+
+
+def test_hardened_client_keeps_retry_and_response_format_behavior(monkeypatch):
+    calls: list[dict] = []
+    delays: list[int] = []
+
+    class Completions:
+        async def create(self, **kwargs):
+            calls.append(kwargs)
+            if len(calls) == 1:
+                raise httpx.ConnectError("temporary private detail")
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content='{"ok": true}'))],
+            )
+
+    client = translate.HardenedLLMClient({})
+    monkeypatch.setattr(
+        client, "_client",
+        lambda *_args: SimpleNamespace(chat=SimpleNamespace(completions=Completions())),
+    )
+
+    async def record_sleep(delay):
+        delays.append(delay)
+
+    monkeypatch.setattr(translate.asyncio, "sleep", record_sleep)
+    result = asyncio.run(client._call(
+        [{"role": "user", "content": "x"}], "private-model",
+        {
+            "base_url": "https://models.internal/v1", "api_key": "secret",
+            "temperature": 0.2, "timeout": 3,
+        },
+        {"type": "json_object"}, attempts=2,
+    ))
+
+    assert result == '{"ok": true}'
+    assert len(calls) == 2
+    assert delays == [1]
+    assert calls[0]["response_format"] == {"type": "json_object"}
+    assert calls[0]["messages"] == [{"role": "user", "content": "x"}]
+    assert calls[0]["model"] == "private-model"
+
+
 @pytest.mark.parametrize("core_error,httpx_type", [
     ("WriteTimeout", httpx.WriteTimeout), ("PoolTimeout", httpx.PoolTimeout),
     ("ReadError", httpx.ReadError), ("WriteError", httpx.WriteError),
