@@ -288,6 +288,9 @@ class PinnedAsyncTransport(httpx.AsyncBaseTransport):
         validate_http_stack_versions()
         self._pool = httpcore.AsyncConnectionPool(
             ssl_context=httpx.create_ssl_context(verify=True, trust_env=False),
+            max_connections=10,
+            max_keepalive_connections=0,
+            keepalive_expiry=0,
             retries=0,
             network_backend=PinnedNetworkBackend(pins, delegate=delegate),
         )

@@ -123,6 +123,148 @@ def test_pinned_transport_preserves_host_and_tls_sni_without_network():
     assert b"host: models.internal" in b"".join(events["writes"]).lower()
 
 
+def test_pinned_transport_reconnects_after_gateway_closes_first_response():
+    import httpcore
+
+    events = {"tcp": [], "sni": [], "writes": [], "closed": 0}
+
+    class Stream:
+        def __init__(self):
+            self.responded = False
+
+        async def read(self, _max_bytes, timeout=None):
+            if not self.responded:
+                self.responded = True
+                return b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}"
+            return b""
+
+        async def write(self, buffer, timeout=None):
+            if self.responded:
+                raise httpcore.WriteError("gateway closed keep-alive connection")
+            events["writes"].append(buffer)
+
+        async def aclose(self):
+            events["closed"] += 1
+
+        async def start_tls(self, ssl_context, server_hostname=None, timeout=None):
+            events["sni"].append(server_hostname)
+            return self
+
+        def get_extra_info(self, info):
+            return False if info == "is_readable" else None
+
+    class Delegate:
+        async def connect_tcp(self, host, port, **kwargs):
+            events["tcp"].append((host, port))
+            return Stream()
+
+        async def connect_unix_socket(self, *args, **kwargs):
+            raise AssertionError
+
+        async def sleep(self, _seconds):
+            pass
+
+    transport = translate.PinnedAsyncTransport(
+        {("models.internal", 443): ("10.3.4.5",)}, delegate=Delegate(),
+    )
+
+    async def requests():
+        async with httpx.AsyncClient(transport=transport) as client:
+            first = await client.get("https://models.internal/v1/first")
+            second = await client.get("https://models.internal/v1/second")
+            assert first.status_code == second.status_code == 200
+
+    asyncio.run(requests())
+    assert events["tcp"] == [("10.3.4.5", 443), ("10.3.4.5", 443)]
+    assert events["sni"] == ["models.internal", "models.internal"]
+    writes = b"".join(events["writes"]).lower()
+    assert writes.count(b"host: models.internal") == 2
+    assert events["closed"] == 2
+
+
+def test_pinned_transport_keeps_connection_limit_and_closes_pool(monkeypatch):
+    import httpcore
+
+    captured = {}
+
+    class Pool:
+        async def handle_async_request(self, _request):
+            raise AssertionError
+
+        async def aclose(self):
+            captured["closed"] = captured.get("closed", 0) + 1
+
+    def pool_factory(**kwargs):
+        captured.update(kwargs)
+        return Pool()
+
+    monkeypatch.setattr(httpcore, "AsyncConnectionPool", pool_factory)
+    transport = translate.PinnedAsyncTransport({("models.internal", 443): ("10.3.4.5",)})
+    asyncio.run(transport.aclose())
+    assert captured["max_connections"] == 10
+    assert captured["max_keepalive_connections"] == 0
+    assert captured["keepalive_expiry"] == 0
+    assert captured["closed"] == 1
+
+
+def test_pinned_transport_enforces_ten_connection_concurrency_limit():
+    state = {"active": 0, "maximum": 0}
+
+    class Stream:
+        def __init__(self):
+            self.responded = False
+
+        async def read(self, _max_bytes, timeout=None):
+            if not self.responded:
+                self.responded = True
+                return b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}"
+            return b""
+
+        async def write(self, _buffer, timeout=None):
+            pass
+
+        async def aclose(self):
+            state["active"] -= 1
+
+        async def start_tls(self, ssl_context, server_hostname=None, timeout=None):
+            return self
+
+        def get_extra_info(self, info):
+            return False if info == "is_readable" else None
+
+    class Delegate:
+        def __init__(self, release):
+            self.release = release
+
+        async def connect_tcp(self, host, port, **kwargs):
+            state["active"] += 1
+            state["maximum"] = max(state["maximum"], state["active"])
+            if state["active"] == 10:
+                self.release.set()
+            await asyncio.wait_for(self.release.wait(), timeout=2)
+            return Stream()
+
+        async def connect_unix_socket(self, *args, **kwargs):
+            raise AssertionError
+
+        async def sleep(self, _seconds):
+            pass
+
+    async def requests():
+        release = asyncio.Event()
+        transport = translate.PinnedAsyncTransport(
+            {("models.internal", 80): ("10.3.4.5",)}, delegate=Delegate(release),
+        )
+        async with httpx.AsyncClient(transport=transport) as client:
+            responses = await asyncio.gather(*(
+                client.get(f"http://models.internal/v1/{index}") for index in range(12)
+            ))
+            assert all(response.status_code == 200 for response in responses)
+
+    asyncio.run(requests())
+    assert state == {"active": 0, "maximum": 10}
+
+
 def test_transport_version_mismatch_fails_closed():
     with pytest.raises(translate.PreflightBlocked, match="版本"):
         translate.validate_http_stack_versions(httpx_version="9.9.9", httpcore_version="1.0.9")
