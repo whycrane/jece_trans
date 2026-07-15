@@ -96,3 +96,21 @@ def test_library_progress_node_contract():
         cwd=ROOT,
         check=True,
     )
+
+
+def test_library_exposes_accessible_progress_surface():
+    template = (ROOT / "web/templates/library.html").read_text(encoding="utf-8")
+    styles = (ROOT / "web/static/app.css").read_text(encoding="utf-8")
+
+    for element_id in (
+        "document-library-app", "document-taskbar", "document-task-filename",
+        "document-task-stage", "document-task-percent", "document-task-meter",
+        "document-task-count", "document-task-warning", "document-task-live",
+    ):
+        assert f'id="{element_id}"' in template
+    assert template.count("data-stage-index=") == 5
+    assert 'role="progressbar"' in template
+    assert 'aria-live="polite"' in template
+    assert ".document-taskbar" in styles
+    assert ".document-task-meter.indeterminate" in styles
+    assert "prefers-reduced-motion" in styles
