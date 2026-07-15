@@ -7,7 +7,6 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import tempfile
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -22,13 +21,11 @@ import jobs
 from config import BASE_DIR, OUTPUT_DIR, UPLOAD_DIR, settings
 from core.doc_translator import SUPPORTED as DOC_EXTS
 from core.doc_translator import translate_document
-from core.engineering_context import DomainProfile, TaskTermPlan
 from core.excel_translator import translate_excel
 from core.bbox_client import detect_text_boxes
 from core.llm_client import llm
-from core.model_profiles import public_profiles
-from core.ocr_adapters import paddle_region, unlimited_pages, vision_review
-from core.mineru_client import parse_document
+from core.model_profiles import get_profile, public_profiles
+from core.service_capability_tests import profile_role, run_capability
 from auth import AuthenticationRequired, current_admin, current_user
 from database import get_db, init_db
 from document_api import router as document_router
@@ -435,6 +432,14 @@ def _masked(cfg: dict) -> dict:
     out["ocr_status_view"] = _ocr_status(cfg)
     out["bbox_status_view"] = _bbox_status(cfg)
     out["model_profiles"] = public_profiles(cfg)
+    out["service_statuses"] = {
+        role: config_store.service_test_view(role, get_profile(role, cfg))
+        for role in (
+            "translation_model", "general_vision_model", "mineru_api",
+            "paddle_ocr_vl", "unlimited_ocr",
+        )
+    }
+    out.pop("service_test_results", None)
     return out
 
 
@@ -465,12 +470,17 @@ def _resolve(body: dict) -> dict:
             if not patch.get("api_key") or patch.get("api_key") == MASK:
                 item["api_key"] = old.get("api_key", "")
             if item.get("base_url"):
-                # MinerU is a REST parser service. Other profiles are OpenAI-compatible.
-                item["base_url"] = (item["base_url"].strip().rstrip("/") if role == "mineru_api"
-                                    else _normalize_base_url(item["base_url"]))
+                item["base_url"] = _normalize_profile_url(role, item["base_url"])
             merged[role] = item
         cfg["model_profiles"] = merged
-    return cfg
+    return config_store.normalize_runtime(cfg)
+
+
+def _normalize_profile_url(role: str, base_url: str) -> str:
+    value = (base_url or "").strip().rstrip("/")
+    if role in {"mineru_api", "paddle_ocr_vl"}:
+        return value
+    return _normalize_base_url(value)
 
 
 def _normalize_base_url(base_url: str) -> str:
@@ -604,6 +614,36 @@ async def admin_save_config(body: dict):
     return _masked(saved)
 
 
+@app.post(
+    "/api/admin/service-test/{service}/{capability}",
+    dependencies=[Depends(current_admin)],
+)
+async def admin_service_test(service: str, capability: str, body: dict):
+    return await _service_test_response(service, capability, body)
+
+
+async def _service_test_response(service: str, capability: str, body: dict) -> dict:
+    try:
+        role = profile_role(service, capability)
+    except ValueError as err:
+        raise HTTPException(404, str(err)) from err
+    cfg = _resolve(body)
+    result = await run_capability(service, capability, cfg, client=llm)
+    profile = get_profile(role, cfg)
+    config_store.record_service_test(
+        role,
+        capability,
+        profile,
+        {
+            "status": result.status,
+            "latency_ms": result.latency_ms,
+            "tested_at": result.tested_at,
+            "error": result.error,
+        },
+    )
+    return {**result.to_public(), "config": _masked(cfg)}
+
+
 @app.post("/api/admin/models", dependencies=[Depends(current_admin)])
 async def admin_list_models(body: dict):
     cfg = _resolve(body)
@@ -620,48 +660,17 @@ async def admin_list_models(body: dict):
 
 @app.post("/api/admin/test", dependencies=[Depends(current_admin)])
 async def admin_test(body: dict):
-    cfg = _resolve(body)
-    try:
-        _validate_for_test(cfg)
-        out = await llm.translate_text("Centrifugal pump and control valve.", cfg=cfg)
-        if cfg.get("use_mock"):
-            config_store.save(cfg)
-            saved = config_store.mark_connection("mock")
-        else:
-            config_store.save(cfg)
-            saved = config_store.mark_connection("connected")
-        return {"ok": True, "sample": out, "config": _masked(saved)}
-    except Exception as err:  # noqa: BLE001
-        msg = err.detail if isinstance(err, HTTPException) else str(err)
-        if not cfg.get("use_mock"):
-            current = config_store.get()
-            if _same_connection_inputs(current, cfg):
-                saved = config_store.mark_connection("failed", msg)
-            else:
-                saved = {**cfg, "connection_status": "failed", "connection_error": msg, "connected_at": ""}
-            return {"ok": False, "error": msg, "config": _masked(saved)}
-        return {"ok": False, "error": msg, "config": _masked(config_store.get())}
+    result = await _service_test_response("openai", "translation", body)
+    return _compat_test_response(result)
 
 
 @app.post("/api/admin/test-ocr", dependencies=[Depends(current_admin)])
 async def admin_test_ocr(body: dict):
     cfg = _resolve(body)
-    try:
-        _validate_for_ocr_test(cfg)
-        text = (await llm.ocr_extract(_sample_ocr_png(), cfg)).strip()
-        if not text:
-            raise RuntimeError("OCR 服务返回为空，未识别出测试图片中的英文。")
-        config_store.save(cfg)
-        saved = config_store.mark_ocr("connected")
-        return {"ok": True, "sample": text[:500], "config": _masked(saved)}
-    except Exception as err:  # noqa: BLE001
-        msg = err.detail if isinstance(err, HTTPException) else str(err)
-        current = config_store.get()
-        if _same_ocr_inputs(current, cfg):
-            saved = config_store.mark_ocr("failed", msg)
-        else:
-            saved = {**cfg, "ocr_status": "failed", "ocr_error": msg}
-        return {"ok": False, "error": msg, "config": _masked(saved)}
+    unlimited = get_profile("unlimited_ocr", cfg)
+    pair = ("unlimited-ocr", "single") if unlimited.get("enabled") else ("openai", "vision")
+    result = await _service_test_response(pair[0], pair[1], body)
+    return _compat_test_response(result)
 
 
 @app.post("/api/admin/test-bbox", dependencies=[Depends(current_admin)])
@@ -696,111 +705,34 @@ async def admin_test_bbox(body: dict):
 
 @app.post("/api/admin/profile-test/{role}", dependencies=[Depends(current_admin)])
 async def admin_test_profile(role: str, body: dict):
-    cfg = _resolve(body)
-    profile = (cfg.get("model_profiles") or {}).get(role)
-    if not profile:
+    mapping = {
+        "translation_model": [("openai", "translation")],
+        "engineering_context_model": [("openai", "translation")],
+        "text_review_model": [("openai", "translation")],
+        "general_vision_model": [("openai", "vision")],
+        "vision_review_model": [("openai", "vision")],
+        "mineru_api": [("mineru", "health"), ("mineru", "parse")],
+        "mineru_vlm": [("mineru", "health"), ("mineru", "parse")],
+        "paddle_ocr_vl": [("paddleocr-vl", "layout")],
+        "unlimited_ocr": [("unlimited-ocr", "single"), ("unlimited-ocr", "multi")],
+    }
+    if role not in mapping:
         raise HTTPException(404, "未知模型角色")
-    if not profile.get("enabled"):
-        raise HTTPException(400, "该模型角色尚未启用")
-    try:
-        if role in {"mineru_api", "mineru_vlm"}:
-            with tempfile.TemporaryDirectory() as tmp:
-                root = Path(tmp)
-                pdf = _sample_capability_pdf(root / "capability.pdf")
-                ir = await parse_document(pdf, root / "result", "capability-test", cfg)
-                kinds = sorted({b.type for b in ir.blocks})
-                if not ir.blocks:
-                    raise RuntimeError("MinerU真实解析返回空文档")
-                sample = f"真实解析成功：{ir.page_count}页、{len(ir.blocks)}块，类型 {','.join(kinds)}"
-        elif role == "paddle_ocr_vl":
-            cfg["model_profiles"][role] = profile
-            results = {task: await paddle_region(_sample_ocr_png(), task, cfg)
-                       for task in ("ocr", "table", "chart", "spotting")}
-            missing = [task for task, result in results.items() if not result.get("raw")]
-            if missing:
-                raise RuntimeError("以下真实能力返回为空：" + ",".join(missing))
-            sample = "真实区域任务成功：ocr/table/chart/spotting"
-        elif role == "unlimited_ocr":
-            cfg["model_profiles"][role] = profile
-            one = await unlimited_pages([_sample_ocr_png()], cfg)
-            two = await unlimited_pages([_sample_ocr_png(), _sample_ocr_png()], cfg)
-            if not one.get("text") or not two.get("text"):
-                raise RuntimeError("单页gundam或双页base真实解析返回为空")
-            sample = "真实解析成功：单页gundam + 双页base"
-        elif role == "vision_review_model":
-            cfg["model_profiles"][role] = profile
-            result = await vision_review(_sample_ocr_png(), {"labels": [{"text": "Pressure", "bbox": [0, 0, 1, 1]}]}, cfg)
-            if not result.get("summary"):
-                raise RuntimeError("视觉复核未返回结构化说明")
-            sample = result["summary"][:500]
-        elif role == "translation_model":
-            domain_raw = await llm.structured_json(
-                "你是化工工程专业识别器，只输出严格 JSON。",
-                "识别样例 control valve datasheet 的行业、专业、文档类型、子领域、置信度、证据和提示画像。",
-                cfg=cfg, role="translation_model",
-            )
-            DomainProfile.from_dict(domain_raw)
-            terms_raw = await llm.structured_json(
-                "你是化工工程术语规划器，只输出严格 JSON。",
-                "为 control valve 制定含 source、target、category、confidence、protected、ambiguous 的 terms 数组。",
-                cfg=cfg, role="translation_model",
-            )
-            required_term_fields = {
-                "source", "target", "category", "confidence", "protected", "ambiguous",
-            }
-            raw_terms = terms_raw.get("terms") if isinstance(terms_raw, dict) else None
-            if not isinstance(raw_terms, list):
-                raise RuntimeError("术语计划缺少 terms 数组")
-            for index, raw_term in enumerate(raw_terms):
-                if not isinstance(raw_term, dict):
-                    raise RuntimeError(f"术语计划第 {index + 1} 项不是 JSON 对象")
-                missing = sorted(required_term_fields - raw_term.keys())
-                if missing:
-                    raise RuntimeError(
-                        f"术语计划第 {index + 1} 项缺少必需字段：{','.join(missing)}"
-                    )
-            plan = TaskTermPlan.from_dict(terms_raw)
-            if not plan.terms:
-                raise RuntimeError("术语计划未返回术语")
-            expected = {"cap-001", "cap-009"}
-            pairs = await llm.translate_engineering_batch({
-                "cap-001": "control valve",
-                "cap-009": "design pressure 2.5 MPa",
-            }, cfg=cfg)
-            keys = [key for key, value in pairs if isinstance(key, str) and isinstance(value, str) and value.strip()]
-            if len(keys) != len(expected) or len(set(keys)) != len(keys) or set(keys) != expected:
-                raise RuntimeError("结构化翻译 ID 被修改、遗漏、增加、重复或译文为空")
-            sample = "专业识别 JSON、术语计划 JSON、稳定 ID 结构化翻译均通过"
-        else:
-            from openai import AsyncOpenAI
-            client = AsyncOpenAI(base_url=profile["base_url"], api_key=profile.get("api_key") or "EMPTY", timeout=30)
-            r = await client.chat.completions.create(
-                model=profile["model"], temperature=0,
-                messages=[{"role": "user", "content": '将以下JSON值英译中，键必须原样返回，只输出JSON：{"blk-001":"control valve","blk-009":"design pressure 2.5 MPa"}'}],
-            )
-            raw = (r.choices[0].message.content or "").strip()
-            if "blk-001" not in raw or "blk-009" not in raw:
-                raise RuntimeError("结构化ID未原样返回")
-            sample = raw[:500]
-        return {"ok": True, "sample": sample, "config": _masked(cfg)}
-    except Exception as err:
-        return {"ok": False, "error": str(err), "config": _masked(cfg)}
+    results = [await _service_test_response(service, capability, body)
+               for service, capability in mapping[role]]
+    ok = all(result.get("ok") for result in results)
+    return {
+        "ok": ok,
+        "sample": "；".join(str(result.get("summary") or "") for result in results if result.get("summary")),
+        "error": "；".join(str(result.get("error") or "") for result in results if result.get("error")),
+        "config": results[-1]["config"],
+    }
 
 
-def _sample_capability_pdf(path: Path) -> Path:
-    import fitz
-    doc = fitz.open()
-    page = doc.new_page(width=595, height=842)
-    page.insert_text((50, 70), "Process Design Basis", fontsize=16)
-    page.insert_textbox(fitz.Rect(50, 90, 540, 155), "The control valve design pressure is 2.5 MPa.", fontsize=11)
-    for x in (50, 210, 370, 540):
-        page.draw_line((x, 190), (x, 260))
-    for y in (190, 225, 260):
-        page.draw_line((50, y), (540, y))
-    page.insert_text((60, 215), "Tag")
-    page.insert_text((220, 215), "Service")
-    page.insert_text((380, 215), "Pressure")
-    page.insert_image(fitz.Rect(50, 300, 470, 460), stream=_sample_ocr_png())
-    doc.save(path)
-    doc.close()
-    return path
+def _compat_test_response(result: dict) -> dict:
+    return {
+        "ok": bool(result.get("ok")),
+        "sample": str(result.get("summary") or ""),
+        "error": str(result.get("error") or ""),
+        "config": result.get("config") or {},
+    }

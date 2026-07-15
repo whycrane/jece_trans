@@ -1,7 +1,15 @@
 import json
 
 import config_store
+from fastapi.testclient import TestClient
+
+import app as app_module
+from app import app
+from auth import current_user
 from core.model_profiles import public_profiles, resolve_profile
+from core.service_capability_tests import CapabilityResult
+from database import get_db
+from models import User
 
 
 def _use_store(tmp_path, monkeypatch, payload=None):
@@ -135,3 +143,47 @@ def test_service_test_result_is_invalidated_by_key_change(tmp_path, monkeypatch)
     )["status"] == "unverified"
     stored = path.read_text(encoding="utf-8")
     assert "secret-a" not in stored.split('"service_test_results"', 1)[1]
+
+
+def test_service_test_uses_unsaved_values_without_activating_them(
+    tmp_path, monkeypatch, db_session
+):
+    _use_store(tmp_path, monkeypatch)
+    original = config_store.get()
+    admin = db_session.query(User).filter_by(username="service.admin").one_or_none()
+    if admin is None:
+        admin = User(username="service.admin", display_name="管理员", is_admin=True)
+        db_session.add(admin)
+        db_session.flush()
+    app.dependency_overrides[get_db] = lambda: db_session
+    app.dependency_overrides[current_user] = lambda: admin
+
+    async def fake_run(service, capability, cfg, client=None):
+        assert cfg["model_profiles"]["translation_model"]["base_url"] == "http://unsaved/v1"
+        return CapabilityResult(
+            True, "connected", service, capability, 12, "测试通过", "",
+            "2026-07-15T00:00:00+00:00",
+        )
+
+    monkeypatch.setattr(app_module, "run_capability", fake_run)
+    body = {
+        "use_mock": False,
+        "model_profiles": {"translation_model": {
+            "enabled": True,
+            "base_url": "http://unsaved/v1",
+            "api_key": "unsaved-secret",
+            "model": "translation",
+        }},
+    }
+    try:
+        response = TestClient(app).post(
+            "/api/admin/service-test/openai/translation", json=body
+        )
+    finally:
+        app.dependency_overrides.clear()
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["ok"] is True
+    assert payload["config"]["model_profiles"]["translation_model"]["api_key"] == "********"
+    assert config_store.get()["base_url"] == original["base_url"]

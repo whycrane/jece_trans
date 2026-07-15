@@ -10,6 +10,7 @@ import hashlib
 import os
 import tempfile
 import threading
+from copy import deepcopy
 from datetime import datetime, timezone
 
 from config import CONFIG_PATH, LLM_DEFAULTS
@@ -48,7 +49,14 @@ def get() -> dict:
             _cache = _load_current()
             if not CONFIG_PATH.exists():
                 _write(_cache)
-        return dict(_cache)
+        return deepcopy(_cache)
+
+
+def normalize_runtime(cfg: dict) -> dict:
+    """Return a normalized copy of submitted, not-yet-active runtime configuration."""
+    current = {k: deepcopy(cfg.get(k, LLM_DEFAULTS[k])) for k in _ALLOWED}
+    _normalize(current)
+    return current
 
 
 def save(patch: dict) -> dict:
