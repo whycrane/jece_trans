@@ -94,6 +94,23 @@ class TranslationQualityBlocked(PreflightBlocked):
     """A completed translator reported fallback units or failed critical QA."""
 
 
+MODEL_FAILURE_CATEGORIES = frozenset({
+    "connect_timeout", "read_timeout", "write_timeout", "pool_timeout",
+    "connect_error", "read_error", "write_error", "http_4xx", "http_5xx",
+    "protocol", "other",
+})
+
+
+class PrivateModelCallError(RuntimeError):
+    """Sanitised model failure carrying only a bounded diagnostic category."""
+
+    def __init__(self, category: str) -> None:
+        if category not in MODEL_FAILURE_CATEGORIES:
+            raise ValueError("不支持的模型失败类别")
+        self.category = category
+        super().__init__("私有模型调用失败")
+
+
 @dataclass(frozen=True)
 class EndpointCheck:
     address_class: str
@@ -364,16 +381,17 @@ class HardenedLLMClient(LLMClient):
         if response_format:
             kwargs["response_format"] = response_format
         client = self._client(cfg["base_url"], cfg["api_key"], cfg.get("timeout"))
-        last_err: Exception | None = None
+        failure_category = "other"
         total_attempts = max(1, settings.max_retries if attempts is None else attempts)
         for attempt in range(total_attempts):
             try:
                 response = await client.chat.completions.create(**kwargs)
                 return response.choices[0].message.content or ""
             except Exception as err:
-                last_err = err
+                failure_category = _classify_raw_model_failure(err)
+                del err
                 await asyncio.sleep(min(2**attempt, 10))
-        raise RuntimeError("私有模型调用失败") from last_err
+        raise PrivateModelCallError(failure_category) from None
 
     async def close(self) -> None:
         for client in tuple(self._clients.values()):
@@ -591,8 +609,8 @@ async def run(output_dir: Path = DEFAULT_OUTPUT_DIR) -> list[Path]:
     return [output_dir / name for spec in SAMPLE_SPECS for name in (spec.output_name, spec.report_name)]
 
 
-def classify_model_failure(exc: BaseException) -> str:
-    """Return a bounded category without serialising exception messages."""
+def _classify_raw_model_failure(exc: BaseException) -> str:
+    """Immediately reduce an SDK/transport failure to a bounded category."""
     import httpx
     try:
         from openai import APIConnectionError, APITimeoutError, APIStatusError
@@ -614,6 +632,13 @@ def classify_model_failure(exc: BaseException) -> str:
     if status is not None: return "http_4xx" if 400 <= status < 500 else "http_5xx" if status >= 500 else "protocol"
     if any(isinstance(item, (httpx.ProtocolError, httpx.RemoteProtocolError)) for item in chain): return "protocol"
     return "other"
+
+
+def classify_model_failure(exc: BaseException) -> str:
+    """Return a bounded category without serialising exception messages."""
+    if isinstance(exc, PrivateModelCallError):
+        return exc.category
+    return _classify_raw_model_failure(exc)
 
 
 def main() -> int:

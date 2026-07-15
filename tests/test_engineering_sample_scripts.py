@@ -9,6 +9,7 @@ import socket
 import subprocess
 import threading
 import time
+import traceback
 from types import SimpleNamespace
 import zipfile
 from pathlib import Path
@@ -193,7 +194,7 @@ def test_extended_transport_errors_never_fall_to_other(error, expected):
     ("timeout", "connect_timeout"),
     ("connection", "connect_error"),
 ])
-def test_hardened_client_preserves_failure_cause_for_safe_classification(
+def test_hardened_client_discards_failure_cause_after_safe_classification(
     monkeypatch, failure_kind: str, expected: str,
 ):
     from openai import APIConnectionError, APIStatusError, APITimeoutError
@@ -226,15 +227,33 @@ def test_hardened_client_preserves_failure_cause_for_safe_classification(
         "base_url": "https://models.internal/v1", "api_key": "api-key-123",
         "temperature": 0.1, "timeout": 1,
     }
-    with pytest.raises(RuntimeError) as caught:
+    with pytest.raises(translate.PrivateModelCallError) as caught:
         asyncio.run(client._call([], "private-model", cfg, attempts=1))
 
     assert str(caught.value) == "私有模型调用失败"
     assert translate.classify_model_failure(caught.value) == expected
-    rendered = str(caught.value)
-    assert "models.internal" not in rendered
-    assert "api-key-123" not in rendered
-    assert "secret response body" not in rendered
+    assert caught.value.category == expected
+    assert caught.value.__cause__ is None
+    assert caught.value.__context__ is None
+    rendered = "\n".join((
+        str(caught.value), repr(caught.value),
+        "".join(traceback.format_exception(caught.value)),
+    ))
+    for secret in ("models.internal", "secret-key", "api-key-123", "secret response body"):
+        assert secret not in rendered
+    current_tb = caught.value.__traceback__
+    while current_tb is not None:
+        frame_locals = current_tb.tb_frame.f_locals
+        if current_tb.tb_frame.f_code.co_name == "_call":
+            assert all(value is not error for value in frame_locals.values())
+            assert "last_err" not in frame_locals
+            assert "err" not in frame_locals
+        current_tb = current_tb.tb_next
+
+
+def test_private_model_error_rejects_unbounded_category():
+    with pytest.raises(ValueError, match="类别"):
+        translate.PrivateModelCallError("secret endpoint detail")
 
 
 def test_hardened_client_keeps_retry_and_response_format_behavior(monkeypatch):
