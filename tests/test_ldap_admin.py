@@ -291,6 +291,17 @@ def test_unauthenticated_admin_page_redirects_to_login():
     assert response.headers["location"] == "/login"
 
 
+def test_unauthenticated_html_page_redirects_to_login_but_api_stays_unauthorized():
+    client = TestClient(app, follow_redirects=False)
+
+    page = client.get("/documents", headers={"accept": "text/html"})
+    api = client.get("/api/documents", headers={"accept": "application/json"})
+
+    assert page.status_code == 303
+    assert page.headers["location"] == "/login"
+    assert api.status_code == 401
+
+
 def test_separate_admin_password_routes_are_removed():
     client = TestClient(app)
 

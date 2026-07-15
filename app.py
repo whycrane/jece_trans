@@ -54,6 +54,17 @@ app.add_middleware(
     paths={"/api/engineering-excel", "/api/documents", "/api/excel", "/api/document"},
 )
 
+
+@app.exception_handler(HTTPException)
+async def http_exception_response(request: Request, exc: HTTPException):
+    """Send unauthenticated browser pages to LDAP login without changing API 401s."""
+    accepts_html = "text/html" in request.headers.get("accept", "").lower()
+    if exc.status_code == 401 and request.method == "GET" and accepts_html:
+        return RedirectResponse("/login", status_code=303)
+    return JSONResponse(
+        {"detail": exc.detail}, status_code=exc.status_code, headers=exc.headers
+    )
+
 # 安全：部署前若仍用默认本地管理员密码/会话密钥，醒目告警
 if settings.admin_password == "admin" or settings.session_secret == "change-me-please":
     logging.getLogger("uvicorn.error").warning(
