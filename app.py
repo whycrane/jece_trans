@@ -55,11 +55,20 @@ app.add_middleware(
 )
 
 
+def _is_api_path(path: str) -> bool:
+    return path == "/api" or path.startswith("/api/")
+
+
 @app.exception_handler(HTTPException)
 async def http_exception_response(request: Request, exc: HTTPException):
     """Send unauthenticated browser pages to LDAP login without changing API 401s."""
     accepts_html = "text/html" in request.headers.get("accept", "").lower()
-    if exc.status_code == 401 and request.method == "GET" and accepts_html:
+    if (
+        exc.status_code == 401
+        and request.method == "GET"
+        and accepts_html
+        and not _is_api_path(request.url.path)
+    ):
         return RedirectResponse("/login", status_code=303)
     return JSONResponse(
         {"detail": exc.detail}, status_code=exc.status_code, headers=exc.headers

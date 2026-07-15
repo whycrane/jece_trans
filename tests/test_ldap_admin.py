@@ -5,6 +5,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import select
 
 import auth
+import app as app_module
 import config
 import document_api
 from app import app
@@ -291,15 +292,52 @@ def test_unauthenticated_admin_page_redirects_to_login():
     assert response.headers["location"] == "/login"
 
 
-def test_unauthenticated_html_page_redirects_to_login_but_api_stays_unauthorized():
+def test_unauthenticated_html_page_redirects_to_login():
     client = TestClient(app, follow_redirects=False)
 
     page = client.get("/documents", headers={"accept": "text/html"})
-    api = client.get("/api/documents", headers={"accept": "application/json"})
 
     assert page.status_code == 303
     assert page.headers["location"] == "/login"
-    assert api.status_code == 401
+
+
+@pytest.mark.parametrize("path", ["/api/documents", "/api/jobs/missing", "/api/admin/config"])
+@pytest.mark.parametrize(
+    "accept",
+    [
+        "text/html",
+        "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,*/*;q=0.8",
+    ],
+)
+def test_unauthenticated_api_never_redirects_for_browser_accept(path, accept):
+    response = TestClient(app, follow_redirects=False).get(path, headers={"accept": accept})
+
+    assert response.status_code == 401
+    assert "location" not in response.headers
+
+
+def test_api_path_boundary_does_not_match_apiary():
+    assert app_module._is_api_path("/api") is True
+    assert app_module._is_api_path("/api/documents") is True
+    assert app_module._is_api_path("/apiary") is False
+
+
+def test_unauthenticated_post_page_is_not_redirected():
+    response = TestClient(app, follow_redirects=False).post(
+        "/documents", headers={"accept": "text/html"}
+    )
+
+    assert response.status_code == 405
+    assert "location" not in response.headers
+
+
+def test_unauthenticated_post_api_stays_unauthorized():
+    response = TestClient(app, follow_redirects=False).post(
+        "/api/tasks/missing/cancel", headers={"accept": "text/html"}
+    )
+
+    assert response.status_code == 401
+    assert "location" not in response.headers
 
 
 def test_separate_admin_password_routes_are_removed():
