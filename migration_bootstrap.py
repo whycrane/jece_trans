@@ -6,6 +6,7 @@ from alembic.config import Config
 from sqlalchemy import create_engine, inspect, text
 
 from config import settings
+from models import Base
 
 _REVISION = "20260714_0001"
 _INITIAL = {
@@ -20,20 +21,64 @@ _INITIAL = {
 }
 
 
-def _legacy_initial_schema(engine) -> bool:
+def _has_unique_columns(inspector, table: str, columns: tuple[str, ...]) -> bool:
+    """Accept a database-enforced unique constraint or an equivalent unique index.
+
+    SQLite reflects ``Column(unique=True, index=True)`` as only a unique index,
+    while Alembic's initial migration has a table-level unique constraint too.
+    Both forms protect the identity key; a plain index does not.
+    """
+    expected = tuple(columns)
+    constraints = inspector.get_unique_constraints(table)
+    indexes = inspector.get_indexes(table)
+    return any(tuple(item.get("column_names") or ()) == expected for item in constraints) or any(
+        bool(item.get("unique")) and tuple(item.get("column_names") or ()) == expected
+        for item in indexes
+    )
+
+
+def _matches_schema(engine, expected_tables: dict[str, set[str]], required_unique: dict[str, tuple[tuple[str, ...], ...]]) -> bool:
+    """Require an exact known table/column footprint before stamping a database."""
     inspector = inspect(engine)
     names = set(inspector.get_table_names())
-    allowed = set(_INITIAL) | {"alembic_version"}
-    if names - allowed or not set(_INITIAL).issubset(names):
+    allowed = set(expected_tables) | {"alembic_version"}
+    if names - allowed or not set(expected_tables).issubset(names):
         return False
-    for table, required in _INITIAL.items():
+    for table, required in expected_tables.items():
         if {column["name"] for column in inspector.get_columns(table)} != required:
             return False
-    # Critical initial uniqueness constraints prevent stamping an unrelated DB.
-    unique = {table: {tuple(item["column_names"]) for item in inspector.get_unique_constraints(table)} for table in _INITIAL}
-    return ({("username",)} <= unique["users"] and {("sha256",)} <= unique["assets"]
-            and {("asset_id", "user_id")} <= unique["user_documents"]
-            and {("asset_id", "grantee_id")} <= unique["document_grants"])
+    return all(
+        _has_unique_columns(inspector, table, columns)
+        for table, unique_sets in required_unique.items()
+        for columns in unique_sets
+    )
+
+
+def _legacy_initial_schema(engine) -> bool:
+    return _matches_schema(engine, _INITIAL, {
+        "users": (("username",),),
+        "assets": (("sha256",),),
+        "user_documents": (("asset_id", "user_id"),),
+        "document_grants": (("asset_id", "grantee_id"),),
+    })
+
+
+def _legacy_metadata_schema(engine) -> bool:
+    """Recognize the pre-Alembic SQLite schema made by ``Base.create_all``."""
+    tables = {
+        table.name: {column.name for column in table.columns}
+        for table in Base.metadata.sorted_tables
+    }
+    return _matches_schema(engine, tables, {
+        "users": (("username",),),
+        "assets": (("sha256",),),
+        "user_documents": (("asset_id", "user_id"),),
+        "document_grants": (("asset_id", "grantee_id", "granted_by_id"),),
+        "translation_versions": (("asset_id", "signature"),),
+        "term_memories": (("source_key", "target", "discipline"),),
+        "reading_states": (("user_id", "asset_id"),),
+        "storage_references": (("owner_type", "owner_id", "role", "normalized_path_hash"),),
+    })
 
 
 def upgrade_head() -> None:
@@ -48,6 +93,10 @@ def upgrade_head() -> None:
                 command.upgrade(Config("alembic.ini"), "head")
                 return
         if names <= {"alembic_version"}:
+            command.upgrade(Config("alembic.ini"), "head")
+            return
+        if _legacy_metadata_schema(engine):
+            command.stamp(Config("alembic.ini"), "head")
             command.upgrade(Config("alembic.ini"), "head")
             return
         if not _legacy_initial_schema(engine):

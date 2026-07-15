@@ -407,7 +407,13 @@ def test_reconcile_engineering_repairs_only_controlled_complete_publication(
     ).status_code == 404
 
 
-@pytest.mark.parametrize("case", ("bad_id", "path_escape", "ancestor_symlink", "credential_report", "missing_required_field"))
+@pytest.mark.parametrize(
+    "case",
+    (
+        "bad_id", "path_escape", "ancestor_symlink", "output_symlink", "report_symlink",
+        "credential_report", "missing_required_field",
+    ),
+)
 def test_reconcile_engineering_rejects_untrusted_or_incomplete_publication(
     db_session, users, isolated_paths, monkeypatch, case,
 ):
@@ -421,7 +427,8 @@ def test_reconcile_engineering_rejects_untrusted_or_incomplete_publication(
         root = actual_root
     else:
         root.mkdir()
-    (root / "translated.xlsx").write_bytes(_xlsx_bytes("中文"))
+    output = root / "translated.xlsx"
+    output.write_bytes(_xlsx_bytes("中文"))
     report = {
         "total_text_cells": 1, "translated_cells": 1,
         "skipped_cells": 0, "failed_cells": 0,
@@ -430,7 +437,16 @@ def test_reconcile_engineering_rejects_untrusted_or_incomplete_publication(
         report["nested"] = {"api_key": "secret"}
     if case == "missing_required_field":
         del report["failed_cells"]
-    (root / "quality-report.json").write_text(json.dumps(report), encoding="utf-8")
+    report_path = root / "quality-report.json"
+    report_path.write_text(json.dumps(report), encoding="utf-8")
+    if case == "output_symlink":
+        staged = root / "staged.xlsx"
+        output.rename(staged)
+        output.symlink_to(staged.name)
+    if case == "report_symlink":
+        staged = root / "staged.json"
+        report_path.rename(staged)
+        report_path.symlink_to(staged.name)
     task = TaskRecord(id=task_id, kind="engineering_excel", user_id=alice.id, status="running")
     db_session.add(task); db_session.commit()
     monkeypatch.setattr(task_queue, "DATA_DIR", isolated_paths.data)
@@ -448,6 +464,23 @@ def test_reconcile_engineering_rejects_untrusted_or_incomplete_publication(
     saved = db_session.get(TaskRecord, task_id)
     assert saved.status == "error" and saved.result == {}
     assert saved.error == "worker已结束但翻译结果未完成；原始文档和中间产物仍保留，可安全重试。"
+
+
+@pytest.mark.parametrize(
+    "key",
+    (
+        "api_key", "API-KEY", "apikey", "access_token", "Access-Token",
+        "client_secret", "CLIENT-SECRET", "Authorization", "credential",
+        "credentials", "password", "secret", "service_secret_value",
+    ),
+)
+def test_reconcile_credential_filter_normalizes_sensitive_field_names(key):
+    assert task_queue._contains_credential_key({"outer": [{key: "secret"}]})
+
+
+@pytest.mark.parametrize("key", ("token_count", "secretary"))
+def test_reconcile_credential_filter_allows_non_secret_metric_names(key):
+    assert not task_queue._contains_credential_key({"outer": [{key: 1}]})
 
 
 def test_worker_uses_persistent_services_override_and_safe_result(

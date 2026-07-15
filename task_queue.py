@@ -114,7 +114,9 @@ def _repair_engineering_output(task: TaskRecord) -> dict | None:
     output, report = root / "translated.xlsx", root / "quality-report.json"
     try:
         for candidate in (output, report):
-            if candidate.resolve().parent != root or not candidate.is_file():
+            # ``resolve`` alone would bless a leaf symlink that points back into
+            # this directory. Published artifacts must be ordinary files.
+            if candidate.is_symlink() or candidate.resolve().parent != root or not candidate.is_file():
                 return None
         # Opening the archive rejects an incomplete/garbled publication without
         # accepting a worker-controlled arbitrary path.
@@ -148,13 +150,35 @@ def _repair_engineering_output(task: TaskRecord) -> dict | None:
 def _contains_credential_key(value) -> bool:
     if isinstance(value, dict):
         return any(
-            str(key).lower() in {"api_key", "apikey", "token", "password", "secret"}
+            _is_credential_key(key)
             or _contains_credential_key(item)
             for key, item in value.items()
         )
     if isinstance(value, list):
         return any(_contains_credential_key(item) for item in value)
     return False
+
+
+def _is_credential_key(key) -> bool:
+    """Match credential field names across common casing and separator styles."""
+    raw = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", str(key))
+    parts = tuple(part for part in re.split(r"[^a-z0-9]+", raw.casefold()) if part)
+    normalized = "".join(parts)
+    if normalized in {
+        "apikey", "accesstoken", "clientsecret", "authorization", "credential",
+        "credentials", "password", "secret", "token",
+    }:
+        return True
+    # Preserve harmless metrics such as ``token_count`` while rejecting named
+    # secret-bearing fields (for example ``service_secret_value``). Compound
+    # credential names can appear within a longer metadata field name.
+    pairs = set(zip(parts, parts[1:]))
+    return (
+        ("api", "key") in pairs
+        or ("access", "token") in pairs
+        or ("client", "secret") in pairs
+        or any(part in {"password", "secret", "credential", "credentials", "authorization"} for part in parts)
+    )
 
 
 def reconcile_rq_tasks() -> int:
