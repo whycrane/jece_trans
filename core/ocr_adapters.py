@@ -107,3 +107,32 @@ async def vision_review(image: bytes, recognized: dict, cfg: dict | None = None)
     if isinstance(parsed, dict):
         return {**parsed, "_raw": raw}
     return {"summary": "", "warnings": ["视觉复核结果无法解析"], "_raw": raw}
+
+
+async def vision_adjudicate(
+    image: bytes,
+    candidates: list[dict],
+    constraints: list[str],
+    cfg: dict | None = None,
+) -> dict:
+    """Ask Qwen vision to select supplied English evidence without translating it."""
+    profile = get_profile("vision_review_model", cfg)
+    if not profile.get("enabled") or not profile.get("base_url") or not profile.get("model"):
+        raise RuntimeError("Qwen视觉裁决模型未配置")
+    prompt = (
+        "Select one supplied English OCR candidate using only characters visible in the crop. "
+        "Do not translate and do not rewrite. corrected_text may only repair visible characters. "
+        "Return JSON only with candidate, corrected_text, reason, evidence, confidence.\n"
+        + json.dumps(
+            {"candidates": candidates, "protected_tokens": constraints},
+            ensure_ascii=False,
+        )
+    )
+    raw = await _chat(profile, prompt, [image], role="vision_review_model")
+    parsed = _json_value(raw)
+    if not isinstance(parsed, dict):
+        raise RuntimeError("Qwen视觉裁决未返回JSON对象")
+    allowed = {str(item.get("id")) for item in candidates}
+    if str(parsed.get("candidate")) not in allowed:
+        raise RuntimeError("Qwen视觉裁决选择了不存在的候选")
+    return parsed
