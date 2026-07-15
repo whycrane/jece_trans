@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import shutil
@@ -11,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import zipfile
+import uuid
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Iterable
@@ -24,10 +26,12 @@ if str(ROOT) not in sys.path:
 
 from core.engineering_protection import protect_engineering_text
 from core.ooxml_docx import scan_docx
+from core.ooxml_docx import _paragraph_segments
 from core.ooxml_excel import scan_workbook, workbook_snapshot
 from scripts.translate_engineering_samples import (
     DEFAULT_OUTPUT_DIR, SAMPLE_SPECS, publish_directory, recover_directory_publication,
 )
+from scripts.engineering_sample_quality import validate_quality_report
 
 
 EXPECTED_DOCX_TEXTBOXES = 42
@@ -114,23 +118,26 @@ def _excel_token_mismatches(source: Path, output: Path) -> list[dict[str, str]]:
 
 
 def _docx_token_mismatches(source: Path, output: Path) -> list[dict[str, Any]]:
-    before = {
-        (item.part, item.paragraph_index, item.segment_index): item.text
-        for item in scan_docx(source).items
-    }
-    after = {
-        (item.part, item.paragraph_index, item.segment_index): item.text
-        for item in scan_docx(output).items
-    }
+    before = scan_docx(source).items
+    parser = ET.XMLParser(resolve_entities=False, load_dtd=False, no_network=True)
+    roots: dict[str, ET._Element] = {}
+    with zipfile.ZipFile(output) as archive:
+        for part in {item.part for item in before}:
+            roots[part] = ET.fromstring(archive.read(part), parser=parser)
     failures = []
-    for location, text in before.items():
-        expected = [value for _placeholder, value in protect_engineering_text(text).tokens]
-        translated = after.get(location, "")
+    for item in before:
+        paragraphs = list(roots[item.part].iter(f"{{{W_NS}}}p"))
+        translated = ""
+        if item.paragraph_index < len(paragraphs):
+            segments = _paragraph_segments(paragraphs[item.paragraph_index])
+            if item.segment_index < len(segments):
+                translated = "".join(node.text or "" for node in segments[item.segment_index])
+        expected = [value for _placeholder, value in protect_engineering_text(item.text).tokens]
         if any(translated.count(value) < expected.count(value) for value in set(expected)):
             failures.append({
-                "part": location[0],
-                "paragraph": location[1],
-                "segment": location[2],
+                "part": item.part,
+                "paragraph": item.paragraph_index,
+                "segment": item.segment_index,
             })
     return failures[:2000]
 
@@ -325,7 +332,8 @@ def _single_sheet_copy(source: Path, destination: Path, sheet_index: int) -> Non
 
 
 def render_xlsx_sheets(source: Path, destination: Path, soffice: str) -> dict[str, Any]:
-    sheet_count = len(workbook_snapshot(source).sheet_order)
+    sheet_names = workbook_snapshot(source).sheet_order
+    sheet_count = len(sheet_names)
     pages = 0
     sheets = []
     destination.mkdir(parents=True, exist_ok=True)
@@ -338,7 +346,7 @@ def render_xlsx_sheets(source: Path, destination: Path, soffice: str) -> dict[st
             pdf = _run_soffice(clone, pdf_dir, soffice, RENDER_TIMEOUT_SECONDS)
             sheet_pages = _pdf_to_pngs(pdf, destination / f"sheet-{index + 1:03d}")
             pages += sheet_pages
-            sheets.append({"index": index + 1, "pages": sheet_pages})
+            sheets.append({"index": index + 1, "name": sheet_names[index], "pages": sheet_pages})
     return {"status": "PASS", "sheet_count": sheet_count, "sheets": sheets, "pages": pages}
 
 
@@ -357,14 +365,15 @@ def _quality_summary(path: Path, kind: str) -> dict[str, Any]:
         payload = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
         return {"status": "FAIL", "reason": type(exc).__name__}
-    failed = int(payload.get("failed_cells", payload.get("failed_segments", 0)) or 0)
-    changes = len(payload.get("structural_changes") or [])
-    return {
-        "status": "PASS" if failed == 0 and changes == 0 else "FAIL",
-        "kind": kind,
-        "failed_units": failed,
-        "structural_change_count": changes,
-    }
+    decision = validate_quality_report(kind, payload)
+    return {"kind": kind, **asdict(decision)}
+
+
+def _sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        while chunk := handle.read(1024 * 1024): digest.update(chunk)
+    return digest.hexdigest()
 
 
 def _atomic_json(path: Path, payload: dict[str, Any]) -> None:
@@ -393,6 +402,7 @@ def run(output_dir: Path, soffice: str = "soffice") -> dict[str, Any]:
         raise RuntimeError("LibreOffice/soffice 不可用")
     render_stage = Path(tempfile.mkdtemp(prefix=".render-check-", dir=output_dir))
     try:
+        run_id = uuid.uuid4().hex
         records = []
         render_complete = True
         rendered_pngs = 0
@@ -414,7 +424,8 @@ def run(output_dir: Path, soffice: str = "soffice") -> dict[str, Any]:
                     )
                     same_pages = (
                         source_render["sheet_count"] == output_render["sheet_count"]
-                        and source_render["pages"] == output_render["pages"]
+                        and source_render["sheets"] == output_render["sheets"]
+                        and all(item["pages"] > 0 for item in source_render["sheets"])
                     )
                     render = {
                         "status": "PASS" if same_pages else "FAIL",
@@ -440,25 +451,35 @@ def run(output_dir: Path, soffice: str = "soffice") -> dict[str, Any]:
             records.append({
                 "label": spec.label, "status": status, "structure": structure,
                 "translation_quality": quality, "render": render,
+                "digests": {"source_sha256": _sha256(spec.source), "output_sha256": _sha256(output)},
             })
+        canonical_current = False
         if render_complete:
             manifest = {
                 "status": "PASS",
+                "run_id": run_id,
+                "canonical_current": True,
                 "samples": [
-                    {"label": item["label"], "render": item["render"]}
+                    {"label": item["label"], "render": item["render"], "digests": item["digests"]}
                     for item in records
                 ],
             }
             _atomic_json(render_stage / "manifest.json", manifest)
             rendered_pngs = len(list(render_stage.rglob("*.png")))
             publish_directory(render_stage, render_root)
+            canonical_current = True
         manual_review = {
             "status": "WARN",
-            "message": "PNG 已生成；自动 QA 不代表视觉检查通过，必须逐页人工/视觉复核。",
+            "message": (
+                "本次 PNG 已发布为当前 canonical；必须逐页人工/视觉复核。"
+                if canonical_current else
+                "本次渲染失败；保留的旧 canonical 不属于本次运行，不应据此复核本次结果。"
+            ),
         }
         report = {
             "status": _aggregate((*records, manual_review)),
             "manual_visual_review": manual_review,
+            "render_run": {"run_id": run_id, "canonical_current": canonical_current},
             "samples": records,
             "counts": {
                 "samples": len(records),

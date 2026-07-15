@@ -3,9 +3,12 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import os
 import shutil
 import socket
 import subprocess
+import threading
+import time
 from types import SimpleNamespace
 import zipfile
 from pathlib import Path
@@ -19,6 +22,28 @@ from lxml import etree as ET
 
 from scripts import qa_engineering_outputs as qa
 from scripts import translate_engineering_samples as translate
+from scripts.engineering_sample_quality import validate_quality_report
+from core.ooxml_docx import patch_docx, scan_docx
+
+
+def _good_report(kind: str, **overrides):
+    if kind == "xlsx":
+        value = {
+            "failed_cells": 0, "structural_changes": [], "formula_changes": 0,
+            "english_residual_cells": [], "term_issues": [],
+            "low_confidence_cells": [], "low_confidence_cell_count": 0,
+            "render_check": {"status": "ok", "pages": 1},
+        }
+    else:
+        value = {
+            "failed_segments": 0, "structural_changes": [],
+            "english_residual_paragraph_count": 0, "term_issue_count": 0,
+            "low_confidence_paragraph_count": 0,
+            "textboxes_before": 0, "textboxes_after": 0,
+            "render_check": {"status": "ok", "pages": 1},
+        }
+    value.update(overrides)
+    return value
 
 
 def test_private_endpoint_rejects_public_literal_and_public_dns():
@@ -154,6 +179,29 @@ def test_model_failure_categories_are_bounded_and_do_not_include_details():
         assert translate.classify_model_failure(error) == expected
 
 
+@pytest.mark.parametrize("error,expected", [
+    (httpx.WriteTimeout("x"), "write_timeout"), (httpx.PoolTimeout("x"), "pool_timeout"),
+    (httpx.ReadError("x"), "read_error"), (httpx.WriteError("x"), "write_error"),
+])
+def test_extended_transport_errors_never_fall_to_other(error, expected):
+    assert translate.classify_model_failure(error) == expected
+
+
+@pytest.mark.parametrize("core_error,httpx_type", [
+    ("WriteTimeout", httpx.WriteTimeout), ("PoolTimeout", httpx.PoolTimeout),
+    ("ReadError", httpx.ReadError), ("WriteError", httpx.WriteError),
+])
+def test_pinned_transport_maps_extended_httpcore_errors_offline(core_error: str, httpx_type):
+    import httpcore
+    transport = translate.PinnedAsyncTransport({("models.internal", 443): ("10.0.0.8",)})
+    class Pool:
+        async def handle_async_request(self, _request): raise getattr(httpcore, core_error)("private")
+        async def aclose(self): pass
+    transport._pool = Pool()
+    with pytest.raises(httpx_type):
+        asyncio.run(transport.handle_async_request(httpx.Request("POST", "https://models.internal/v1")))
+
+
 @pytest.mark.parametrize("fail_label", ["instrument", "abbreviations"])
 def test_translation_batch_failure_preserves_previous_complete_directory(
     tmp_path: Path, monkeypatch, fail_label: str,
@@ -178,9 +226,9 @@ def test_translation_batch_failure_preserves_previous_complete_directory(
         if spec.label == fail_label: raise RuntimeError("model unavailable")
         output.write_bytes(b"translated"); report.write_text("{}")
         if spec.kind == "xlsx":
-            payload = {"failed_cells": 0, "structural_changes": [], "formula_changes": 0, "render_check": {"status": "ok"}}
+            payload = _good_report("xlsx")
             return translate.EngineeringExcelResult(output, report, payload)
-        payload = {"failed_segments": 0, "structural_changes": [], "textboxes_before": 0, "textboxes_after": 0, "render_check": {"status": "ok"}}
+        payload = _good_report("docx")
         return translate.LayoutDocxResult(output, report, payload)
     monkeypatch.setattr(translate, "_translate_sample", fake)
     with pytest.raises(RuntimeError):
@@ -235,6 +283,52 @@ def test_directory_publish_first_rename_failure_never_deletes_old_final(tmp_path
     assert {path.name for path in staging.iterdir()} == {"new"}
 
 
+def test_publish_rejects_symlink_and_fsync_failure_before_moving_old(tmp_path: Path, monkeypatch):
+    for mode in ("symlink", "fsync"):
+        root = tmp_path / mode; root.mkdir()
+        final, staging = root / "final", root / "staging"
+        final.mkdir(); (final / "old").write_text("old")
+        staging.mkdir(); (staging / "new").write_text("new")
+        if mode == "symlink": (staging / "link").symlink_to(staging / "new")
+        else:
+            original = translate._fsync_dir
+            monkeypatch.setattr(translate, "_fsync_dir", lambda path: (_ for _ in ()).throw(OSError("fsync")) if path == staging else original(path))
+        with pytest.raises((RuntimeError, OSError)): translate.publish_directory(staging, final)
+        assert (final / "old").is_file()
+        monkeypatch.undo()
+
+
+def test_publish_rejects_cross_device_and_journal_symlink(tmp_path: Path, monkeypatch):
+    final, staging = tmp_path / "final", tmp_path / "staging"
+    final.mkdir(); (final / "old").write_text("old"); staging.mkdir(); (staging / "new").write_text("new")
+    real_lstat = translate.os.lstat
+    def cross(path):
+        value = real_lstat(path)
+        if Path(path) == staging:
+            values = list(value); values[2] += 1; return os.stat_result(values)
+        return value
+    monkeypatch.setattr(translate.os, "lstat", cross)
+    with pytest.raises(RuntimeError): translate.publish_directory(staging, final)
+    assert (final / "old").is_file()
+    monkeypatch.undo()
+    victim = tmp_path / "victim"; victim.write_text("safe")
+    (tmp_path / ".final.publish.json").symlink_to(victim)
+    with pytest.raises(RuntimeError): translate.publish_directory(staging, final)
+    assert victim.read_text() == "safe" and (final / "old").is_file()
+
+
+def test_publication_lock_serializes_sessions(tmp_path: Path):
+    final = tmp_path / "final"; entered = threading.Event(); released = threading.Event()
+    def second():
+        with translate._publication_lock(final): entered.set()
+        released.set()
+    with translate._publication_lock(final):
+        thread = threading.Thread(target=second); thread.start(); time.sleep(0.05)
+        assert not entered.is_set()
+    thread.join(timeout=2)
+    assert entered.is_set() and released.is_set()
+
+
 def test_translation_run_recovers_old_moved_before_preflight_failure(tmp_path: Path, monkeypatch):
     final = tmp_path / "golden"; backup = tmp_path / ".golden.previous"
     backup.mkdir(); (backup / "old").write_text("old")
@@ -254,10 +348,10 @@ def test_qa_recovers_render_old_moved_before_soffice_failure(tmp_path: Path, mon
 
 
 @pytest.mark.parametrize("kind,bad_report", [
-    ("xlsx", {"failed_cells": 1, "structural_changes": [], "formula_changes": 0, "render_check": {"status": "ok"}}),
-    ("xlsx", {"failed_cells": 0, "structural_changes": ["merge"], "formula_changes": 0, "render_check": {"status": "ok"}}),
-    ("docx", {"failed_segments": 1, "structural_changes": [], "textboxes_before": 0, "textboxes_after": 0, "render_check": {"status": "ok"}}),
-    ("docx", {"failed_segments": 0, "structural_changes": ["part"], "textboxes_before": 0, "textboxes_after": 0, "render_check": {"status": "ok"}}),
+    ("xlsx", _good_report("xlsx", failed_cells=1)),
+    ("xlsx", _good_report("xlsx", structural_changes=["merge"])),
+    ("docx", _good_report("docx", failed_segments=1)),
+    ("docx", _good_report("docx", structural_changes=["part"])),
 ])
 def test_translation_quality_gate_rejects_fallback_or_structure_before_publish(
     tmp_path: Path, monkeypatch, kind: str, bad_report: dict,
@@ -284,25 +378,15 @@ def test_translation_quality_gate_rejects_fallback_or_structure_before_publish(
 def test_docx_result_quality_gate_accepts_real_visible_textbox_zero_count(tmp_path: Path):
     spec = translate.SampleSpec("docx", tmp_path / "source.docx", "out.docx", "quality.json", "docx")
     output, report_path = tmp_path / "out.docx", tmp_path / "quality.json"
-    result = translate.LayoutDocxResult(output, report_path, {
-        "failed_segments": 0,
-        "structural_changes": [],
-        "textboxes_before": 0,
-        "textboxes_after": 0,
-        "render_check": {"status": "ok"},
-    })
+    result = translate.LayoutDocxResult(output, report_path, _good_report("docx"))
     translate._validate_translation_result(spec, result)
 
 
 def test_docx_result_quality_gate_rejects_visible_textbox_count_change(tmp_path: Path):
     spec = translate.SampleSpec("docx", tmp_path / "source.docx", "out.docx", "quality.json", "docx")
-    result = translate.LayoutDocxResult(tmp_path / "out.docx", tmp_path / "quality.json", {
-        "failed_segments": 0,
-        "structural_changes": [],
-        "textboxes_before": 0,
-        "textboxes_after": 1,
-        "render_check": {"status": "ok"},
-    })
+    result = translate.LayoutDocxResult(
+        tmp_path / "out.docx", tmp_path / "quality.json", _good_report("docx", textboxes_after=1),
+    )
     with pytest.raises(translate.TranslationQualityBlocked):
         translate._validate_translation_result(spec, result)
 
@@ -312,13 +396,10 @@ def test_docx_result_quality_gate_requires_present_nonnegative_integer_textbox_c
     tmp_path: Path, before, after,
 ):
     spec = translate.SampleSpec("docx", tmp_path / "source.docx", "out.docx", "quality.json", "docx")
-    result = translate.LayoutDocxResult(tmp_path / "out.docx", tmp_path / "quality.json", {
-        "failed_segments": 0,
-        "structural_changes": [],
-        "textboxes_before": before,
-        "textboxes_after": after,
-        "render_check": {"status": "ok"},
-    })
+    result = translate.LayoutDocxResult(
+        tmp_path / "out.docx", tmp_path / "quality.json",
+        _good_report("docx", textboxes_before=before, textboxes_after=after),
+    )
     with pytest.raises(translate.TranslationQualityBlocked):
         translate._validate_translation_result(spec, result)
 
@@ -440,6 +521,31 @@ def test_docx_qa_strictly_validates_raw_and_logical_textboxes(tmp_path: Path):
     assert any(item["name"] == "alternate_textboxes" and item["status"] == "FAIL" for item in failed["checks"])
 
 
+def test_docx_token_check_reads_chinese_output_at_source_segment_location(tmp_path: Path):
+    source, output = tmp_path / "source.docx", tmp_path / "output.docx"
+    doc = Document(); doc.add_paragraph("Flow FI-101 at 12 MPa"); doc.save(source)
+    scan = scan_docx(source)
+    patch_docx(source, output, {item.id: "中文 FI-101，数值 12 MPa" for item in scan.items}, scan=scan)
+    assert qa._docx_token_mismatches(source, output) == []
+    patch_docx(source, output, {item.id: "中文数值" for item in scan.items}, scan=scan)
+    assert qa._docx_token_mismatches(source, output)
+
+
+@pytest.mark.parametrize("kind,patch", [
+    ("xlsx", {}), ("xlsx", {"formula_changes": 1}),
+    ("xlsx", {"render_check": {"status": "warning"}}),
+    ("docx", {}), ("docx", {"textboxes_after": 1}),
+])
+def test_shared_quality_schema_fails_closed_for_missing_or_bad_fields(kind: str, patch: dict):
+    report = {} if not patch else _good_report(kind, **patch)
+    assert validate_quality_report(kind, report).status == "FAIL"
+
+
+def test_shared_quality_schema_surfaces_low_confidence_as_warn():
+    report = _good_report("xlsx", low_confidence_cells=["Sheet#A1"], low_confidence_cell_count=1)
+    assert validate_quality_report("xlsx", report).status == "WARN"
+
+
 @pytest.mark.parametrize("kind,check_name", [("relationship", "relationships"), ("part", "parts"), ("image", "image_relationships")])
 def test_docx_qa_rejects_relationship_part_and_image_changes(tmp_path: Path, kind: str, check_name: str):
     source, output = tmp_path / "source.docx", tmp_path / "output.docx"
@@ -500,14 +606,31 @@ def test_failed_render_keeps_old_complete_render_set(tmp_path: Path, monkeypatch
     old = output_dir / "render-check"; old.mkdir(); (old / "old.marker").write_text("old")
     spec = translate.SampleSpec("one", tmp_path / "source.xlsx", "out.xlsx", "quality.json", "xlsx")
     _xlsx(spec.source); shutil.copy2(spec.source, output_dir / spec.output_name)
-    (output_dir / spec.report_name).write_text('{"failed_cells": 0, "structural_changes": []}')
+    (output_dir / spec.report_name).write_text(json.dumps(_good_report("xlsx")))
     monkeypatch.setattr(qa, "SAMPLE_SPECS", (spec,))
     monkeypatch.setattr(qa.shutil, "which", lambda _value: "/bin/true")
     monkeypatch.setattr(qa, "render_xlsx_sheets", lambda *_a, **_k: (_ for _ in ()).throw(RuntimeError("fail")))
     report = qa.run(output_dir)
     assert report["status"] == "FAIL"
+    assert report["render_run"]["canonical_current"] is False
+    assert "旧 canonical" in report["manual_visual_review"]["message"]
     assert {path.name for path in old.iterdir()} == {"old.marker"}
     assert not list(output_dir.glob(".render-check-*"))
+
+
+def test_xlsx_render_requires_each_sheet_pages_to_match_and_be_positive(tmp_path: Path, monkeypatch):
+    output_dir = tmp_path / "out"; output_dir.mkdir()
+    spec = translate.SampleSpec("one", tmp_path / "source.xlsx", "out.xlsx", "quality.json", "xlsx")
+    _xlsx(spec.source); shutil.copy2(spec.source, output_dir / spec.output_name)
+    (output_dir / spec.report_name).write_text(json.dumps(_good_report("xlsx")))
+    monkeypatch.setattr(qa, "SAMPLE_SPECS", (spec,)); monkeypatch.setattr(qa.shutil, "which", lambda _: "/bin/true")
+    values = iter([
+        {"status": "PASS", "sheet_count": 2, "sheets": [{"index": 1, "name": "A", "pages": 1}, {"index": 2, "name": "B", "pages": 2}], "pages": 3},
+        {"status": "PASS", "sheet_count": 2, "sheets": [{"index": 1, "name": "A", "pages": 2}, {"index": 2, "name": "B", "pages": 1}], "pages": 3},
+    ])
+    monkeypatch.setattr(qa, "render_xlsx_sheets", lambda *_args: next(values))
+    report = qa.run(output_dir)
+    assert report["status"] == "FAIL" and report["render_run"]["canonical_current"] is False
 
 
 def test_successful_render_atomically_replaces_old_set_with_source_output_manifest(tmp_path: Path, monkeypatch):
@@ -515,7 +638,7 @@ def test_successful_render_atomically_replaces_old_set_with_source_output_manife
     old = output_dir / "render-check"; old.mkdir(); (old / "old.marker").write_text("old")
     spec = translate.SampleSpec("one", tmp_path / "source.xlsx", "out.xlsx", "quality.json", "xlsx")
     _xlsx(spec.source); shutil.copy2(spec.source, output_dir / spec.output_name)
-    (output_dir / spec.report_name).write_text('{"failed_cells": 0, "structural_changes": []}')
+    (output_dir / spec.report_name).write_text(json.dumps(_good_report("xlsx")))
     monkeypatch.setattr(qa, "SAMPLE_SPECS", (spec,))
     monkeypatch.setattr(qa.shutil, "which", lambda _value: "/bin/true")
     def render(_source, destination, _binary):
@@ -530,6 +653,9 @@ def test_successful_render_atomically_replaces_old_set_with_source_output_manife
     assert (old / "one" / "output" / "sheet-001" / "page-001.png").is_file()
     manifest = json.loads((old / "manifest.json").read_text())
     assert manifest["status"] == "PASS" and manifest["samples"][0]["label"] == "one"
+    assert manifest["canonical_current"] is True and len(manifest["run_id"]) == 32
+    assert len(manifest["samples"][0]["digests"]["source_sha256"]) == 64
+    assert report["render_run"]["canonical_current"] is True
     assert not (old / "old.marker").exists()
     statuses = []
     def collect(value):
@@ -547,7 +673,7 @@ def test_render_publish_first_rename_failure_preserves_old_render_set(tmp_path: 
     old = output_dir / "render-check"; old.mkdir(); (old / "old.marker").write_text("old")
     spec = translate.SampleSpec("one", tmp_path / "source.xlsx", "out.xlsx", "quality.json", "xlsx")
     _xlsx(spec.source); shutil.copy2(spec.source, output_dir / spec.output_name)
-    (output_dir / spec.report_name).write_text('{"failed_cells": 0, "structural_changes": []}')
+    (output_dir / spec.report_name).write_text(json.dumps(_good_report("xlsx")))
     monkeypatch.setattr(qa, "SAMPLE_SPECS", (spec,))
     monkeypatch.setattr(qa.shutil, "which", lambda _value: "/bin/true")
     def render(_source, destination, _binary):

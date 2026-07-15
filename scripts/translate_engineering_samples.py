@@ -4,14 +4,17 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import fcntl
 import ipaddress
 import json
 import os
 import shutil
 import socket
+import stat
 import sys
 import tempfile
 from dataclasses import dataclass
+from contextlib import contextmanager
 from importlib.metadata import version as package_version
 from pathlib import Path
 from types import MappingProxyType
@@ -35,6 +38,7 @@ from core.llm_client import LLMClient
 from core.model_profiles import resolve_profile
 from core.ooxml_docx import scan_docx
 from core.ooxml_excel import scan_workbook
+from scripts.engineering_sample_quality import validate_quality_report
 
 
 SOURCE_ROOT = Path(
@@ -292,8 +296,16 @@ class PinnedAsyncTransport(httpx.AsyncBaseTransport):
             raise httpx.ConnectTimeout("固定内网端点连接超时", request=request) from exc
         except httpcore.ReadTimeout as exc:
             raise httpx.ReadTimeout("固定内网端点读取超时", request=request) from exc
+        except httpcore.WriteTimeout as exc:
+            raise httpx.WriteTimeout("固定内网端点写入超时", request=request) from exc
+        except httpcore.PoolTimeout as exc:
+            raise httpx.PoolTimeout("固定内网连接池超时", request=request) from exc
         except httpcore.ConnectError as exc:
             raise httpx.ConnectError("固定内网端点连接失败", request=request) from exc
+        except httpcore.ReadError as exc:
+            raise httpx.ReadError("固定内网端点读取失败", request=request) from exc
+        except httpcore.WriteError as exc:
+            raise httpx.WriteError("固定内网端点写入失败", request=request) from exc
         except httpcore.ProtocolError as exc:
             raise httpx.ProtocolError("固定内网端点协议失败", request=request) from exc
         return httpx.Response(
@@ -372,18 +384,66 @@ def _fsync_dir(path: Path) -> None:
 
 
 def _write_publish_journal(path: Path, phase: str) -> None:
-    temporary = path.with_suffix(".tmp")
-    with temporary.open("w", encoding="utf-8") as handle:
-        json.dump({"phase": phase}, handle)
-        handle.flush(); os.fsync(handle.fileno())
-    os.replace(temporary, path); _fsync_dir(path.parent)
+    try:
+        if stat.S_ISLNK(os.lstat(path).st_mode):
+            raise RuntimeError("发布 journal 路径不安全")
+    except FileNotFoundError:
+        pass
+    fd, temporary = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump({"phase": phase}, handle)
+            handle.flush(); os.fsync(handle.fileno())
+        os.replace(temporary, path); _fsync_dir(path.parent)
+    finally:
+        try: os.unlink(temporary)
+        except FileNotFoundError: pass
 
 
-def recover_directory_publication(final: Path) -> None:
-    """Recover the fixed same-filesystem rename transaction after a crash."""
+@contextmanager
+def _publication_lock(final: Path):
+    lock_path = final.parent / f".{final.name}.lock"
+    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+    descriptor = os.open(lock_path, flags, 0o600)
+    try:
+        mode = os.fstat(descriptor).st_mode
+        if not stat.S_ISREG(mode): raise RuntimeError("发布锁文件类型不安全")
+        os.fchmod(descriptor, 0o600)
+        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        yield
+    finally:
+        try: fcntl.flock(descriptor, fcntl.LOCK_UN)
+        finally: os.close(descriptor)
+
+
+def _validate_and_sync_tree(root: Path, parent: Path) -> None:
+    root_stat = os.lstat(root)
+    if not stat.S_ISDIR(root_stat.st_mode) or root_stat.st_dev != os.lstat(parent).st_dev:
+        raise RuntimeError("发布目录不在同一文件系统或类型不安全")
+    directories: list[Path] = []
+    for current, dirnames, filenames in os.walk(root, topdown=True, followlinks=False):
+        current_path = Path(current); directories.append(current_path)
+        for name in (*dirnames, *filenames):
+            path = current_path / name; info = os.lstat(path)
+            if info.st_dev != root_stat.st_dev or not (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode)):
+                raise RuntimeError("发布树包含符号链接、特殊文件或跨文件系统节点")
+            if stat.S_ISREG(info.st_mode):
+                descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+                try: os.fsync(descriptor)
+                finally: os.close(descriptor)
+    for directory in reversed(directories): _fsync_dir(directory)
+    _fsync_dir(parent)
+
+
+def _recover_directory_publication_unlocked(final: Path) -> None:
     parent = final.parent
     backup = parent / f".{final.name}.previous"
     journal = parent / f".{final.name}.publish.json"
+    try:
+        if stat.S_ISLNK(os.lstat(journal).st_mode): raise RuntimeError("发布 journal 路径不安全")
+    except FileNotFoundError:
+        pass
     if not journal.exists():
         if backup.exists() and not final.exists():
             os.replace(backup, final); _fsync_dir(parent)
@@ -398,43 +458,41 @@ def recover_directory_publication(final: Path) -> None:
     journal.unlink(missing_ok=True); _fsync_dir(parent)
 
 
+def recover_directory_publication(final: Path) -> None:
+    """Recover one directory while holding its cross-process publication lock."""
+    with _publication_lock(final):
+        _recover_directory_publication_unlocked(final)
+
+
 def publish_directory(staging: Path, final: Path) -> None:
     """Publish one complete directory or restore the previous complete version."""
     parent = final.parent
     parent.mkdir(parents=True, exist_ok=True)
     backup = parent / f".{final.name}.previous"
     journal = parent / f".{final.name}.publish.json"
-    recover_directory_publication(final)
-    if backup.exists() or journal.exists():
-        raise RuntimeError("目录发布恢复未完成")
-    had_previous = final.exists()
-    old_moved = False
-    published = False
-    _write_publish_journal(journal, "prepared")
-    try:
-        if had_previous:
-            os.replace(final, backup)
-            old_moved = True
+    with _publication_lock(final):
+        _recover_directory_publication_unlocked(final)
+        if backup.exists() or journal.exists(): raise RuntimeError("目录发布恢复未完成")
+        _validate_and_sync_tree(staging, parent)
+        if final.exists(): _validate_and_sync_tree(final, parent)
+        had_previous = final.exists(); old_moved = False; published = False
+        _write_publish_journal(journal, "prepared")
+        try:
+            if had_previous:
+                os.replace(final, backup); old_moved = True; _fsync_dir(parent)
+                _write_publish_journal(journal, "old_moved")
+            os.replace(staging, final); published = True; _fsync_dir(parent)
+            _write_publish_journal(journal, "new_published")
+            if backup.exists(): _remove_tree(backup); _fsync_dir(parent)
+            journal.unlink(missing_ok=True); _fsync_dir(parent)
+        except BaseException:
+            if not published:
+                if old_moved:
+                    if final.exists(): _remove_tree(final)
+                    if backup.exists(): os.replace(backup, final)
+                journal.unlink(missing_ok=True)
             _fsync_dir(parent)
-            _write_publish_journal(journal, "old_moved")
-        os.replace(staging, final); _fsync_dir(parent)
-        published = True
-        _write_publish_journal(journal, "new_published")
-        if backup.exists():
-            _remove_tree(backup); _fsync_dir(parent)
-        journal.unlink(missing_ok=True); _fsync_dir(parent)
-    except BaseException:
-        if not published:
-            if old_moved:
-                if final.exists():
-                    _remove_tree(final)
-                if backup.exists():
-                    os.replace(backup, final)
-            journal.unlink(missing_ok=True)
-        # After staging -> final, the new complete set is the safest visible
-        # version.  Leave the journal/backup for deterministic next-run cleanup.
-        _fsync_dir(parent)
-        raise
+            raise
 
 
 async def _translate_sample(
@@ -456,31 +514,7 @@ def _validate_translation_result(spec: SampleSpec, result: object) -> None:
     expected_type = EngineeringExcelResult if spec.kind == "xlsx" else LayoutDocxResult
     if not isinstance(result, expected_type):
         raise TranslationQualityBlocked("翻译质量门未取得有效结果")
-    report = result.report
-    render_ok = isinstance(report.get("render_check"), Mapping) and report["render_check"].get("status") == "ok"
-    structural_ok = not report.get("structural_changes")
-    if spec.kind == "xlsx":
-        passed = (
-            int(report.get("failed_cells", -1)) == 0
-            and int(report.get("formula_changes", -1)) == 0
-            and structural_ok and render_ok
-        )
-    else:
-        textboxes_before = report.get("textboxes_before")
-        textboxes_after = report.get("textboxes_after")
-        textboxes_ok = (
-            type(textboxes_before) is int
-            and type(textboxes_after) is int
-            and textboxes_before >= 0
-            and textboxes_after >= 0
-            and textboxes_before == textboxes_after
-        )
-        passed = (
-            int(report.get("failed_segments", -1)) == 0
-            and structural_ok and render_ok
-            and textboxes_ok
-        )
-    if not passed:
+    if validate_quality_report(spec.kind, result.report).status == "FAIL":
         raise TranslationQualityBlocked("翻译质量门未通过，拒绝发布")
 
 
@@ -529,7 +563,11 @@ def classify_model_failure(exc: BaseException) -> str:
     if any(isinstance(item, (APITimeoutError, httpx.ConnectTimeout)) for item in chain):
         return "connect_timeout"
     if any(isinstance(item, httpx.ReadTimeout) for item in chain): return "read_timeout"
+    if any(isinstance(item, httpx.WriteTimeout) for item in chain): return "write_timeout"
+    if any(isinstance(item, httpx.PoolTimeout) for item in chain): return "pool_timeout"
     if any(isinstance(item, (APIConnectionError, httpx.ConnectError)) for item in chain): return "connect_error"
+    if any(isinstance(item, httpx.ReadError) for item in chain): return "read_error"
+    if any(isinstance(item, httpx.WriteError) for item in chain): return "write_error"
     status = next((item.status_code for item in chain if isinstance(item, APIStatusError)), None)
     if status is not None: return "http_4xx" if 400 <= status < 500 else "http_5xx" if status >= 500 else "protocol"
     if any(isinstance(item, (httpx.ProtocolError, httpx.RemoteProtocolError)) for item in chain): return "protocol"
