@@ -323,6 +323,25 @@ def _finish_document_terminal(
             task.status, task.stage, task.error = status, stage, error
 
 
+def _publish_running_fallbacks(task_id: str, fallback_events: list[dict]) -> list[dict]:
+    public = [
+        {
+            key: event[key]
+            for key in ("service", "capability", "fallback", "page")
+            if key in event and isinstance(event[key], (str, int))
+        }
+        for event in fallback_events[:100]
+        if isinstance(event, dict)
+    ]
+    if public:
+        update_task(
+            task_id,
+            result={"fallback_events": public},
+            merge_result=True,
+        )
+    return public
+
+
 async def run_document_task_async(task_id: str) -> None:
     seed = _claim_document_task(task_id)
     if seed is None:
@@ -437,10 +456,7 @@ async def run_document_task_async(task_id: str) -> None:
             }
             for event in translated.fallback_events
         ]
-        public_fallback_events = [
-            {key: event[key] for key in ("service", "capability", "fallback", "page")}
-            for event in fallback_events
-        ]
+        public_fallback_events = _publish_running_fallbacks(task_id, fallback_events)
         stats["fallback_count"] = len(fallback_events)
         stats["fallback_events"] = fallback_events
         stats["parse_warnings"] = list(translated.warnings)[:100]

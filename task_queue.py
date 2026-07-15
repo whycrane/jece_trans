@@ -13,6 +13,23 @@ from database import SessionLocal
 from models import TaskRecord, TranslationVersion, new_id, utcnow
 
 
+_PUBLIC_FALLBACK_FIELDS = ("service", "capability", "fallback", "page")
+
+
+def _public_fallback_events(value) -> list[dict]:
+    if not isinstance(value, list):
+        return []
+    return [
+        {
+            key: event[key]
+            for key in _PUBLIC_FALLBACK_FIELDS
+            if key in event and isinstance(event[key], (str, int))
+        }
+        for event in value[:100]
+        if isinstance(event, dict)
+    ]
+
+
 def set_task_result(db: Session, task: TaskRecord, result: dict | None) -> None:
     """Central assignment API; before_flush guarantees indexed refs stay in sync."""
     task.result = dict(result or {})
@@ -29,7 +46,10 @@ def create_task(db: Session, *, kind: str, user_id: str, document_id=None, versi
     return task
 
 
-def update_task(task_id: str, *, status=None, stage=None, done=None, total=None, error=None, result=None) -> None:
+def update_task(
+    task_id: str, *, status=None, stage=None, done=None, total=None, error=None,
+    result=None, merge_result: bool = False,
+) -> None:
     with SessionLocal.begin() as db:
         task = db.get(TaskRecord, task_id)
         if not task:
@@ -45,7 +65,10 @@ def update_task(task_id: str, *, status=None, stage=None, done=None, total=None,
         if error is not None:
             task.error = error
         if result is not None:
-            set_task_result(db, task, result)
+            payload = dict(result or {})
+            if merge_result:
+                payload = {**dict(task.result or {}), **payload}
+            set_task_result(db, task, payload)
         task.updated_at = utcnow()
 
 
@@ -65,6 +88,8 @@ def public_task(task: TaskRecord) -> dict:
     total = task.total or 0
     percent = int(task.done / total * 100) if total else (100 if task.status == "done" else 0)
     result = dict(task.result or {})
+    if task.kind == "document_translation" and "fallback_events" in result:
+        result["fallback_events"] = _public_fallback_events(result["fallback_events"])
     if task.kind in {"engineering_excel", "document_translation"}:
         # Storage locations are server implementation details.  Clients use the
         # authenticated download/report routes and never receive filesystem paths.
