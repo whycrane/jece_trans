@@ -11,13 +11,14 @@ import fcntl
 import os
 import tempfile
 import time
+from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
 
 from sqlalchemy import update
 
 import config_store
-from config import CONTENT_DIR, DATA_DIR, OUTPUT_DIR, PARSE_DIR
+from config import ACCEPTANCE_DIR, CONTENT_DIR, DATA_DIR, OUTPUT_DIR, PARSE_DIR
 from core.engineering_context import DOMAIN_OVERRIDE_PROFILES
 from core.engineering_excel_translator import DefaultEngineeringServices, translate_engineering_excel
 from core.glossary import load_glossary
@@ -32,6 +33,7 @@ from core.document_package import (
 from core.document_quality import evaluate_release
 from core.document_ir import DocumentIR
 from core.document_pipeline import FOUR_MODEL_PIPELINE_VERSION, build_document_ir
+from core.production_acceptance import run_acceptance
 from core.layout_docx_translator import translate_layout_docx
 from core.versioned_translation import (
     DOCX_PIPELINE_VERSION, DOCX_PROMPT_VERSION, docx_model_fingerprint,
@@ -585,6 +587,55 @@ async def run_document_task_async(task_id: str) -> None:
 
 def run_document_task(task_id: str) -> None:
     asyncio.run(run_document_task_async(task_id))
+
+
+async def run_production_acceptance_async(task_id: str) -> None:
+    with SessionLocal.begin() as db:
+        task = db.get(TaskRecord, task_id)
+        if not task or task.kind != "production_acceptance" or task.status != "queued":
+            return
+        task.status, task.stage, task.done, task.total = "running", "检查服务能力…", 0, 3
+    cfg = copy.deepcopy(config_store.get())
+    work_dir = ACCEPTANCE_DIR / "runs" / task_id
+    if work_dir.exists():
+        shutil.rmtree(work_dir)
+    try:
+        config_store.record_acceptance({
+            "status": "running", "fingerprint": "", "tested_at": "",
+            "checks": {}, "metrics": {}, "baseline": {}, "fallbacks": [], "error": "",
+        })
+        update_task(task_id, status="running", stage="生成机器真值验收语料…", done=1, total=3)
+        result = await run_acceptance(cfg, work_dir)
+        config_store.record_acceptance(result.to_dict())
+        stage = "自动验收通过" if result.status == "passed" else "自动验收未通过"
+        update_task(
+            task_id, status="done", stage=stage, done=3, total=3,
+            result={
+                "acceptance": {
+                    "status": result.status, "tested_at": result.finished_at,
+                    "checks": result.checks, "metrics": result.metrics,
+                    "fallbacks": result.fallbacks, "baseline": result.baseline,
+                },
+            },
+        )
+    except Exception as err:
+        logging.getLogger("uvicorn.error").warning(
+            "生产自动验收失败 task_id=%s type=%s", task_id, type(err).__name__,
+        )
+        now = datetime.now(timezone.utc).isoformat()
+        config_store.record_acceptance({
+            "status": "failed", "fingerprint": "", "tested_at": now,
+            "checks": {}, "metrics": {}, "baseline": {}, "fallbacks": [],
+            "error": "自动验收运行失败，请检查服务状态后重试",
+        })
+        update_task(
+            task_id, status="error", stage="自动验收运行失败", done=0, total=3,
+            error="自动验收运行失败，请检查服务状态后重试",
+        )
+
+
+def run_production_acceptance(task_id: str) -> None:
+    asyncio.run(run_production_acceptance_async(task_id))
 
 
 class _OverrideEngineeringServices:

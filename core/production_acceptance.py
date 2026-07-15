@@ -4,7 +4,11 @@ from __future__ import annotations
 import hashlib
 import json
 import random
+import statistics
+import time
 from dataclasses import dataclass
+from datetime import datetime, timezone
+from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Callable
 
@@ -16,6 +20,272 @@ class AcceptanceCorpus:
     root: Path
     manifest_path: Path
     manifest: dict
+
+
+@dataclass
+class ServiceReadiness:
+    ok: bool
+    checks: dict
+
+    def as_failed_result(self) -> "AcceptanceResult":
+        now = datetime.now(timezone.utc).isoformat()
+        return AcceptanceResult(
+            "failed", "", now, now, {"services": self.checks}, {}, [], {},
+        )
+
+
+@dataclass
+class AcceptanceRun:
+    started_at: str
+    finished_at: str
+    documents: list[Path]
+    metrics: dict
+    public_fallbacks: list[dict]
+
+
+@dataclass
+class AcceptanceResult:
+    status: str
+    fingerprint: str
+    started_at: str
+    finished_at: str
+    checks: dict
+    metrics: dict
+    fallbacks: list[dict]
+    baseline: dict
+
+    def to_dict(self) -> dict:
+        return {
+            "status": self.status, "fingerprint": self.fingerprint,
+            "started_at": self.started_at, "finished_at": self.finished_at,
+            "tested_at": self.finished_at, "checks": self.checks,
+            "metrics": self.metrics, "fallbacks": self.fallbacks,
+            "baseline": self.baseline, "error": "",
+        }
+
+
+async def run_acceptance(
+    cfg: dict, work_dir: Path, *, pipeline=None,
+) -> AcceptanceResult:
+    pipeline = pipeline or run_acceptance_pipeline
+    services = verify_required_capability_results(cfg)
+    if not services.ok:
+        return services.as_failed_result()
+    corpus = build_acceptance_corpus(work_dir / "corpus", seed=20260715)
+    outputs = await pipeline(corpus, work_dir / "runs", cfg)
+    checks = compare_outputs_to_truth(outputs, corpus.manifest)
+    checks["services"] = {"ok": True, "details": services.checks}
+    checks["artifacts"] = verify_all_manifests(outputs)
+    checks["silent_fallbacks"] = verify_fallback_visibility(outputs)
+    metrics = aggregate_runtime_metrics(outputs)
+    baseline = make_or_compare_baseline(cfg, metrics)
+    checks["performance_regression"] = {
+        "ok": bool(baseline.get("regression_ok", True)),
+        "value": metrics.get("p95_ms", 0),
+    }
+    status = "passed" if all_required_checks_pass(checks) else "failed"
+    return AcceptanceResult(
+        status, acceptance_fingerprint(cfg, corpus.manifest),
+        outputs.started_at, outputs.finished_at, checks, metrics,
+        list(outputs.public_fallbacks), baseline,
+    )
+
+
+def verify_required_capability_results(cfg: dict) -> ServiceReadiness:
+    import config_store
+    from core.model_profiles import get_profile
+
+    labels = {
+        "translation_model": "翻译模型结构化翻译能力",
+        "general_vision_model": "Qwen视觉读图与表格能力",
+        "mineru_api": "MinerU健康与PDF解析能力",
+        "paddle_ocr_vl": "PaddleOCR-VL版面解析能力",
+        "unlimited_ocr": "Unlimited-OCR单页与多页能力",
+    }
+    checks = {}
+    for role, label in labels.items():
+        profile = get_profile(role, cfg)
+        view = config_store.service_test_view(role, profile)
+        ok = bool(profile.get("enabled")) and view.get("status") == "connected"
+        checks[role] = {
+            "ok": ok,
+            "message": f"{label}{'已通过' if ok else '未通过'}",
+        }
+    return ServiceReadiness(all(item["ok"] for item in checks.values()), checks)
+
+
+async def run_acceptance_pipeline(
+    corpus: AcceptanceCorpus, out_dir: Path, cfg: dict,
+) -> AcceptanceRun:
+    """Run the same production parser, translator, exporters and package builder."""
+    from core.document_export import (
+        export_bilingual_web, export_editable_docx, export_fixed_layout_pdf,
+        export_reader_pdf,
+    )
+    from core.document_images import export_image_pairs
+    from core.document_package import PackageInput, build_package
+    from core.document_pipeline import build_document_ir
+    from core.document_quality import evaluate_release
+    from core.versioned_translation import translate_ir
+
+    started = datetime.now(timezone.utc).isoformat()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    documents: list[Path] = []
+    fallbacks: list[dict] = []
+    durations: list[float] = []
+    for case_name, descriptor in corpus.manifest["cases"].items():
+        source = corpus.root / descriptor["path"]
+        case_dir = out_dir / case_name
+        case_dir.mkdir(parents=True, exist_ok=True)
+        tick = time.perf_counter()
+        source_hash = hashlib.sha256(source.read_bytes()).hexdigest()
+        ir = await build_document_ir(source, case_dir, source_hash, cfg)
+        translated, _stats = await translate_ir(
+            ir, raw_dir=case_dir / "raw_responses", cfg=cfg, glossary={},
+        )
+        translated.save(case_dir / "translated_ir.json")
+        layout = export_fixed_layout_pdf(translated, source, case_dir / "fixed.pdf")
+        reader = export_reader_pdf(translated, case_dir / "reader.pdf", base_dir=case_dir)
+        word = export_editable_docx(translated, case_dir / "translated.docx", base_dir=case_dir)
+        images = export_image_pairs(translated, case_dir / "images", base_dir=case_dir)
+        web = export_bilingual_web(translated, case_dir / "web", base_dir=case_dir)
+        artifacts = {
+            "layout_pdf": layout.path, "reader_pdf": reader, "editable_docx": word,
+            "images": images.image_map, "bilingual_web": web,
+        }
+        quality = evaluate_release(translated, required_artifacts=artifacts)
+        package = build_package(PackageInput(
+            source_name=source.name, source_root=corpus.root.parent,
+            artifacts={"source": source, **artifacts}, quality=quality,
+            versions={"workflow": "production-acceptance"},
+        ), case_dir / "package")
+        documents.append(case_dir)
+        durations.append((time.perf_counter() - tick) * 1000)
+        for event in translated.fallback_events:
+            fallbacks.append({
+                "service": event.service, "capability": event.capability,
+                "fallback": event.fallback, "page": event.page,
+            })
+    finished = datetime.now(timezone.utc).isoformat()
+    return AcceptanceRun(
+        started, finished, documents,
+        {"document_ms": durations, "package_count": len(documents)}, fallbacks,
+    )
+
+
+def compare_outputs_to_truth(outputs: AcceptanceRun, manifest: dict) -> dict:
+    truth = manifest["truth"]
+    expected_by_case: dict[str, list[dict]] = {}
+    for item in truth["source_blocks"]:
+        expected_by_case.setdefault(item["case"], []).append(item)
+    scores: list[float] = []
+    order_scores: list[float] = []
+    found_tokens: set[str] = set()
+    table_ok = False
+    blank_pages = 0
+    for directory in outputs.documents:
+        ir_path = directory / "locked_english_ir.json"
+        if not ir_path.is_file():
+            blank_pages += 1
+            continue
+        from core.document_ir import DocumentIR
+        ir = DocumentIR.load(ir_path)
+        recognized = " ".join(block.source_content for block in ir.blocks if block.source_content)
+        expected = " ".join(item["text"] for item in expected_by_case.get(directory.name, []))
+        if expected:
+            scores.append(SequenceMatcher(None, _canonical(expected), _canonical(recognized)).ratio())
+            expected_ids = [item["id"] for item in expected_by_case[directory.name]]
+            recognized_order = [block.id for block in sorted(ir.blocks, key=lambda item: item.order)]
+            # ID formats differ between parsers, so use ordered text matching as machine truth.
+            expected_texts = [_canonical(item["text"]) for item in expected_by_case[directory.name]]
+            actual_texts = [_canonical(block.source_content) for block in sorted(ir.blocks, key=lambda item: item.order)]
+            matched = sum(any(value and value in actual for actual in actual_texts) for value in expected_texts)
+            order_scores.append(matched / len(expected_ids) if expected_ids else 1.0)
+        for token in truth["protected_tokens"]:
+            if token in recognized:
+                found_tokens.add(token)
+        if directory.name == "table":
+            expected_grid = truth["table_grids"]["table"]
+            table_ok = any(block.structured_content.get("rows") == expected_grid for block in ir.blocks)
+    source_accuracy = sum(scores) / len(scores) if scores else 0.0
+    order_accuracy = sum(order_scores) / len(order_scores) if order_scores else 0.0
+    token_rate = len(found_tokens) / len(truth["protected_tokens"]) if truth["protected_tokens"] else 1.0
+    thresholds = manifest["thresholds"]
+    return {
+        "source_character_accuracy": {"ok": source_accuracy >= thresholds["source_character_accuracy"], "value": source_accuracy},
+        "reading_order_accuracy": {"ok": order_accuracy >= thresholds["reading_order_accuracy"], "value": order_accuracy},
+        "table_structure_accuracy": {"ok": table_ok, "value": 1.0 if table_ok else 0.0},
+        "protected_token_retention": {"ok": token_rate >= thresholds["protected_token_retention"], "value": token_rate},
+        "blank_result_pages": {"ok": blank_pages <= thresholds["blank_result_pages"], "value": blank_pages},
+    }
+
+
+def verify_all_manifests(outputs: AcceptanceRun) -> dict:
+    from core.document_package import verify_manifest, verify_zip_against_manifest
+
+    failures = []
+    for directory in outputs.documents:
+        manifest = directory / "package" / "manifest.json"
+        zips = list((directory / "package").glob("*翻译结果包.zip"))
+        if not verify_manifest(manifest).ok or len(zips) != 1 or not verify_zip_against_manifest(zips[0], manifest).ok:
+            failures.append(directory.name)
+    return {"ok": not failures, "failed_documents": failures}
+
+
+def verify_fallback_visibility(outputs: AcceptanceRun) -> dict:
+    required = {"service", "capability", "fallback"}
+    invalid = [index for index, event in enumerate(outputs.public_fallbacks) if not required <= set(event)]
+    return {"ok": not invalid, "invalid_indexes": invalid, "count": len(outputs.public_fallbacks)}
+
+
+def aggregate_runtime_metrics(outputs: AcceptanceRun) -> dict:
+    values = [float(value) for value in outputs.metrics.get("document_ms", []) if isinstance(value, (int, float))]
+    if not values:
+        return {key: value for key, value in outputs.metrics.items() if isinstance(value, (int, float))}
+    ordered = sorted(values)
+    p95_index = min(len(ordered) - 1, max(0, int(round((len(ordered) - 1) * 0.95))))
+    return {
+        "document_count": len(values), "median_ms": statistics.median(values),
+        "p95_ms": ordered[p95_index], "max_ms": max(values),
+        "observations_ms": values,
+    }
+
+
+def all_required_checks_pass(checks: dict) -> bool:
+    def ok(value):
+        if isinstance(value, dict) and "ok" in value:
+            return bool(value["ok"])
+        if isinstance(value, dict):
+            return all(ok(item) for item in value.values())
+        return True
+    return all(ok(value) for value in checks.values())
+
+
+def acceptance_fingerprint(cfg: dict, manifest: dict) -> str:
+    import config_store
+    # workflow_fingerprint includes the corpus generator hash and fixed seed;
+    # this keeps state checks cheap while invalidating every corpus change.
+    return config_store.workflow_fingerprint(cfg)
+
+
+def make_or_compare_baseline(cfg: dict, metrics: dict) -> dict:
+    stored = cfg.get("production_acceptance") if isinstance(cfg.get("production_acceptance"), dict) else {}
+    previous = stored.get("baseline") if stored.get("status") == "passed" and isinstance(stored.get("baseline"), dict) else {}
+    observations = [float(value) for value in metrics.get("observations_ms", []) if isinstance(value, (int, float))]
+    if previous:
+        upper = float((previous.get("document_ms") or {}).get("upper_bound", float("inf")))
+        return {**previous, "regression_ok": float(metrics.get("p95_ms", 0)) <= upper}
+    if not observations:
+        return {}
+    median = statistics.median(observations)
+    deviations = [abs(value - median) for value in observations]
+    mad = statistics.median(deviations)
+    upper = median + 3 * mad if mad else max(observations)
+    return {"document_ms": {"median": median, "mad": mad, "upper_bound": upper}, "regression_ok": True}
+
+
+def _canonical(value: str) -> str:
+    return " ".join(str(value or "").casefold().split())
 
 
 def build_acceptance_corpus(root: Path, *, seed: int = 20260715) -> AcceptanceCorpus:

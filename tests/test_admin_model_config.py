@@ -211,4 +211,57 @@ def test_admin_page_uses_protocol_aware_service_cards(db_session):
     assert "完整产线服务根地址" in html
     assert "测试真实 PDF 解析" in html
     assert "测试多页解析" in html
+    assert 'id="btn-production-acceptance"' in html
+    assert 'data-workflow-mode="canary"' in html
     assert 'id="ocr_backend"' not in html
+
+
+def test_workflow_cannot_activate_before_acceptance(tmp_path, monkeypatch, db_session):
+    _use_store(tmp_path, monkeypatch)
+    admin = db_session.query(User).filter_by(username="accept.admin").one_or_none()
+    if admin is None:
+        admin = User(username="accept.admin", display_name="管理员", is_admin=True)
+        db_session.add(admin); db_session.flush()
+    app.dependency_overrides[get_db] = lambda: db_session
+    app.dependency_overrides[current_user] = lambda: admin
+    try:
+        response = TestClient(app).post(
+            "/api/admin/workflow-activation", json={"mode": "canary"},
+        )
+    finally:
+        app.dependency_overrides.clear()
+
+    assert response.status_code == 409
+    assert response.json()["detail"] == "四模型自动验收尚未通过，不能开放生产流量"
+
+
+def test_changed_profile_invalidates_previous_acceptance(tmp_path, monkeypatch):
+    path = _use_store(tmp_path, monkeypatch)
+    cfg = config_store.get()
+    fingerprint = config_store.workflow_fingerprint(cfg)
+    cfg["production_acceptance"] = {
+        "status": "passed", "fingerprint": fingerprint,
+        "tested_at": "2026-07-15T00:00:00+00:00",
+        "checks": {}, "metrics": {}, "baseline": {}, "error": "",
+    }
+    path.write_text(json.dumps(cfg), encoding="utf-8")
+    monkeypatch.setattr(config_store, "_cache", None)
+    changed = config_store.get()
+    changed["model_profiles"]["unlimited_ocr"]["model"] = "Unlimited-OCR-v2"
+
+    assert config_store.acceptance_view(changed)["status"] == "stale"
+
+
+def test_passing_current_fingerprint_allows_canary_mode(tmp_path, monkeypatch):
+    _use_store(tmp_path, monkeypatch)
+    cfg = config_store.get()
+    cfg["production_acceptance"] = {
+        "status": "passed", "fingerprint": config_store.workflow_fingerprint(cfg),
+        "tested_at": "2026-07-15T00:00:00+00:00", "checks": {},
+        "metrics": {}, "baseline": {}, "fallbacks": [], "error": "",
+    }
+    config_store.record_acceptance(cfg["production_acceptance"])
+
+    activated = config_store.set_workflow_mode("canary")
+
+    assert activated["four_model_workflow"]["mode"] == "canary"

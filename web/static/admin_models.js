@@ -159,6 +159,27 @@
     byId("bbox-status").textContent = `位置检测状态：${bbox.label || "未知"}${bbox.detail ? "（" + bbox.detail + "）" : ""}`;
     updatePaddleWarning();
     renderStatuses(activeConfig);
+    renderAcceptance(activeConfig);
+  }
+
+  function renderAcceptance(config) {
+    const acceptance=config.production_acceptance||{},workflow=config.four_model_workflow||{};
+    const labels={unverified:"未验证",running:"运行中",passed:"已通过",failed:"未通过",stale:"配置已变化，需重跑"};
+    const status=acceptance.status||"unverified";
+    byId("acceptance-status").textContent=labels[status]||status;
+    byId("acceptance-status").dataset.state=status;
+    byId("acceptance-tested-at").textContent=acceptance.tested_at?`最近验收：${new Date(acceptance.tested_at).toLocaleString()}`:"尚未运行";
+    byId("workflow-mode").textContent=`当前模式：${{off:"关闭",admin:"仅管理员",canary:"灰度",on:"全部启用"}[workflow.mode]||"关闭"}`;
+    const checks=acceptance.checks||{};
+    byId("acceptance-checks").innerHTML=Object.entries(checks).map(([name,item])=>{
+      const ok=typeof item?.ok==="boolean"?item.ok:Object.values(item||{}).every(value=>value?.ok!==false);
+      return `<div class="admin-row"><b>${name}</b><span class="${ok?'accept-ok':'accept-fail'}">${ok?'通过':'未通过'}</span></div>`;
+    }).join("")||"尚无结果";
+    const baseline=acceptance.baseline||{};
+    byId("acceptance-baseline").innerHTML=Object.entries(baseline).filter(([,item])=>item&&typeof item==="object").map(([name,item])=>`<div class="admin-row"><b>${name}</b><small>中位数 ${Math.round(item.median||0)} ms · 上限 ${Math.round(item.upper_bound||0)} ms</small></div>`).join("")||"首次通过后自动建立";
+    const fallbacks=Array.isArray(acceptance.fallbacks)?acceptance.fallbacks:[];
+    byId("acceptance-fallbacks").innerHTML=fallbacks.map(item=>`<div class="admin-row"><b>${item.service||"服务"}</b><span>调用失败 → 使用 ${item.fallback||"已记录兜底"}</span></div>`).join("")||"暂无兜底";
+    document.querySelectorAll(".workflow-mode").forEach(button=>button.classList.toggle("active",button.dataset.workflowMode===workflow.mode));
   }
 
   function updatePaddleWarning() {
@@ -245,6 +266,25 @@
   });
 
   byId("paddle-url").addEventListener("input", updatePaddleWarning);
+  byId("btn-production-acceptance").addEventListener("click", async () => {
+    const button=byId("btn-production-acceptance"),progress=byId("acceptance-progress");
+    button.disabled=true;progress.textContent="正在创建自动验收任务…";
+    try {
+      const started=await post("/api/admin/production-acceptance",{});
+      for (;;) {
+        await new Promise(resolve=>setTimeout(resolve,1500));
+        const response=await fetch(`/api/tasks/${started.task_id}`),task=await response.json();
+        progress.textContent=`${task.stage}${task.total?` ${task.done}/${task.total}`:""}`;
+        if(["done","error","cancelled"].includes(task.status))break;
+      }
+      const config=await (await fetch("/api/admin/config")).json();applyConfig(config);
+    } catch(error) { progress.textContent="自动验收运行失败："+error.message; }
+    finally { button.disabled=false; }
+  });
+  document.querySelectorAll(".workflow-mode").forEach(button=>button.addEventListener("click",async()=>{
+    try { const result=await post("/api/admin/workflow-activation",{mode:button.dataset.workflowMode});activeConfig.four_model_workflow=result.workflow;activeConfig.production_acceptance=result.production_acceptance;renderAcceptance(activeConfig);message("工作流模式已更新。",true); }
+    catch(error){message(error.message,false);}
+  }));
   fetch("/api/admin/config").then((response) => response.json()).then(applyConfig)
     .catch((error) => message("载入模型配置失败：" + error.message, false));
 })();

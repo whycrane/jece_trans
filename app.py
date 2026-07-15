@@ -10,7 +10,7 @@ import logging
 from pathlib import Path
 from urllib.parse import urlparse
 
-from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi import BackgroundTasks, Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
@@ -28,6 +28,11 @@ from core.model_profiles import get_profile, public_profiles
 from core.service_capability_tests import profile_role, run_capability
 from auth import AuthenticationRequired, current_admin, current_user
 from database import get_db, init_db
+from models import TaskRecord
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+from task_queue import create_task, enqueue
+from worker import run_production_acceptance_async
 from document_api import router as document_router
 from engineering_excel_api import (
     cleanup_engineering_trash,
@@ -440,6 +445,7 @@ def _masked(cfg: dict) -> dict:
         )
     }
     out.pop("service_test_results", None)
+    out["production_acceptance"] = config_store.acceptance_view(cfg)
     return out
 
 
@@ -611,8 +617,50 @@ async def admin_get_config():
 
 @app.post("/api/admin/config", dependencies=[Depends(current_admin)])
 async def admin_save_config(body: dict):
-    saved = config_store.save(_resolve(body))
+    try:
+        saved = config_store.save(_resolve(body))
+    except ValueError as err:
+        raise HTTPException(409, str(err)) from err
     return _masked(saved)
+
+
+@app.post("/api/admin/production-acceptance")
+async def start_production_acceptance(
+    background: BackgroundTasks, admin=Depends(current_admin), db: Session = Depends(get_db),
+):
+    existing = db.scalar(select(TaskRecord).where(
+        TaskRecord.kind == "production_acceptance",
+        TaskRecord.status.in_(("queued", "running")),
+    ).order_by(TaskRecord.created_at.desc()))
+    if existing:
+        return {"task_id": existing.id, "reused": True}
+    task = create_task(db, kind="production_acceptance", user_id=admin.id)
+    db.commit()
+    try:
+        mode = enqueue(task.id, "worker.run_production_acceptance")
+    except Exception as err:
+        task.status, task.stage, task.error = "error", "入队失败", "自动验收任务队列暂时不可用"
+        db.commit()
+        raise HTTPException(503, task.error) from err
+    if mode == "inline":
+        background.add_task(run_production_acceptance_async, task.id)
+    return {"task_id": task.id, "reused": False}
+
+
+@app.post("/api/admin/workflow-activation")
+async def activate_workflow(body: dict, admin=Depends(current_admin)):
+    mode = str(body.get("mode") or "off")
+    if mode not in {"off", "admin", "canary", "on"}:
+        raise HTTPException(400, "四模型工作流模式无效")
+    try:
+        cfg = config_store.set_workflow_mode(mode)
+    except ValueError as err:
+        status = 409 if "验收" in str(err) else 400
+        raise HTTPException(status, str(err)) from err
+    return {
+        "workflow": cfg["four_model_workflow"],
+        "production_acceptance": config_store.acceptance_view(cfg),
+    }
 
 
 @app.post(

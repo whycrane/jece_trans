@@ -54,6 +54,16 @@
     <div class="actions"><button type="button" class="btn" id="btn-save">保存并启用配置</button></div>
     <div class="msg" id="msg" aria-live="polite"></div>
   </section>
+  <section class="card form acceptance-console" id="production-acceptance-console" style="margin-top:18px">
+    <div class="form-section" style="margin-top:0;padding-top:0;border:0">
+      <div class="acceptance-head"><div><h2>四模型生产自动验收</h2><p class="note">上线服务器会用固定机器真值语料验证识别、表格、位号和完整结果包。未通过时不能开放生产流量。</p></div><span id="acceptance-status" class="acceptance-state">未验证</span></div>
+      <div class="acceptance-meta"><span id="acceptance-tested-at">尚未运行</span><span id="workflow-mode">当前模式：关闭</span></div>
+      <div class="actions"><button type="button" class="btn" id="btn-production-acceptance">运行自动验收</button><button type="button" class="btn ghost workflow-mode" data-workflow-mode="off">关闭</button><button type="button" class="btn ghost workflow-mode" data-workflow-mode="admin">仅管理员</button><button type="button" class="btn ghost workflow-mode" data-workflow-mode="canary">灰度</button><button type="button" class="btn ghost workflow-mode" data-workflow-mode="on">全部启用</button></div>
+      <div class="acceptance-progress" id="acceptance-progress" aria-live="polite"></div>
+      <div class="acceptance-grid"><div><h3>硬指标</h3><div id="acceptance-checks" class="admin-data compact-data">尚无结果</div></div><div><h3>性能基线</h3><div id="acceptance-baseline" class="admin-data compact-data">首次通过后自动建立</div></div></div>
+      <h3>兜底记录</h3><div id="acceptance-fallbacks" class="admin-data compact-data">暂无兜底</div>
+    </div>
+  </section>
   <section class="card form admin-tool-card" style="margin-top:18px">
     <div class="form-section" style="margin-top:0;padding-top:0;border:0">
       <h2>自动术语记忆</h2>

@@ -432,6 +432,15 @@ input[type=file] { display: none; }
 .ir-block.risk { border-left:3px solid var(--warn); padding-left:10px; }
 #reader-flow[data-image-mode="labels"] figure.ir-block img { display:none; }
 #reader-flow:not([data-image-mode="labels"]) figure.ir-block .image-labels div { display:none; }
+.acceptance-head { display:flex; align-items:flex-start; justify-content:space-between; gap:18px; }
+.acceptance-state { padding:6px 11px; border-radius:999px; background:var(--surface-2); white-space:nowrap; }
+.acceptance-state[data-state="passed"] { color:#166534; background:rgba(22,101,52,.1); }
+.acceptance-state[data-state="failed"],.acceptance-state[data-state="stale"] { color:var(--warn); background:rgba(180,83,9,.1); }
+.acceptance-meta { display:flex; gap:16px; color:var(--muted); font-size:12px; margin:9px 0; }
+.acceptance-grid { display:grid; grid-template-columns:1fr 1fr; gap:18px; margin-top:16px; }
+.acceptance-progress { min-height:24px; margin-top:10px; color:var(--muted); }
+.accept-ok { color:#166534; }.accept-fail { color:var(--warn); }.workflow-mode.active { background:var(--accent-soft); border-color:var(--g2); }
+@media(max-width:800px){.acceptance-grid{grid-template-columns:1fr}.acceptance-head{display:block}}
 
 /* ---------- 工程 Excel 工作台 ---------- */
 .engineering-wrap { display: grid; gap: 18px; max-width: 900px; }
