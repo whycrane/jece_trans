@@ -89,6 +89,51 @@ def test_parse_document_posts_official_multipart_and_normalizes_zip(tmp_path):
     assert [block.type for block in result.blocks] == ["paragraph", "table"]
 
 
+def test_parse_document_omits_backend_and_server_url_for_default_backend(tmp_path):
+    source = tmp_path / "sample.pdf"
+    source.write_bytes(b"%PDF-test")
+    captured = {}
+
+    async def handler(request):
+        captured["body"] = await request.aread()
+        return httpx.Response(200, content=_zip_result())
+
+    cfg = {"model_profiles": {
+        "mineru_api": {**_profile(), "backend": "service-default"},
+        "mineru_vlm": {"enabled": True, "base_url": "http://vlm:8000/v1"},
+    }}
+    asyncio.run(parse_document(
+        source, tmp_path / "out", "hash", cfg,
+        transport=httpx.MockTransport(handler),
+    ))
+
+    assert b'name="backend"' not in captured["body"]
+    assert b'name="server_url"' not in captured["body"]
+
+
+@pytest.mark.parametrize("backend", ["hybrid-http-client", "vlm-http-client"])
+def test_parse_document_sends_selected_http_backend_and_server_url(tmp_path, backend):
+    source = tmp_path / "sample.pdf"
+    source.write_bytes(b"%PDF-test")
+    captured = {}
+
+    async def handler(request):
+        captured["body"] = await request.aread()
+        return httpx.Response(200, content=_zip_result())
+
+    cfg = {"model_profiles": {
+        "mineru_api": {**_profile(), "backend": backend},
+        "mineru_vlm": {"enabled": True, "base_url": "http://vlm:8000/v1"},
+    }}
+    asyncio.run(parse_document(
+        source, tmp_path / "out", "hash", cfg,
+        transport=httpx.MockTransport(handler),
+    ))
+
+    assert backend.encode() in captured["body"]
+    assert b"http://vlm:8000/v1" in captured["body"]
+
+
 def test_parse_document_sends_explicit_medium_effort(tmp_path):
     source = tmp_path / "sample.pdf"
     source.write_bytes(b"%PDF-test")

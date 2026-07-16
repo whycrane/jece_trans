@@ -11,6 +11,8 @@ import httpx
 from core.document_ir import BlockIR, DocumentIR, PageIR
 from core.model_profiles import get_profile, role_limit
 
+_HTTP_CLIENT_BACKENDS = {"hybrid-http-client", "vlm-http-client"}
+
 
 class MinerUError(RuntimeError):
     pass
@@ -102,11 +104,13 @@ async def parse_document(
         "return_md": "true", "return_middle_json": "true", "return_content_list": "true",
         "response_format_zip": "true",
     }
-    backend = str(api.get("backend") or "").strip()
-    if backend and backend != "service-default":
+    backend = str(api.get("backend") or "service-default").strip()
+    if backend in _HTTP_CLIENT_BACKENDS:
+        server_url = str(vlm.get("base_url") or "").strip()
+        if not server_url:
+            raise MinerUError("MinerU HTTP 客户端后端缺少模型服务地址（server_url）")
         data["backend"] = backend
-        if backend in {"hybrid-http-client", "vlm-http-client"} and vlm.get("base_url"):
-            data["server_url"] = vlm["base_url"]
+        data["server_url"] = server_url
     timeout = httpx.Timeout(float(api.get("timeout") or 7200), connect=30)
     async with role_limit("mineru_api", cfg):
         async with httpx.AsyncClient(

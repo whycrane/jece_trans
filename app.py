@@ -43,6 +43,7 @@ from legacy_cleanup import cleanup_legacy_jobs
 from upload_limit import UploadBodyLimitMiddleware
 
 MASK = "********"
+_MINERU_HTTP_BACKENDS = {"hybrid-http-client", "vlm-http-client"}
 
 app = FastAPI(title="PID 翻译工具")
 app.add_middleware(
@@ -491,7 +492,18 @@ def _resolve(body: dict) -> dict:
             if key in incoming_workflow:
                 workflow[key] = incoming_workflow[key]
         cfg["four_model_workflow"] = workflow
-    return config_store.normalize_runtime(cfg)
+    resolved = config_store.normalize_runtime(cfg)
+    _validate_mineru_runtime_config(resolved)
+    return resolved
+
+
+def _validate_mineru_runtime_config(cfg: dict) -> None:
+    profiles = cfg.get("model_profiles") or {}
+    mineru = profiles.get("mineru_api") or {}
+    vlm = profiles.get("mineru_vlm") or {}
+    backend = mineru.get("backend", "service-default")
+    if backend in _MINERU_HTTP_BACKENDS and not str(vlm.get("base_url") or "").strip():
+        raise ValueError("MinerU 选择 HTTP 客户端后端时必须填写模型服务地址（server_url）")
 
 
 def _normalize_profile_url(role: str, base_url: str) -> str:

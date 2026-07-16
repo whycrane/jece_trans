@@ -58,8 +58,13 @@
     profiles.mineru_api = {
       ...profile("mineru_api"), enabled: byId("mineru-enabled").checked,
       base_url: value("mineru-url"), api_key: keepKey("mineru-key"), model: "",
+      backend: value("mineru-backend") || "service-default",
       timeout: numberValue("mineru-timeout", 7200),
       concurrency: numberValue("mineru-concurrency", 1),
+    };
+    profiles.mineru_vlm = {
+      ...profile("mineru_vlm"), enabled: !!value("mineru-server-url"),
+      base_url: value("mineru-server-url"),
     };
     profiles.paddle_ocr_vl = {
       ...profile("paddle_ocr_vl"), enabled: byId("paddle-enabled").checked,
@@ -140,6 +145,7 @@
     const translation = profile("translation_model");
     const vision = profile("general_vision_model");
     const mineru = profile("mineru_api");
+    const mineruVlm = profile("mineru_vlm");
     const paddle = profile("paddle_ocr_vl");
     const unlimited = profile("unlimited_ocr");
     byId("openai-url").value = translation.base_url || "";
@@ -164,6 +170,9 @@
     setKeyPlaceholder("mineru-key", !!mineru.api_key);
     byId("mineru-timeout").value = mineru.timeout || 7200;
     byId("mineru-concurrency").value = mineru.concurrency || 1;
+    byId("mineru-backend").value = mineru.backend || "service-default";
+    byId("mineru-server-url").value = mineruVlm.base_url || "";
+    updateMineruBackendFields();
     byId("paddle-enabled").checked = !!paddle.enabled;
     byId("paddle-url").value = paddle.base_url || "";
     setKeyPlaceholder("paddle-key", !!paddle.api_key);
@@ -212,6 +221,12 @@
 
   function updatePaddleWarning() {
     byId("paddle-url-warning").hidden = !value("paddle-url").replace(/\/$/, "").endsWith("/v1");
+  }
+
+  function updateMineruBackendFields() {
+    const isHttpClient = ["hybrid-http-client", "vlm-http-client"].includes(value("mineru-backend"));
+    byId("mineru-server-url-field").hidden = !isHttpClient;
+    byId("mineru-server-url").required = isHttpClient;
   }
 
   async function testCapability(button) {
@@ -294,6 +309,7 @@
   });
 
   byId("paddle-url").addEventListener("input", updatePaddleWarning);
+  byId("mineru-backend").addEventListener("change", updateMineruBackendFields);
   byId("btn-production-acceptance").addEventListener("click", async () => {
     const button=byId("btn-production-acceptance"),progress=byId("acceptance-progress");
     button.disabled=true;progress.textContent="正在创建自动验收任务…";

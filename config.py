@@ -124,7 +124,7 @@ LLM_DEFAULTS: dict = {
         "error": "",
     },
     "model_profiles": {
-        "mineru_api": {"enabled": _bool("MINERU_ENABLED", False), "base_url": os.getenv("MINERU_API_URL", ""), "api_key": os.getenv("MINERU_API_KEY", ""), "model": ""},
+        "mineru_api": {"enabled": _bool("MINERU_ENABLED", False), "base_url": os.getenv("MINERU_API_URL", ""), "api_key": os.getenv("MINERU_API_KEY", ""), "model": "", "backend": os.getenv("MINERU_BACKEND", "service-default")},
         "mineru_vlm": {"enabled": _bool("MINERU_ENABLED", False), "base_url": os.getenv("MINERU_VLM_URL", ""), "api_key": os.getenv("MINERU_VLM_API_KEY", ""), "model": os.getenv("MINERU_VLM_MODEL", "MinerU2.5-Pro")},
         "paddle_ocr_vl": {"enabled": _bool("PADDLE_OCR_VL_ENABLED", False), "service_kind": "full_pipeline", "base_url": os.getenv("PADDLE_OCR_VL_URL", ""), "api_key": os.getenv("PADDLE_OCR_VL_API_KEY", ""), "model": "", "timeout": 600, "concurrency": 1},
         "unlimited_ocr": {"enabled": _bool("UNLIMITED_OCR_ENABLED", False), "engine": os.getenv("UNLIMITED_OCR_ENGINE", "vllm"), "base_url": os.getenv("OCR_BASE_URL", ""), "api_key": os.getenv("OCR_API_KEY", ""), "model": os.getenv("OCR_MODEL", "Unlimited-OCR"), "timeout": 1200, "concurrency": 1},

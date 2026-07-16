@@ -18,9 +18,10 @@ from config import CONFIG_PATH, LLM_DEFAULTS
 _ALLOWED = set(LLM_DEFAULTS.keys())
 _lock = threading.Lock()
 _cache: dict | None = None
+_MINERU_BACKENDS = {"service-default", "hybrid-http-client", "vlm-http-client"}
 
 _TEST_FIELDS = (
-    "enabled", "service_kind", "engine", "base_url", "api_key", "model", "timeout",
+    "enabled", "service_kind", "engine", "backend", "base_url", "api_key", "model", "timeout",
 )
 _REQUIRED_CAPABILITIES = {
     "translation_model": ("translation",),
@@ -181,6 +182,9 @@ def _normalize(cfg: dict) -> None:
         if role == "unlimited_ocr" and item.get("engine") not in {"vllm", "sglang"}:
             item["engine"] = "vllm"
         merged_profiles[role] = item
+    mineru = merged_profiles.get("mineru_api", {})
+    if mineru.get("backend") not in _MINERU_BACKENDS:
+        mineru["backend"] = "service-default"
     cfg["model_profiles"] = merged_profiles
     if not isinstance(cfg.get("service_test_results"), dict):
         cfg["service_test_results"] = {}
@@ -341,7 +345,7 @@ def workflow_fingerprint(cfg: dict) -> str:
 
     profiles = cfg.get("model_profiles") if isinstance(cfg.get("model_profiles"), dict) else {}
     roles = (
-        "mineru_api", "paddle_ocr_vl", "unlimited_ocr", "general_vision_model",
+        "mineru_api", "mineru_vlm", "paddle_ocr_vl", "unlimited_ocr", "general_vision_model",
         "vision_review_model", "translation_model", "engineering_context_model",
         "text_review_model",
     )

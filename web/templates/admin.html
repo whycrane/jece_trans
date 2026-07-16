@@ -28,7 +28,7 @@
       <div class="service-fields two-col"><label>服务根地址<input id="mineru-url" placeholder="http://mineru:8000"></label><label>访问令牌<input type="password" id="mineru-key" placeholder="无鉴权可留空"></label></div>
       <div class="service-actions"><button type="button" class="btn ghost capability-test" data-service="mineru" data-capability="health">测试服务健康</button><button type="button" class="btn ghost capability-test" data-service="mineru" data-capability="parse">测试真实 PDF 解析</button></div>
       <div class="capability-results"><span data-capability-result="mineru/health">健康检查：未测试</span><span data-capability-result="mineru/parse">PDF 解析：未测试</span></div>
-      <details class="service-advanced"><summary>高级设置</summary><div class="service-fields two-col"><label>超时（秒）<input type="number" min="1" id="mineru-timeout"></label><label>并发数<input type="number" min="1" id="mineru-concurrency"></label></div></details>
+      <details class="service-advanced"><summary>高级设置</summary><div class="service-fields two-col"><label>解析后端<select id="mineru-backend"><option value="service-default">服务默认</option><option value="hybrid-http-client">hybrid-http-client</option><option value="vlm-http-client">vlm-http-client</option></select></label><label id="mineru-server-url-field" hidden>模型服务地址（server_url）<input id="mineru-server-url" placeholder="http://gpustack/v1"></label></div><div class="service-fields two-col"><label>超时（秒）<input type="number" min="1" id="mineru-timeout"></label><label>并发数<input type="number" min="1" id="mineru-concurrency"></label></div></details>
     </section>
 
     <section class="service-card" data-service-card="paddleocr-vl">

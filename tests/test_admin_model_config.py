@@ -1,6 +1,7 @@
 import json
 
 import config_store
+import pytest
 from fastapi.testclient import TestClient
 
 import app as app_module
@@ -46,6 +47,7 @@ def test_legacy_profiles_migrate_without_exposing_secrets(tmp_path, monkeypatch)
     assert cfg["model_profiles"]["translation_model"]["model"] == "translate"
     assert cfg["model_profiles"]["general_vision_model"]["model"] == "qwen3.6-vl"
     assert cfg["model_profiles"]["unlimited_ocr"]["engine"] == "vllm"
+    assert cfg["model_profiles"]["mineru_api"]["backend"] == "service-default"
     assert cfg["model_profiles"]["paddle_ocr_vl"]["service_kind"] == "needs_confirmation"
     assert public_profiles(cfg)["translation_model"]["api_key"] == "********"
 
@@ -74,6 +76,40 @@ def test_canonical_profiles_keep_legacy_document_aliases(tmp_path, monkeypatch):
     assert saved["ocr_base_url"] == "http://ocr/v1"
     assert saved["ocr_api_key"] == "ocr-key"
     assert saved["ocr_model"] == "Unlimited-OCR"
+
+
+def test_resolve_keeps_mineru_backend_and_vlm_server_url(tmp_path, monkeypatch):
+    _use_store(tmp_path, monkeypatch)
+
+    resolved = app_module._resolve({"model_profiles": {
+        "mineru_api": {"enabled": True, "backend": "hybrid-http-client"},
+        "mineru_vlm": {"base_url": "http://vlm:8000/v1"},
+    }})
+
+    assert resolved["model_profiles"]["mineru_api"]["backend"] == "hybrid-http-client"
+    assert resolved["model_profiles"]["mineru_vlm"]["base_url"] == "http://vlm:8000/v1"
+
+
+def test_resolve_rejects_http_mineru_backend_without_server_url(tmp_path, monkeypatch):
+    _use_store(tmp_path, monkeypatch)
+
+    with pytest.raises(ValueError, match="模型服务地址"):
+        app_module._resolve({"model_profiles": {
+            "mineru_api": {"enabled": True, "backend": "vlm-http-client"},
+            "mineru_vlm": {"base_url": ""},
+        }})
+
+
+def test_mineru_backend_and_vlm_url_change_workflow_fingerprint(tmp_path, monkeypatch):
+    _use_store(tmp_path, monkeypatch)
+    cfg = config_store.get()
+    original = config_store.workflow_fingerprint(cfg)
+
+    cfg["model_profiles"]["mineru_api"]["backend"] = "hybrid-http-client"
+    assert config_store.workflow_fingerprint(cfg) != original
+
+    cfg["model_profiles"]["mineru_vlm"]["base_url"] = "http://vlm:8000/v1"
+    assert config_store.workflow_fingerprint(cfg) != original
 
 
 def test_visual_review_falls_back_to_general_vision_profile():
@@ -211,6 +247,9 @@ def test_admin_page_uses_protocol_aware_service_cards(db_session):
     assert 'data-service-card="unlimited-ocr"' in html
     assert "完整产线服务根地址" in html
     assert "测试真实 PDF 解析" in html
+    assert 'id="mineru-backend"' in html
+    assert 'id="mineru-server-url"' in html
+    assert "模型服务地址（server_url）" in html
     assert "测试多页解析" in html
     assert 'id="btn-production-acceptance"' in html
     assert 'data-workflow-mode="canary"' in html
