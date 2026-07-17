@@ -130,6 +130,8 @@ def test_reader_pdf_and_offline_web_contain_full_translation(tmp_path):
     assert full in page
     assert "fetch(" not in (tmp_path / "offline/offline_reader.js").read_text(encoding="utf-8")
     assert (tmp_path / "offline/offline_reader.css").is_file()
+    assert "formula_renderer.js" in page
+    assert (tmp_path / "offline/formula_renderer.js").is_file()
 
 
 def _package_input(tmp_path, injected=None, source_suffix=".pdf"):

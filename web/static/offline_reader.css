@@ -11,6 +11,7 @@ input[type="search"] { width:min(280px,45vw); }.check { white-space:nowrap; }#co
 .warning { color:var(--risk); background:#fff8e9; padding:7px 10px; border-radius:6px; margin-top:10px; font-size:13px; }
 table { width:100%; border-collapse:collapse; font-size:14px; }th,td { border:1px solid #b9c5d2; padding:7px 9px; vertical-align:top; }th { background:#eef4fb; }
 figure { margin:8px 0; }img { max-width:100%; height:auto; display:block; margin:auto; }.empty { text-align:center; color:var(--muted); padding:80px 20px; }
+.inline-formula { font-family:"Cambria Math","STIX Two Math",serif; white-space:nowrap; }
 @media (max-width:680px) { .toolbar { align-items:flex-start; }.brand { width:100%; }.block { padding:14px; } }
 @media print { .toolbar { display:none; }#document { width:100%; margin:0; }.block { break-inside:avoid; box-shadow:none; } }
 

@@ -16,10 +16,11 @@
   };
   const risky = block => (block.warnings || []).length > 0 || ["low", "failed"].includes(block.confidence_level);
 
-  function textNode(tag, className, value) {
+  function textNode(tag, className, value, inlineFormula = false) {
     const element = document.createElement(tag);
     element.className = className;
-    element.textContent = value;
+    if (inlineFormula) element.innerHTML = window.JcecFormula?.html(value) || String(value ?? "");
+    else element.textContent = value;
     return element;
   }
 
@@ -30,7 +31,7 @@
     const table = document.createElement("table");
     rows.forEach(row => {
       const tr = document.createElement("tr");
-      row.forEach(cell => tr.append(textNode("td", "", String(cell))));
+      row.forEach(cell => tr.append(textNode("td", "", String(cell), true)));
       table.append(tr);
     });
     article.append(table);
@@ -56,8 +57,8 @@
       originals.forEach((raw, index) => {
         const row = document.createElement("tr");
         row.append(
-          textNode("td", "", String(raw.text || raw)),
-          textNode("td", "", String(translations[index] || raw.text || raw))
+          textNode("td", "", String(raw.text || raw), true),
+          textNode("td", "", String(translations[index] || raw.text || raw), true)
         );
         table.append(row);
       });
@@ -86,8 +87,8 @@
       } else if (block.type === "table") {
         renderTable(block, article);
       } else {
-        if (language.value !== "zh" && en) article.append(textNode("div", "source", en));
-        if (language.value !== "en" && zh) article.append(textNode("div", "translation", zh));
+        if (language.value !== "zh" && en) article.append(textNode("div", "source", en, true));
+        if (language.value !== "en" && zh) article.append(textNode("div", "translation", zh, true));
       }
       if (risky(block)) article.append(textNode("div", "warning", `需复核：${(block.warnings || []).join("；") || "识别置信度较低"}`));
       root.append(article);

@@ -2,26 +2,27 @@
   const body=document.body,doc=body.dataset.document,version=body.dataset.version;
   const flow=document.getElementById("reader-flow"),outline=document.getElementById("reader-outline"),sourcePdf=document.getElementById("source-pdf");
   const esc=s=>String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+  const fmt=s=>window.JcecFormula?.html(s)??esc(s);
   let blocks=[],bookmarks=[],fallbackPages=new Set(),imageMode="translated";
   const isRisk=b=>(b.warnings?.length||["low","failed"].includes(b.confidence_level)||fallbackPages.has(Number(b.page)));
   const klass=b=>`ir-block ${esc(b.translation_status||"")}${isRisk(b)?" risk":""}`;
   const warnings=b=>b.warnings?.length?`<small class="ir-warning">需复核：${esc(b.warnings.join("；"))}</small>`:"";
-  function textBlock(b,tag="p"){return `<${tag} id="${b.id}" data-page="${b.page}" class="${klass(b)}"><span class="zh">${esc(b.translation||b.source_content)}</span><span class="en">${esc(b.source_content)}</span>${warnings(b)}</${tag}>`;}
+  function textBlock(b,tag="p"){return `<${tag} id="${b.id}" data-page="${b.page}" class="${klass(b)}"><span class="zh">${fmt(b.translation||b.source_content)}</span><span class="en">${fmt(b.source_content)}</span>${warnings(b)}</${tag}>`;}
   function renderBlock(b){
     if(b.type==="title")return textBlock(b,"h2");
     if(["paragraph","equation"].includes(b.type))return textBlock(b);
     if(b.type==="list"){
       const z=b.structured_content.translated_items||b.structured_content.items||[],e=b.structured_content.items||[];
-      return `<section id="${b.id}" data-page="${b.page}" class="${klass(b)}"><ul>${z.map((x,i)=>`<li><span class="zh">${esc(x)}</span><span class="en">${esc(e[i])}</span></li>`).join("")}</ul>${warnings(b)}</section>`;
+      return `<section id="${b.id}" data-page="${b.page}" class="${klass(b)}"><ul>${z.map((x,i)=>`<li><span class="zh">${fmt(x)}</span><span class="en">${fmt(e[i])}</span></li>`).join("")}</ul>${warnings(b)}</section>`;
     }
     if(b.type==="table"){
       const z=b.structured_content.translated_rows||b.structured_content.rows||[],e=b.structured_content.rows||[],cap=b.structured_content.translated_caption||b.structured_content.caption||[];
-      return `<section id="${b.id}" data-page="${b.page}" class="${klass(b)} ir-table">${cap.map(x=>`<h3>${esc(x)}</h3>`).join("")}<table>${z.map((r,ri)=>`<tr>${r.map((c,ci)=>`<td><span class="zh">${esc(c)}</span><span class="en">${esc(e[ri]?.[ci])}</span></td>`).join("")}</tr>`).join("")}</table>${warnings(b)}</section>`;
+      return `<section id="${b.id}" data-page="${b.page}" class="${klass(b)} ir-table">${cap.map(x=>`<h3>${fmt(x)}</h3>`).join("")}<table>${z.map((r,ri)=>`<tr>${r.map((c,ci)=>`<td><span class="zh">${fmt(c)}</span><span class="en">${fmt(e[ri]?.[ci])}</span></td>`).join("")}</tr>`).join("")}</table>${warnings(b)}</section>`;
     }
     const original=b.structured_content.original_image_url||(b.asset_ref?`/api/documents/${doc}/assets/${version}/${b.asset_ref}`:"");
     const translated=b.structured_content.translated_image_url||original;
     const labels=b.structured_content.labels||[],z=b.structured_content.translated_labels||[],cap=b.structured_content.translated_caption||b.structured_content.caption||[];
-    return `<figure id="${b.id}" data-page="${b.page}" class="${klass(b)}" data-original="${esc(original)}" data-translated="${esc(translated)}">${translated?`<img src="${esc(imageMode==="original"?original:translated)}">`:""}<figcaption class="image-labels">${cap.map(x=>`<strong>${esc(x)}</strong>`).join("")}${z.map((x,i)=>`<div><span class="zh">${esc(x)}</span><span class="en">${esc(labels[i]?.text||"")}</span></div>`).join("")}</figcaption>${warnings(b)}</figure>`;
+    return `<figure id="${b.id}" data-page="${b.page}" class="${klass(b)}" data-original="${esc(original)}" data-translated="${esc(translated)}">${translated?`<img src="${esc(imageMode==="original"?original:translated)}">`:""}<figcaption class="image-labels">${cap.map(x=>`<strong>${fmt(x)}</strong>`).join("")}${z.map((x,i)=>`<div><span class="zh">${fmt(x)}</span><span class="en">${fmt(labels[i]?.text||"")}</span></div>`).join("")}</figcaption>${warnings(b)}</figure>`;
   }
   function applyMode(mode){body.dataset.mode=mode;document.querySelectorAll("[data-mode]").forEach(b=>b.classList.toggle("active",b.dataset.mode===mode));}
   function applyFilters(){

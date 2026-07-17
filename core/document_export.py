@@ -198,6 +198,7 @@ def export_bilingual_web(ir: DocumentIR, dst_dir: Path, *, base_dir: Path) -> Pa
         shell.replace("__DOCUMENT_PAYLOAD__", payload), encoding="utf-8",
     )
     shutil.copy2(static / "offline_reader.js", dst_dir / "offline_reader.js")
+    shutil.copy2(static / "formula_renderer.js", dst_dir / "formula_renderer.js")
     shutil.copy2(static / "offline_reader.css", dst_dir / "offline_reader.css")
     _copy_web_assets(ir, dst_dir, base_dir)
     return dst_dir / "index.html"

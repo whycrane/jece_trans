@@ -660,3 +660,4 @@ body { letter-spacing: .002em; }
 .result-links a, .reader-downloads a { padding: 5px 8px; border-radius: 8px; color: var(--accent-ink); text-decoration: none; transition: background-color .18s ease, color .18s ease; }
 .result-links a:hover, .reader-downloads a:hover { background: var(--accent-soft); color: var(--ink); }
 @media (prefers-reduced-motion: reduce) { .result-links a, .reader-downloads a { transition: none; } }
+.inline-formula { font-family:"Cambria Math","STIX Two Math",serif; white-space:nowrap; }
