@@ -59,6 +59,7 @@ body.reader { height: 100vh; overflow: hidden; display: flex; flex-direction: co
 .rp.jump { animation: rflash 1s ease; }
 @keyframes rflash { 0%,100% { background: var(--accent-soft); } 35% { background: rgba(139,92,246,.28); } }
 .rp .zh { font-size: 16px; line-height: 1.85; color: var(--ink); }
+.inline-formula { font-family:"Cambria Math","STIX Two Math",serif; white-space:nowrap; }
 .rp .en { margin-top: 7px; font-size: 13px; line-height: 1.6; color: var(--faint); }
 body.hide-en .en { display: none; }
 

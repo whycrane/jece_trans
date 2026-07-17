@@ -4,6 +4,9 @@
   const pagesEl = document.getElementById("pages");
   const flowEl = document.getElementById("flow");
   const paneL = document.getElementById("paneL");
+  const setFormulaText = (element, value) => {
+    element.innerHTML = window.JcecFormula?.html(value) || String(value || "");
+  };
 
   const byIdx = {};   // i -> { zones:[], el }
   let ITEMS = [];
@@ -66,8 +69,8 @@
     const el = document.createElement("div");
     el.className = "rp";
     el.innerHTML = `<div class="zh"></div><div class="en"></div>`;
-    el.querySelector(".zh").textContent = it.zh;
-    el.querySelector(".en").textContent = it.en;
+    setFormulaText(el.querySelector(".zh"), it.zh);
+    setFormulaText(el.querySelector(".en"), it.en);
     bind(el, it.i, "el");
     byIdx[it.i].el = el;
     return el;
@@ -80,8 +83,8 @@
       const tr = document.createElement("tr");
       row.forEach(cell => {
         const td = document.createElement("td");
-        const zh = document.createElement("div"); zh.className = "zh"; zh.textContent = cell.zh || "";
-        const en = document.createElement("div"); en.className = "en"; en.textContent = cell.en || "";
+        const zh = document.createElement("div"); zh.className = "zh"; setFormulaText(zh, cell.zh);
+        const en = document.createElement("div"); en.className = "en"; setFormulaText(en, cell.en);
         td.appendChild(zh); td.appendChild(en);
         tr.appendChild(td);
       });
@@ -106,16 +109,16 @@
       it.ocr_lines.forEach(line => {
         const li = document.createElement("li");
         li.innerHTML = `<div class="zh"></div><div class="en"></div>`;
-        li.querySelector(".zh").textContent = line.zh || "";
-        li.querySelector(".en").textContent = line.en || "";
+        setFormulaText(li.querySelector(".zh"), line.zh);
+        setFormulaText(li.querySelector(".en"), line.en);
         bind(li, `${it.i}:${line.n}`, "el");
         byIdx[`${it.i}:${line.n}`].el = li;
         list.appendChild(li);
       });
       cap.appendChild(list);
     } else {
-      const zh = document.createElement("div"); zh.className = "zh"; zh.textContent = it.zh || "";
-      const en = document.createElement("div"); en.className = "en"; en.textContent = it.en || "";
+      const zh = document.createElement("div"); zh.className = "zh"; setFormulaText(zh, it.zh);
+      const en = document.createElement("div"); en.className = "en"; setFormulaText(en, it.en);
       cap.appendChild(zh);
       cap.appendChild(en);
     }
