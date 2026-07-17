@@ -395,10 +395,9 @@ input[type=file] { display: none; }
 .capability-results span[data-state=connected] { color: var(--ok); }
 .capability-results span[data-state=failed] { color: var(--err); }
 .capability-results span[data-state=testing] { color: var(--accent-ink); }
-.service-advanced, .legacy-bbox { margin-top: 13px; padding-top: 11px; border-top: 1px solid var(--border); }
-.service-advanced summary, .legacy-bbox summary { width: max-content; max-width: 100%; cursor: pointer; color: var(--muted); font-size: 12px; }
+.service-advanced { margin-top: 13px; padding-top: 11px; border-top: 1px solid var(--border); }
+.service-advanced summary { width: max-content; max-width: 100%; cursor: pointer; color: var(--muted); font-size: 12px; }
 .protocol-warning { margin-top: 10px; padding: 9px 11px; border: 1px solid rgba(220,38,38,.22); border-radius: 8px; color: var(--err); background: rgba(220,38,38,.06); font-size: 12px; }
-.legacy-bbox .btn { width: auto; margin-top: 10px; }
 
 /* ---------- 窄屏：侧边栏收顶部 ---------- */
 @media (max-width: 760px) {

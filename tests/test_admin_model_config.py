@@ -11,7 +11,7 @@ from auth import current_user
 from core.model_profiles import get_profile, public_profiles, resolve_profile
 from core.service_capability_tests import CapabilityResult
 from core.versioned_translation import model_fingerprint
-from worker import _parse_fingerprint
+from worker import _engineering_config_fingerprint, _parse_fingerprint
 from config import LLM_DEFAULTS
 from database import get_db
 from models import User
@@ -76,6 +76,12 @@ def test_legacy_top_level_model_fields_remain_inert(tmp_path, monkeypatch):
     assert cfg["model_profiles"]["translation_model"]["model"] != "translate"
     assert set(cfg["model_profiles"]) == {"mineru_api", "translation_model"}
     assert public_profiles(cfg)["translation_model"]["api_key"] == ""
+    for key in (
+        "vision_model", "ocr_backend", "ocr_base_url", "ocr_api_key", "ocr_model",
+        "ocr_status", "ocr_error", "bbox_backend", "bbox_status", "bbox_error",
+    ):
+        assert key not in cfg
+        assert key not in config_store._ALLOWED
 
 
 def test_canonical_profiles_keep_translation_aliases_without_activating_legacy_roles(tmp_path, monkeypatch):
@@ -394,11 +400,13 @@ def test_legacy_production_acceptance_is_disabled(
         client = TestClient(app)
         response = client.post("/api/admin/production-acceptance")
         rollback = client.post("/api/admin/component-rollback", json={})
+        bbox = client.post("/api/admin/test-bbox", json={"bbox_backend": "paddleocr"})
     finally:
         app.dependency_overrides.clear()
 
     assert response.status_code == 404
     assert rollback.status_code == 404
+    assert bbox.status_code == 404
 
 
 def test_retired_workflow_cannot_activate_and_does_not_affect_fingerprints(tmp_path, monkeypatch):
@@ -445,3 +453,53 @@ def test_runtime_resolution_drops_persisted_retired_workflow_fields(tmp_path, mo
     assert "four_model_workflow" not in resolved
     assert "production_acceptance" not in resolved
     assert "four_model_workflow" in json.loads(path.read_text(encoding="utf-8"))
+
+
+def test_legacy_ocr_values_do_not_affect_page_context_or_templates(monkeypatch):
+    active = {
+        "use_mock": False,
+        "model": "multimodal",
+        "base_url": "http://translation/v1",
+        "connection_status": "connected",
+        "connection_error": "",
+    }
+    legacy = {
+        **active,
+        "vision_model": "old-vision",
+        "ocr_base_url": "http://old-ocr/v1",
+        "ocr_model": "old-ocr",
+        "ocr_status": "failed",
+        "bbox_backend": "paddleocr",
+        "bbox_status": "failed",
+    }
+    monkeypatch.setattr(app_module.config_store, "get", lambda: active)
+    baseline = app_module._page_ctx("excel")
+    monkeypatch.setattr(app_module.config_store, "get", lambda: legacy)
+    assert app_module._page_ctx("excel") == baseline
+    assert "ocr_status" not in baseline
+    assert "ocr_status" not in Path("web/templates/base.html").read_text(encoding="utf-8")
+    assert "ocr_status" not in Path("web/templates/document.html").read_text(encoding="utf-8")
+
+
+def test_engineering_fingerprint_ignores_retired_ocr_and_bbox_settings():
+    active = {
+        "use_mock": False,
+        "temperature": 0.2,
+        "json_mode": True,
+        "model_profiles": {"translation_model": {
+            "enabled": True,
+            "base_url": "http://translation/v1",
+            "api_key": "secret",
+            "model": "multimodal",
+            "timeout": 60,
+            "concurrency": 2,
+        }},
+    }
+    legacy = {
+        **active,
+        "vision_model": "retired-vision",
+        "ocr_base_url": "http://retired-ocr/v1",
+        "bbox_backend": "paddleocr",
+    }
+
+    assert _engineering_config_fingerprint(legacy) == _engineering_config_fingerprint(active)

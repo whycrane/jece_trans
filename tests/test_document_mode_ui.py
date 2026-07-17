@@ -70,3 +70,46 @@ def test_pdf_visual_reading_uses_the_translation_model_without_legacy_vision_mod
 
     assert items[0]["text"] == "Pump station"
     assert table_items[0]["rows"] == [["Tag", "Service"], ["FV-101", "Flow valve"]]
+
+
+def test_legacy_bbox_configuration_never_invokes_paddleocr(monkeypatch):
+    cfg = {
+        "use_mock": False,
+        "bbox_backend": "paddleocr",
+        "model_profiles": {"translation_model": {
+            "enabled": True,
+            "base_url": "http://intranet/v1",
+            "api_key": "secret",
+            "model": "multimodal",
+        }},
+    }
+    paddle_called = False
+
+    def unexpected_paddle(*_args, **_kwargs):
+        nonlocal paddle_called
+        paddle_called = True
+        raise AssertionError("legacy PaddleOCR must not be called")
+
+    class FakeLLM:
+        async def ocr_extract(self, _png, _cfg):
+            return "Pump station"
+
+        async def translate_batch(self, texts, _glossary):
+            return {key: f"译 {value}" for key, value in texts.items()}
+
+        async def translate_text(self, text, _glossary):
+            return f"译 {text}"
+
+    monkeypatch.setattr(doc_translator.config_store, "get", lambda: cfg)
+    monkeypatch.setattr(doc_translator, "llm", FakeLLM())
+    monkeypatch.setattr(doc_translator, "detect_text_boxes", unexpected_paddle, raising=False)
+    item = {
+        "type": "figure",
+        "png": b"image",
+        "rect": {"page": 0, "x": 0, "y": 0, "w": 100, "h": 100},
+    }
+
+    asyncio.run(doc_translator._translate_items([item], None))
+
+    assert paddle_called is False
+    assert item["ocr_lines"][0]["bbox_source"] == "estimated"

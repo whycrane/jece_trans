@@ -84,12 +84,6 @@ def save(patch: dict) -> dict:
             current["connection_status"] = "mock" if current["use_mock"] else "unverified"
             current["connection_error"] = ""
             current["connected_at"] = ""
-        if _ocr_inputs_changed(old, current):
-            current["ocr_status"] = "unverified"
-            current["ocr_error"] = ""
-        if _bbox_inputs_changed(old, current):
-            current["bbox_status"] = "unverified"
-            current["bbox_error"] = ""
         _normalize(current)
         _write(current)
         _cache = current
@@ -114,46 +108,9 @@ def mark_connection(status: str, error: str = "") -> dict:
         return dict(current)
 
 
-def mark_ocr(status: str, error: str = "") -> dict:
-    """记录最近一次 OCR 服务测试结果。status: connected | failed | unverified。"""
-    global _cache
-    with _lock:
-        current = dict(_cache) if _cache is not None else _load_current()
-        current = {k: current.get(k, LLM_DEFAULTS[k]) for k in _ALLOWED}
-        current["ocr_status"] = status
-        current["ocr_error"] = error or ""
-        _normalize(current)
-        _write(current)
-        _cache = current
-        return dict(current)
-
-
-def mark_bbox(status: str, error: str = "") -> dict:
-    """记录最近一次 BBox 检测测试结果。status: connected | failed | unverified。"""
-    global _cache
-    with _lock:
-        current = dict(_cache) if _cache is not None else _load_current()
-        current = {k: current.get(k, LLM_DEFAULTS[k]) for k in _ALLOWED}
-        current["bbox_status"] = status
-        current["bbox_error"] = error or ""
-        _normalize(current)
-        _write(current)
-        _cache = current
-        return dict(current)
-
-
 def _connection_inputs_changed(old: dict, new: dict) -> bool:
     keys = ("base_url", "api_key", "model", "temperature", "json_mode", "use_mock")
     return any(old.get(k) != new.get(k) for k in keys)
-
-
-def _ocr_inputs_changed(old: dict, new: dict) -> bool:
-    keys = ("ocr_backend", "ocr_base_url", "ocr_api_key", "ocr_model")
-    return any(old.get(k) != new.get(k) for k in keys)
-
-
-def _bbox_inputs_changed(old: dict, new: dict) -> bool:
-    return old.get("bbox_backend") != new.get("bbox_backend")
 
 
 def _normalize(cfg: dict) -> None:
@@ -177,13 +134,6 @@ def _normalize(cfg: dict) -> None:
     cfg["model_profiles"] = merged_profiles
     if not isinstance(cfg.get("service_test_results"), dict):
         cfg["service_test_results"] = {}
-    if cfg.get("ocr_backend") not in {"vision", "unlimited"}:
-        cfg["ocr_backend"] = "vision"
-    if cfg.get("bbox_backend") not in {"none", "paddleocr"}:
-        cfg["bbox_backend"] = "none"
-    if cfg["bbox_backend"] != "paddleocr":
-        cfg["bbox_status"] = "unverified"
-        cfg["bbox_error"] = ""
     status = cfg.get("connection_status") or ("mock" if cfg["use_mock"] else "unverified")
     if cfg["use_mock"]:
         status = "mock"
@@ -198,18 +148,6 @@ def _normalize(cfg: dict) -> None:
         cfg["connection_error"] = ""
     if status != "connected":
         cfg["connected_at"] = ""
-    ocr_status = cfg.get("ocr_status") or "unverified"
-    if ocr_status not in {"unverified", "connected", "failed"}:
-        ocr_status = "unverified"
-    cfg["ocr_status"] = ocr_status
-    if ocr_status != "failed":
-        cfg["ocr_error"] = ""
-    bbox_status = cfg.get("bbox_status") or "unverified"
-    if bbox_status not in {"unverified", "connected", "failed"}:
-        bbox_status = "unverified"
-    cfg["bbox_status"] = bbox_status
-    if bbox_status != "failed":
-        cfg["bbox_error"] = ""
     _sync_legacy_aliases(cfg)
 
 

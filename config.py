@@ -80,7 +80,6 @@ LLM_DEFAULTS: dict = {
     "base_url": os.getenv("LLM_BASE_URL", "http://localhost/v1"),
     "api_key": os.getenv("LLM_API_KEY", "EMPTY"),
     "model": os.getenv("LLM_MODEL", "default"),
-    "vision_model": os.getenv("LLM_VISION_MODEL", ""),  # qwen-vl 类，空=不启用读图 OCR
     "temperature": float(os.getenv("LLM_TEMPERATURE", "0.2")),
     "json_mode": _bool("LLM_JSON_MODE", False),
     "use_mock": _bool("USE_MOCK", True),
@@ -88,15 +87,6 @@ LLM_DEFAULTS: dict = {
     "connection_status": "mock" if _bool("USE_MOCK", True) else "unverified",
     "connection_error": "",
     "connected_at": "",
-    "ocr_backend": os.getenv("OCR_BACKEND", "vision"),  # vision | unlimited
-    "ocr_base_url": os.getenv("OCR_BASE_URL", "http://127.0.0.1:10000/v1"),
-    "ocr_api_key": os.getenv("OCR_API_KEY", "EMPTY"),
-    "ocr_model": os.getenv("OCR_MODEL", "Unlimited-OCR"),
-    "ocr_status": "unverified",
-    "ocr_error": "",
-    "bbox_backend": os.getenv("BBOX_BACKEND", "none"),  # none | paddleocr
-    "bbox_status": "unverified",
-    "bbox_error": "",
     "service_test_results": {},
     "model_profiles": {
         "mineru_api": {"enabled": _bool("MINERU_ENABLED", False), "base_url": os.getenv("MINERU_API_URL", ""), "api_key": os.getenv("MINERU_API_KEY", ""), "model": "", "timeout": 7200, "concurrency": 1},

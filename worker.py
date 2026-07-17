@@ -735,14 +735,27 @@ def _claim_engineering_task(task_id: str) -> dict | None:
 
 
 def _engineering_config_fingerprint(cfg: dict) -> str:
-    """Stable audit identifier; credentials never leave the worker snapshot."""
-    def clean(value):
-        if isinstance(value, dict):
-            return {key: clean(item) for key, item in value.items() if key.lower() not in {"api_key", "token", "password"}}
-        if isinstance(value, list):
-            return [clean(item) for item in value]
-        return value
-    return hashlib.sha256(json.dumps(clean(cfg), sort_keys=True, ensure_ascii=False, default=str).encode()).hexdigest()
+    """Stable engineering-translation identity using only active call inputs."""
+    profiles = cfg.get("model_profiles") if isinstance(cfg.get("model_profiles"), dict) else {}
+    translation = profiles.get("translation_model")
+    translation = translation if isinstance(translation, dict) else {}
+    payload = {
+        "translation_model": {
+            key: value for key, value in translation.items()
+            if key != "api_key"
+        },
+        "translation_api_key_fingerprint": hashlib.sha256(
+            str(translation.get("api_key") or "").encode()
+        ).hexdigest(),
+        "runtime": {
+            "use_mock": bool(cfg.get("use_mock")),
+            "temperature": cfg.get("temperature"),
+            "json_mode": bool(cfg.get("json_mode")),
+        },
+    }
+    return hashlib.sha256(
+        json.dumps(payload, sort_keys=True, ensure_ascii=False, default=str).encode()
+    ).hexdigest()
 
 
 def _report_summary(report: dict) -> dict:

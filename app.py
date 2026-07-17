@@ -23,7 +23,6 @@ from config import BASE_DIR, OUTPUT_DIR, UPLOAD_DIR, settings
 from core.doc_translator import SUPPORTED as DOC_EXTS
 from core.doc_translator import translate_document
 from core.excel_translator import translate_excel
-from core.bbox_client import detect_text_boxes
 from core.llm_client import llm
 from core.model_profiles import get_profile, public_profiles
 from core.service_capability_tests import profile_role, run_capability
@@ -196,12 +195,10 @@ async def _cleanup_loop() -> None:
 def _page_ctx(active: str) -> dict:
     cfg = config_store.get()
     status = _model_status(cfg)
-    ocr_status = _ocr_status(cfg)
     return {
         "mock": cfg["use_mock"],
         "model": cfg["model"],
         "model_status": status,
-        "ocr_status": ocr_status,
         "active": active,
     }
 
@@ -519,25 +516,6 @@ def _validate_for_test(cfg: dict) -> None:
         raise HTTPException(400, "请先选择或填写文本模型。")
 
 
-def _validate_for_ocr_test(cfg: dict) -> None:
-    if cfg.get("use_mock"):
-        return
-    if cfg.get("ocr_backend") == "unlimited":
-        _validate_base_url(cfg.get("ocr_base_url", ""))
-        if not (cfg.get("ocr_model") or "").strip():
-            raise HTTPException(400, "请填写 OCR 模型名，例如 Unlimited-OCR。")
-        return
-    if not (cfg.get("vision_model") or "").strip():
-        raise HTTPException(400, "当前 OCR 后端为通用视觉模型，请先选择视觉模型，或切换到 Unlimited-OCR。")
-
-
-def _validate_for_bbox_test(cfg: dict) -> None:
-    if cfg.get("bbox_backend") == "none":
-        raise HTTPException(400, "文本位置检测已关闭，请先选择 PaddleOCR。")
-    if cfg.get("bbox_backend") != "paddleocr":
-        raise HTTPException(400, "未知的文本位置检测后端。")
-
-
 def _same_connection_inputs(a: dict, b: dict) -> bool:
     keys = ("base_url", "api_key", "model", "temperature", "json_mode", "use_mock")
     return all(a.get(k) == b.get(k) for k in keys)
@@ -546,63 +524,6 @@ def _same_connection_inputs(a: dict, b: dict) -> bool:
 def _same_gateway_inputs(a: dict, b: dict) -> bool:
     keys = ("base_url", "api_key", "use_mock")
     return all(a.get(k) == b.get(k) for k in keys)
-
-
-def _same_ocr_inputs(a: dict, b: dict) -> bool:
-    keys = ("ocr_backend", "ocr_base_url", "ocr_api_key", "ocr_model", "vision_model", "use_mock")
-    return all(a.get(k) == b.get(k) for k in keys)
-
-
-def _same_bbox_inputs(a: dict, b: dict) -> bool:
-    return a.get("bbox_backend") == b.get("bbox_backend")
-
-
-def _ocr_status(cfg: dict) -> dict:
-    if cfg.get("ocr_backend") != "unlimited":
-        if cfg.get("vision_model") or cfg.get("use_mock"):
-            return {"key": "vision", "label": "通用视觉", "class": "unverified", "detail": "使用视觉模型读图"}
-        return {"key": "missing", "label": "未配置", "class": "missing", "detail": "未配置视觉模型或 OCR 服务"}
-    if not (cfg.get("ocr_base_url") or "").strip() or not (cfg.get("ocr_model") or "").strip():
-        return {"key": "missing", "label": "未配置", "class": "missing", "detail": "缺少 OCR 地址或模型名"}
-    status = cfg.get("ocr_status") or "unverified"
-    if status == "connected":
-        return {"key": "connected", "label": "OCR 已连接", "class": "connected", "detail": "最近一次 OCR 测试成功"}
-    if status == "failed":
-        return {
-            "key": "failed",
-            "label": "OCR 失败",
-            "class": "failed",
-            "detail": cfg.get("ocr_error") or "最近一次 OCR 测试失败",
-        }
-    return {"key": "unverified", "label": "OCR 未验证", "class": "unverified", "detail": "保存后尚未测试 OCR"}
-
-
-def _bbox_status(cfg: dict) -> dict:
-    if cfg.get("bbox_backend") != "paddleocr":
-        return {"key": "off", "label": "位置检测关闭", "class": "unverified", "detail": "OCR 行坐标使用估算位置"}
-    status = cfg.get("bbox_status") or "unverified"
-    if status == "connected":
-        return {"key": "connected", "label": "位置检测已连接", "class": "connected", "detail": "最近一次 BBox 检测成功"}
-    if status == "failed":
-        return {
-            "key": "failed",
-            "label": "位置检测失败",
-            "class": "failed",
-            "detail": cfg.get("bbox_error") or "最近一次 BBox 检测失败",
-        }
-    return {"key": "unverified", "label": "位置检测未验证", "class": "unverified", "detail": "保存后尚未测试 BBox 检测"}
-
-
-def _sample_ocr_png() -> bytes:
-    import fitz
-
-    doc = fitz.open()
-    try:
-        page = doc.new_page(width=420, height=160)
-        page.insert_text((36, 78), "OCR TEST\nPump station inlet", fontsize=24, color=(0, 0, 0))
-        return page.get_pixmap(matrix=fitz.Matrix(2, 2)).tobytes("png")
-    finally:
-        doc.close()
 
 
 @app.get("/admin", response_class=HTMLResponse)
@@ -700,32 +621,7 @@ async def admin_test_ocr(body: dict):
 
 @app.post("/api/admin/test-bbox", dependencies=[Depends(current_admin)])
 async def admin_test_bbox(body: dict):
-    cfg = _resolve(body)
-    try:
-        _validate_for_bbox_test(cfg)
-        sample = _sample_ocr_png()
-        boxes = await asyncio.to_thread(
-            detect_text_boxes,
-            sample,
-            {"page": 0, "x": 0, "y": 0, "w": 420, "h": 160},
-            cfg,
-        )
-        if not boxes:
-            raise RuntimeError("未检测到文本框，请确认 PaddleOCR 安装正常。")
-        config_store.save(cfg)
-        saved = config_store.mark_bbox("connected")
-        return {"ok": True, "count": len(boxes), "config": _masked(saved)}
-    except Exception as err:  # noqa: BLE001
-        msg = err.detail if isinstance(err, HTTPException) else str(err)
-        if cfg.get("bbox_backend") != "paddleocr":
-            saved = config_store.save({**cfg, "bbox_status": "unverified", "bbox_error": ""})
-            return {"ok": False, "error": msg, "config": _masked(saved)}
-        current = config_store.get()
-        if _same_bbox_inputs(current, cfg):
-            saved = config_store.mark_bbox("failed", msg)
-        else:
-            saved = {**cfg, "bbox_status": "failed", "bbox_error": msg}
-        return {"ok": False, "error": msg, "config": _masked(saved)}
+    raise HTTPException(404, "接口不存在")
 
 
 _PROFILE_TEST_MAPPING = {
