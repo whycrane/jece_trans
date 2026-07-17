@@ -61,6 +61,16 @@ def test_health_rejects_non_mineru_payload():
         asyncio.run(health_check(_profile(), transport=httpx.MockTransport(handler)))
 
 
+def test_health_404_is_optional_when_standalone_service_has_no_endpoint():
+    async def handler(request):
+        return httpx.Response(404, json={"detail": "Not Found"})
+
+    result = asyncio.run(health_check(_profile(), transport=httpx.MockTransport(handler)))
+
+    assert result["health_endpoint"] is False
+    assert result["protocol_version"] == "未提供健康接口"
+
+
 def test_parse_document_posts_official_multipart_and_normalizes_zip(tmp_path):
     source = tmp_path / "sample.pdf"
     source.write_bytes(b"%PDF-test")

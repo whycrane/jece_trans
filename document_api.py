@@ -64,8 +64,8 @@ def workflow_for_request(
     cfg: dict, user_id: str = "", document_kind: str = "pdf", *,
     is_admin: bool = False, username: str = "",
 ) -> str:
-    """Keep retained four-model workflow settings from routing live requests."""
-    return "unavailable"
+    """All users use the MinerU + multimodal fast path."""
+    return "fast_path"
 
 
 def _templates(request: Request):
@@ -206,11 +206,6 @@ async def create_translation(
 ):
     doc = require_document(db, user, document_id, write=True)
     asset = db.get(Asset, doc.asset_id)
-    if asset.suffix == ".pdf" and workflow_for_request(
-        config_store.get(), user.id, "pdf", is_admin=bool(user.is_admin),
-        username=str(user.username or ""),
-    ) != "four_model":
-        raise HTTPException(409, "新翻译流程尚未对当前用户开放")
     signature, model_fp, glossary_fp = _provisional_signature(asset)
     # Serialize resurrection of a soft-deleted signature on PostgreSQL.  When
     # no row exists, the unique constraint plus IntegrityError winner path

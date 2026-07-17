@@ -173,6 +173,8 @@ async def _run(service: str, capability: str, cfg: dict, client) -> str:
         return await _vision_test(cfg, client)
     if service == "mineru" and capability == "health":
         result = await mineru_health(profile)
+        if not result.get("health_endpoint", True):
+            return "服务未提供 /health；真实 PDF 解析将作为可用性验证"
         return (
             f"协议{result.get('protocol_version')}，最大并发"
             f"{result.get('max_concurrent_requests')}"

@@ -94,6 +94,16 @@ async def health_check(profile: dict, *, transport=None) -> dict:
             timeout=timeout, transport=transport, trust_env=False,
         ) as client:
             response = await client.get(url, headers=_headers(profile))
+        # Some standalone MinerU deployments expose /file_parse but intentionally
+        # omit /health.  A successful real-PDF capability test remains the
+        # authoritative availability check in that case.
+        if response.status_code == 404:
+            return {
+                "protocol_version": "未提供健康接口",
+                "processing_window_size": None,
+                "max_concurrent_requests": None,
+                "health_endpoint": False,
+            }
         if response.status_code >= 400:
             raise MinerUError(
                 f"MinerU健康检查失败：HTTP {response.status_code} {response.text[:300]}"
@@ -106,7 +116,7 @@ async def health_check(profile: dict, *, transport=None) -> dict:
     required = {"protocol_version", "processing_window_size", "max_concurrent_requests"}
     if not isinstance(payload, dict) or not required.issubset(payload):
         raise MinerUError("MinerU /health 返回缺少协议能力字段")
-    return payload
+    return {**payload, "health_endpoint": True}
 
 
 class _TableParser(HTMLParser):

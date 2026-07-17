@@ -3,7 +3,7 @@ set -eu
 
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$ROOT"
-APP_IMAGE=local/jcec-protrans:1.2.0-amd64
+APP_IMAGE=local/jcec-protrans:1.2.1-amd64
 POSTGRES_IMAGE=local/postgres:16-alpine-amd64
 REDIS_IMAGE=local/redis:7-alpine-amd64
 OUT="$ROOT/dist/dockpilot"

@@ -436,12 +436,12 @@ def test_legacy_four_model_workflow_never_routes_requests():
         "canary_document_kinds": [],
     }}
 
-    assert workflow_for_request(cfg, "u1", "pdf") == "unavailable"
-    assert workflow_for_request(cfg, "u9", "pdf", username="u1") == "unavailable"
-    assert workflow_for_request(cfg, "u2", "pdf") == "unavailable"
+    assert workflow_for_request(cfg, "u1", "pdf") == "fast_path"
+    assert workflow_for_request(cfg, "u9", "pdf", username="u1") == "fast_path"
+    assert workflow_for_request(cfg, "u2", "pdf") == "fast_path"
     cfg["four_model_workflow"]["mode"] = "admin"
-    assert workflow_for_request(cfg, "u2", "pdf", is_admin=True) == "unavailable"
-    assert workflow_for_request(cfg, "u2", "pdf") == "unavailable"
+    assert workflow_for_request(cfg, "u2", "pdf", is_admin=True) == "fast_path"
+    assert workflow_for_request(cfg, "u2", "pdf") == "fast_path"
 
 
 def test_runtime_resolution_drops_persisted_retired_workflow_fields(tmp_path, monkeypatch):
