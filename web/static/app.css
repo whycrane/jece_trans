@@ -613,3 +613,40 @@ body { letter-spacing: .002em; }
   :root { --surface: #fff; --surface-2: #f5f7fb; --border: #8592a7; --border-strong: #56647a; }
   :root[data-theme="dark"] { --surface: #172235; --surface-2: #111b2d; --border: #8091ae; --border-strong: #b7c6df; }
 }
+
+/* ---------- 桌面工作区统一收口 ---------- */
+@media (min-width: 761px) {
+  .content-head, .wrap, .library-layout, .engineering-wrap { width: min(100%, 1180px); margin-inline: auto; }
+  .wrap { max-width: 900px; }
+  .library-layout { max-width: 1180px; }
+  .engineering-wrap { max-width: 980px; }
+  .content-head { max-width: 1180px; }
+  .content-head h1, .content-head p { max-width: 860px; }
+  .library-list { min-width: 0; }
+  .service-console { max-width: none; }
+}
+.library-layout { grid-template-columns: minmax(0, 1fr); }
+.library-layout .upload-card { width: min(100%, 900px); }
+.library-layout .library-list { width: 100%; }
+.list-head { padding: 0 2px; }
+.list-head h2 { margin: 0; letter-spacing: -.015em; }
+.document-grid { gap: 14px; }
+.empty { min-height: 94px; display: grid; place-items: center; background: rgba(246, 248, 252, .42); }
+.admin-toolbar, .actions, .service-actions, .engineering-actions { align-items: center; }
+.admin-data { scrollbar-color: var(--border-strong) transparent; }
+.reader-app .reader-top { background: rgba(255, 255, 255, .72); box-shadow: 0 12px 34px -28px rgba(35, 53, 84, .55); }
+.reader-app .reader-top button, .reader-app .reader-top input, .reader-app .reader-top a { border-radius: 10px; transition: background-color .18s ease, border-color .18s ease, transform .18s ease, box-shadow .18s ease; }
+.reader-app .reader-top button:hover, .reader-app .reader-top a:hover { transform: translateY(-1px); border-color: var(--border-strong); }
+.reader-app .reader-top button:active, .reader-app .reader-top a:active { transform: scale(.97); }
+.reader-app .reader-top button:focus-visible, .reader-app .reader-top input:focus-visible, .reader-app .reader-top a:focus-visible, .reader-app .reader-image-tabs button:focus-visible { outline: 3px solid var(--accent-line); outline-offset: 3px; }
+.reader-app .reader-image-tabs { gap: 8px; padding: 10px 20px; background: rgba(255, 255, 255, .66); }
+.reader-app .reader-image-tabs button { border-radius: 10px; padding: 7px 12px; transition: background-color .18s ease, border-color .18s ease, transform .18s ease; }
+.reader-app .reader-image-tabs button:hover { transform: translateY(-1px); }
+.reader-app .reader-shell { gap: 22px; padding: 24px clamp(20px, 4vw, 54px); }
+.reader-app .reader-shell aside { padding-top: 4px; }
+.reader-app .reader-shell aside a { border-radius: 0 8px 8px 0; transition: background-color .18s ease, color .18s ease, border-color .18s ease; }
+.reader-app .reader-shell aside a:hover { background: var(--accent-soft); border-color: var(--g2); }
+.reader-app .reader-shell article { border-radius: 16px; padding-top: 42px; }
+@media (prefers-reduced-motion: reduce) {
+  .reader-app .reader-top button:hover, .reader-app .reader-top a:hover, .reader-app .reader-image-tabs button:hover { transform: none; }
+}

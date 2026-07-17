@@ -69,6 +69,7 @@ body.viewer { height: 100vh; overflow: hidden; display: flex; flex-direction: co
 }
 
 /* 雾面工作台：固定版面对照 chrome */
+body.viewer { background: var(--app-bg); }
 .vtop { min-height: 58px; padding: 12px 24px; background: rgba(255, 255, 255, .72); box-shadow: 0 12px 30px -28px rgba(31, 41, 55, .55); }
 .vback, .vtools button, .vtools a, .vtools label { transition: color .18s ease, background-color .18s ease, border-color .18s ease, transform .18s ease; }
 .vback:hover { transform: translateX(-2px); }
