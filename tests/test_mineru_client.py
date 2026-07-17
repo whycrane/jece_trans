@@ -6,7 +6,7 @@ import zipfile
 import httpx
 import pytest
 
-from core.mineru_client import MinerUError, health_check, parse_document
+from core.mineru_client import MinerUError, _await_or_cancel, health_check, parse_document
 
 
 def _profile():
@@ -69,6 +69,22 @@ def test_health_404_is_optional_when_standalone_service_has_no_endpoint():
 
     assert result["health_endpoint"] is False
     assert result["protocol_version"] == "未提供健康接口"
+
+
+def test_pending_mineru_request_is_cancelled_without_waiting_for_timeout():
+    calls = 0
+
+    async def slow_request():
+        await asyncio.sleep(10)
+        return httpx.Response(200)
+
+    def cancelled():
+        nonlocal calls
+        calls += 1
+        return calls >= 2
+
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(_await_or_cancel(slow_request(), cancelled, poll_seconds=0.001))
 
 
 def test_parse_document_posts_official_multipart_and_normalizes_zip(tmp_path):

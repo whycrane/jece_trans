@@ -43,7 +43,9 @@ async def build_document_ir(
     parser_dir = root / "mineru"
     mineru_failed = False
     try:
-        ir = await parse_document(source, parser_dir, source_hash, cfg)
+        ir = await parse_document(
+            source, parser_dir, source_hash, cfg, cancelled=cancelled,
+        )
     except asyncio.CancelledError:
         raise
     except Exception as error:

@@ -5,6 +5,9 @@ import json
 import re
 import shutil
 import zipfile
+import asyncio
+from collections.abc import Callable, Coroutine
+from contextlib import suppress
 from html.parser import HTMLParser
 from pathlib import Path
 
@@ -160,6 +163,7 @@ async def parse_document(
     *,
     effort: str = "high",
     transport=None,
+    cancelled: Callable[[], bool] | None = None,
 ) -> DocumentIR:
     if effort not in {"medium", "high"}:
         raise MinerUError("MinerU effort 必须是 medium 或 high")
@@ -184,18 +188,25 @@ async def parse_document(
         data["server_url"] = server_url
     timeout_seconds = float(api.get("timeout") or 7200)
     timeout = httpx.Timeout(timeout_seconds, connect=30)
-    try:
+    async def request() -> httpx.Response:
         async with role_limit("mineru_api", cfg):
             async with httpx.AsyncClient(
                 timeout=timeout, transport=transport, trust_env=False,
             ) as client:
                 with src.open("rb") as handle:
-                    response = await client.post(
+                    return await client.post(
                         url,
                         data=data,
                         files={"files": (src.name, handle, "application/pdf")},
                         headers=_headers(api),
                     )
+
+    try:
+        response = await _await_or_cancel(request(), cancelled)
+    except asyncio.CancelledError:
+        (out_dir / "mineru-raw.zip").unlink(missing_ok=True)
+        shutil.rmtree(out_dir / "mineru", ignore_errors=True)
+        raise
     except httpx.RequestError as err:
         raise MinerUError(_request_error_message(
             err,
@@ -221,6 +232,29 @@ async def parse_document(
         raise MinerUError(
             f"MinerU结果归一化失败：{safe_exception_detail(err)}"
         ) from err
+
+
+async def _await_or_cancel(
+    operation: Coroutine[object, object, httpx.Response],
+    cancelled: Callable[[], bool] | None,
+    *, poll_seconds: float = 0.25,
+) -> httpx.Response:
+    """Cancel a pending synchronous MinerU HTTP call without stopping the worker."""
+    task = asyncio.create_task(operation)
+    try:
+        while not task.done():
+            if cancelled and cancelled():
+                task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await task
+                raise asyncio.CancelledError
+            await asyncio.wait({task}, timeout=poll_seconds)
+        return await task
+    finally:
+        if not task.done():
+            task.cancel()
+            with suppress(asyncio.CancelledError):
+                await task
 
 
 def _safe_extract(archive: Path, target: Path) -> None:

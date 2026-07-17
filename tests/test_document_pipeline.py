@@ -24,7 +24,7 @@ def test_mineru_result_is_locked_without_secondary_services(
     source = _pdf(tmp_path / "source.pdf", 1)
     output = tmp_path / "output"
 
-    async def parsed(_src, parser_dir, source_hash, _cfg):
+    async def parsed(_src, parser_dir, source_hash, _cfg, **_kwargs):
         asset = Path(parser_dir) / "mineru" / "assets" / "figure.png"
         asset.parent.mkdir(parents=True, exist_ok=True)
         asset.write_bytes(b"mineru-image")

@@ -148,6 +148,7 @@
   const taskMeter = document.getElementById("document-task-meter");
   const taskMeterBar = document.getElementById("document-task-meter-bar");
   const taskCount = document.getElementById("document-task-count");
+  const taskCancel = document.getElementById("document-task-cancel");
   const taskWarning = document.getElementById("document-task-warning");
   const taskLive = document.getElementById("document-task-live");
   const taskStageItems = Array.from(document.querySelectorAll("[data-stage-index]"));
@@ -170,6 +171,7 @@
   let documentsById = new Map();
   let transientTerminal = null;
   let liveKey = "";
+  let displayedTask = null;
   const esc = value => String(value ?? "").replace(
     /[&<>"']/g,
     character => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[character]),
@@ -203,9 +205,11 @@
     );
     const display = primary || (terminalVisible ? transientTerminal.task : null);
     if (!display) {
+      displayedTask = null;
       taskbar.hidden = true;
       return;
     }
+    displayedTask = display;
     const view = viewFor(display);
     const reconnecting = connectionLost.has(display.id);
     const detail = reconnecting
@@ -235,12 +239,36 @@
     const warning = DocumentProgressModel.fallbackText(display.result?.fallback_events);
     taskWarning.hidden = !warning;
     taskWarning.textContent = warning;
+    taskCancel.hidden = !ACTIVE_STATES.has(display.status);
+    taskCancel.disabled = display.cancel_requested === true;
+    taskCancel.textContent = display.cancel_requested ? "正在停止…" : "停止";
     const nextLiveKey = `${display.id}:${display.status}:${view.stageIndex}:${reconnecting}:${detail}`;
     if (nextLiveKey !== liveKey) {
       taskLive.textContent = `${taskFilename.textContent}，${detail}`;
       liveKey = nextLiveKey;
     }
   }
+
+  taskCancel.addEventListener("click", async () => {
+    if (!displayedTask || !ACTIVE_STATES.has(displayedTask.status)) return;
+    taskCancel.disabled = true;
+    taskCancel.textContent = "正在停止…";
+    try {
+      const response = await fetch(`/api/tasks/${encodeURIComponent(displayedTask.id)}/cancel`, {
+        method: "POST",
+      });
+      if (!response.ok) throw new Error("停止请求未成功");
+      const task = await response.json();
+      tasks.set(task.id, {...tasks.get(task.id), ...task});
+      renderTaskbar();
+      renderDocumentActivities();
+    } catch (_) {
+      taskCancel.disabled = false;
+      taskCancel.textContent = "停止";
+      msg.textContent = "停止请求失败，请重试";
+      msg.className = "msg err";
+    }
+  });
 
   function taskForDocument(documentId) {
     const rank = {running: 0, queued: 1, error: 2, cancelled: 3};

@@ -107,6 +107,7 @@ def public_task(task: TaskRecord) -> dict:
     return {
         "id": task.id, "kind": task.kind, "status": task.status, "stage": task.stage,
         "done": task.done, "total": total, "percent": percent, "error": task.error,
+        "cancel_requested": bool(task.cancel_requested),
         "result": result, "document_id": task.document_id, "version_id": task.version_id,
         "created_at": created_at.isoformat() if created_at else None,
     }
