@@ -22,6 +22,7 @@ import config_store
 from config import OUTPUT_DIR, PARSE_DIR, settings
 from auth import authenticate, current_admin, current_user, find_directory_user, normalize_username
 from core.document_ir import DocumentIR
+from core.formula_display import normalize_formula_payload
 from core.local_document_ir import (
     LOCAL_DOCUMENT_PIPELINE_VERSION, LOCAL_DOCUMENT_PROMPT_VERSION,
     is_local_document_suffix,
@@ -407,7 +408,9 @@ async def reader_data(document_id: str, version_id: str, db: Session = Depends(g
     version = db.get(TranslationVersion, version_id)
     if not version or version.asset_id != doc.asset_id or version.status != "done" or version.deleted_at is not None or not version.translated_ir_path:
         raise HTTPException(404, "阅读数据不存在")
-    payload = DocumentIR.load(Path(version.translated_ir_path)).to_dict()
+    payload = normalize_formula_payload(
+        DocumentIR.load(Path(version.translated_ir_path)).to_dict()
+    )
     _attach_image_urls(payload, version, doc.id)
     return JSONResponse(payload)
 
