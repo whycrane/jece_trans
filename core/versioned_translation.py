@@ -13,20 +13,50 @@ from openai import AsyncOpenAI
 from core.document_ir import DocumentIR
 from core.glossary import build_glossary_prompt, load_glossary
 from core.llm_client import llm
-from core.text_protection import protect, restore
+from core.text_protection import placeholder_sequence, protect, restore
 from core.translation_quality import validate_translation
 from core.document_quality import is_real_chinese, requires_chinese
 from core.engineering_context import detect_domain, plan_terms
 
 
-PROMPT_VERSION = "document-ir-v2"
+PROMPT_VERSION = "document-ir-v3"
 DOCX_PIPELINE_VERSION = "layout_docx:1"
 DOCX_PROMPT_VERSION = "layout-docx-v1"
 
+_PUBLIC_FAILURE_RULES = frozenset({
+    "empty",
+    "same_as_source",
+    "numbers_changed",
+    "tags_changed",
+    "length_ratio",
+    "ocr_low_confidence",
+    "ocr_source_conflict",
+    "protected_tokens_missing",
+    "translation_failed",
+    "quality_gate_failed",
+})
+
+
+def _public_failure_rule(value: object) -> str:
+    rule = str(value or "")
+    return rule if rule in _PUBLIC_FAILURE_RULES else "quality_gate_failed"
+
 
 class TranslationIncomplete(RuntimeError):
-    def __init__(self, failed_ids: list[str]):
-        self.failed_ids = tuple(dict.fromkeys(failed_ids))
+    def __init__(
+        self,
+        failed_ids: list[str],
+        failure_rules: dict[str, list[str] | tuple[str, ...]] | None = None,
+    ):
+        self.failed_ids = tuple(dict.fromkeys(str(value) for value in failed_ids))
+        supplied = failure_rules or {}
+        self.failure_rules = {
+            unit_id: tuple(dict.fromkeys(
+                _public_failure_rule(rule)
+                for rule in supplied.get(unit_id, ("translation_failed",))
+            )) or ("translation_failed",)
+            for unit_id in self.failed_ids
+        }
         super().__init__(
             f"翻译模型调用失败，仍有{len(self.failed_ids)}个内容单元未得到真实中文译文"
         )
@@ -122,8 +152,13 @@ async def translate_ir(ir: DocumentIR, progress=None, cancelled=lambda: False,
     if output.parser_name == "four-model-fusion":
         unlocked = [key for key, slot in slots.items() if not slot[0].locked]
         if unlocked:
-            raise TranslationIncomplete(unlocked)
-    contexts = _unit_contexts(output, slots)
+            raise TranslationIncomplete(
+                unlocked, {key: ["translation_failed"] for key in unlocked}
+            )
+    contexts = {
+        key: protect(value).text
+        for key, value in _unit_contexts(output, slots).items()
+    }
     protected = {key: protect(value) for key, value in units.items()}
     gp, context_stats = await _task_translation_context(units, glossary, cfg)
     from core.model_profiles import role_limit
@@ -141,21 +176,28 @@ async def translate_ir(ir: DocumentIR, progress=None, cancelled=lambda: False,
         context_prompt = _context_prompt(batch, contexts)
         try:
             async with role_limit("translation_model", cfg):
-                got.update(await llm.translate_batch(
+                batch_result = await llm.translate_batch(
                     payload, gp + context_prompt,
                     cfg=cfg,
                     raw_cb=(lambda raw, n=batch_no: (raw_dir / f"translation-batch-{n:04d}.txt").write_text(raw, encoding="utf-8")) if raw_dir else None,
-                ))
+                )
+            for key in batch:
+                candidate = batch_result.get(key, "")
+                expected = tuple(protected[key].tokens)
+                if candidate and placeholder_sequence(candidate) == expected:
+                    got[key] = candidate
         except Exception:
             # A failed model request is isolated to its units; item fallback below can recover.
             pass
     failed = []
     untranslated = []
+    failure_rules: dict[str, list[str]] = {}
     for idx, (key, source) in enumerate(units.items()):
         if cancelled():
             raise asyncio.CancelledError
-        translated = source if not requires_chinese(source) else got.get(key, "")
-        if requires_chinese(source) and not translated:
+        needs_translation = requires_chinese(source)
+        translated = got.get(key, "") if needs_translation else protected[key].text
+        if needs_translation and not translated:
             try:
                 async with role_limit("translation_model", cfg):
                     translated = await llm.translate_text(
@@ -165,7 +207,14 @@ async def translate_ir(ir: DocumentIR, progress=None, cancelled=lambda: False,
                     )
             except Exception:
                 translated = ""
-        if requires_chinese(source) and not translated:
+        if (
+            needs_translation
+            and translated
+            and placeholder_sequence(translated) != tuple(protected[key].tokens)
+        ):
+            translated = ""
+        missing_model_translation = needs_translation and not translated
+        if needs_translation and not translated:
             untranslated.append(key)
         translated, missing = restore(translated, protected[key].tokens)
         issues = validate_translation(source, translated, glossary)
@@ -193,8 +242,19 @@ async def translate_ir(ir: DocumentIR, progress=None, cancelled=lambda: False,
             untranslated.append(key)
         if missing and key not in untranslated:
             untranslated.append(key)
-        if any(issue in {"numbers_changed", "tags_changed"} for issue in issues) and key not in untranslated:
+        if any(issue in {"numbers_changed", "tags_changed", "length_ratio", "english_residue"} for issue in issues) and key not in untranslated:
             untranslated.append(key)
+        if key in untranslated:
+            if missing_model_translation or "translation_failed" in issues:
+                failure_rules[key] = ["translation_failed"]
+            elif missing:
+                failure_rules[key] = ["protected_tokens_missing"]
+            else:
+                failure_rules[key] = [
+                    issue
+                    for issue in issues
+                    if issue in {"numbers_changed", "tags_changed", "length_ratio", "english_residue"}
+                ] or ["quality_gate_failed"]
         _assign(slots[key], translated, issues)
         if issues:
             failed.append({"id": key, "issues": issues})
@@ -203,7 +263,7 @@ async def translate_ir(ir: DocumentIR, progress=None, cancelled=lambda: False,
             if hasattr(value, "__await__"):
                 await value
     if untranslated:
-        raise TranslationIncomplete(untranslated)
+        raise TranslationIncomplete(untranslated, failure_rules)
     return output, {
         "total": len(units), "failed": len(failed), "failed_units": failed,
         "untranslated": len(untranslated), "untranslated_units": untranslated,

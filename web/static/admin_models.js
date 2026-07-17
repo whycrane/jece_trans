@@ -55,15 +55,17 @@
       base_url: value("openai-url"), api_key: keepKey("openai-key"),
       model: value("general-vision-model"),
     };
+    const mineruBackend = value("mineru-backend") || "service-default";
+    const mineruUsesHttpClient = ["hybrid-http-client", "vlm-http-client"].includes(mineruBackend);
     profiles.mineru_api = {
       ...profile("mineru_api"), enabled: byId("mineru-enabled").checked,
       base_url: value("mineru-url"), api_key: keepKey("mineru-key"), model: "",
-      backend: value("mineru-backend") || "service-default",
+      backend: mineruBackend,
       timeout: numberValue("mineru-timeout", 7200),
       concurrency: numberValue("mineru-concurrency", 1),
     };
     profiles.mineru_vlm = {
-      ...profile("mineru_vlm"), enabled: !!value("mineru-server-url"),
+      ...profile("mineru_vlm"), enabled: mineruUsesHttpClient && !!value("mineru-server-url"),
       base_url: value("mineru-server-url"),
     };
     profiles.paddle_ocr_vl = {
@@ -195,17 +197,47 @@
 
   function renderAcceptance(config) {
     const acceptance=config.production_acceptance||{},workflow=config.four_model_workflow||{};
+    const checks=acceptance.checks||{};
+    const caseExecution=checks.case_execution||{};
+    const advisoryCount=Number(caseExecution.advisory_count)||0;
     const labels={unverified:"未验证",running:"运行中",passed:"已通过",failed:"未通过",stale:"配置已变化，需重跑"};
     const status=acceptance.status||"unverified";
-    byId("acceptance-status").textContent=labels[status]||status;
+    byId("acceptance-status").textContent=status==="passed"&&advisoryCount>0?"已通过 · 有告警":labels[status]||status;
     byId("acceptance-status").dataset.state=status;
     byId("acceptance-tested-at").textContent=acceptance.tested_at?`最近验收：${new Date(acceptance.tested_at).toLocaleString()}`:"尚未运行";
     byId("workflow-mode").textContent=`当前模式：${{off:"关闭",admin:"仅管理员",canary:"灰度",on:"全部启用"}[workflow.mode]||"关闭"}`;
-    const checks=acceptance.checks||{};
-    byId("acceptance-checks").innerHTML=Object.entries(checks).map(([name,item])=>{
+    const checksNode=byId("acceptance-checks");
+    const checkLabels={source_character_accuracy:"原文识别准确率",reading_order_accuracy:"阅读顺序准确率",table_structure_accuracy:"表格结构准确率",protected_token_retention:"位号、数字与单位保留率",blank_result_pages:"空白结果页",case_execution:"案例执行",services:"必需服务能力",artifacts:"结果包完整性",silent_fallbacks:"兜底记录完整性",performance_regression:"性能回归"};
+    const stageLabels={parse:"解析",translation:"翻译",export:"导出",quality:"质量校验",package:"打包"};
+    const ruleLabels={translation_failed:"未得到有效中文译文",numbers_changed:"数字不一致",tags_changed:"位号不一致",protected_tokens_missing:"工程标记丢失",quality_gate_failed:"质量门禁未通过",pipeline_failed:"案例流程失败",infrastructure_error:"案例文件处理失败"};
+    checksNode.replaceChildren();
+    for(const [name,item] of Object.entries(checks)){
       const ok=typeof item?.ok==="boolean"?item.ok:Object.values(item||{}).every(value=>value?.ok!==false);
-      return `<div class="admin-row"><b>${name}</b><span class="${ok?'accept-ok':'accept-fail'}">${ok?'通过':'未通过'}</span></div>`;
-    }).join("")||"尚无结果";
+      const row=document.createElement("div");row.className="admin-row";
+      const label=document.createElement("b");label.textContent=name==="case_execution"?`${checkLabels[name]}（核心阻断 ${Number(item?.blocking_count)||0} · 压力告警 ${Number(item?.advisory_count)||0}）`:checkLabels[name]||name;
+      const state=document.createElement("span");state.className=ok?"accept-ok":"accept-fail";state.textContent=ok&&Number(item?.advisory_count)>0?"通过（有告警）":ok?"通过":"未通过";
+      row.append(label,state);checksNode.append(row);
+      if(name==="case_execution"&&Array.isArray(item?.items)){
+        const tiered=Array.isArray(item?.blocking_items)||Array.isArray(item?.advisory_items);
+        const blocking=tiered?(Array.isArray(item?.blocking_items)?item.blocking_items:[]):item.items;
+        const advisory=tiered&&Array.isArray(item?.advisory_items)?item.advisory_items:[];
+        const appendFailures=(title,failures)=>{
+          if(!failures.length)return;
+          const heading=document.createElement("small");heading.textContent=`${title}（${failures.length}）`;checksNode.append(heading);
+          for(const failure of failures){
+            const detail=document.createElement("small");
+            const units=Array.isArray(failure?.unit_ids)&&failure.unit_ids.length?failure.unit_ids.join("、"):"无单元 ID";
+            const rules=Array.isArray(failure?.rules)&&failure.rules.length?failure.rules.map(rule=>`${ruleLabels[rule]||"质量门禁未通过"}（${rule}）`).join("、"):"质量门禁未通过";
+            const reason=failure?.reason?` · ${failure.reason}`:"";
+            detail.textContent=`${failure?.case||"未知案例"} · ${stageLabels[failure?.stage]||failure?.stage||"未知阶段"} · ${units} · ${rules}${reason}`;
+            checksNode.append(detail);
+          }
+        };
+        appendFailures("核心阻断",blocking);
+        appendFailures("压力告警",advisory);
+      }
+    }
+    if(!Object.keys(checks).length)checksNode.textContent="尚无结果";
     const baseline=acceptance.baseline||{};
     byId("acceptance-baseline").innerHTML=Object.entries(baseline).filter(([,item])=>item&&typeof item==="object").map(([name,item])=>`<div class="admin-row"><b>${name}</b><small>中位数 ${Math.round(item.median||0)} ms · 上限 ${Math.round(item.upper_bound||0)} ms</small></div>`).join("")||"首次通过后自动建立";
     const fallbacks=Array.isArray(acceptance.fallbacks)?acceptance.fallbacks:[];
@@ -224,9 +256,19 @@
   }
 
   function updateMineruBackendFields() {
-    const isHttpClient = ["hybrid-http-client", "vlm-http-client"].includes(value("mineru-backend"));
+    const backend = value("mineru-backend") || "service-default";
+    const isHttpClient = ["hybrid-http-client", "vlm-http-client"].includes(backend);
+    const isFullService = backend === "service-default";
     byId("mineru-server-url-field").hidden = !isHttpClient;
     byId("mineru-server-url").required = isHttpClient;
+    byId("mineru-health-test").hidden = isFullService;
+    byId("mineru-health-result").hidden = isFullService;
+    byId("mineru-url-label").textContent = isHttpClient
+      ? "MinerU API 服务根地址"
+      : "完整 MinerU 服务根地址";
+    byId("mineru-mode-note").textContent = isHttpClient
+      ? "HTTP Client 模式会把 backend 和 server_url 一并发送给 MinerU API，由它调用外部 VLM 服务。"
+      : "完整服务模式没有 /health；应用只调用 /file_parse，并通过真实 PDF 解析验证服务可用性。";
   }
 
   async function testCapability(button) {
@@ -270,6 +312,7 @@
       "unlimited-ocr": byId("unlimited-enabled").checked,
     };
     const buttons = [...document.querySelectorAll(".capability-test")].filter((button) => {
+      if (button.hidden) return false;
       if (button.dataset.service === "openai" && button.dataset.capability === "vision") {
         return !!value("general-vision-model");
       }
@@ -318,8 +361,10 @@
       for (;;) {
         await new Promise(resolve=>setTimeout(resolve,1500));
         const response=await fetch(`/api/tasks/${started.task_id}`),task=await response.json();
-        progress.textContent=`${task.stage}${task.total?` ${task.done}/${task.total}`:""}`;
-        if(["done","error","cancelled"].includes(task.status))break;
+        const terminal=["done","error","cancelled"].includes(task.status);
+        const detail=terminal&&task.error?` · ${task.error}`:"";
+        progress.textContent=`${task.stage}${task.total?` ${task.done}/${task.total}`:""}${detail}`;
+        if(terminal)break;
       }
       const config=await (await fetch("/api/admin/config")).json();applyConfig(config);
     } catch(error) { progress.textContent="自动验收运行失败："+error.message; }

@@ -209,7 +209,7 @@ def soft_delete_document(db: Session, user: User, doc: UserDocument) -> None:
     doc.deleted_at = utcnow()
     db.add(AuditEvent(actor_id=user.id, action="document_delete", asset_id=doc.asset_id))
     for grant in db.scalars(select(DocumentGrant).where(
-        DocumentGrant.asset_id == doc.asset_id, DocumentGrant.granted_by_id == user.id
+        DocumentGrant.asset_id == doc.asset_id, DocumentGrant.granted_by_id == doc.user_id
     )).all():
         db.delete(grant)
     remaining = db.scalar(select(UserDocument.id).where(
@@ -223,7 +223,7 @@ def soft_delete_document(db: Session, user: User, doc: UserDocument) -> None:
         if asset:
             asset.purge_after = utcnow() + timedelta(days=settings.recycle_days)
         for version in db.scalars(select(TranslationVersion).where(
-            TranslationVersion.asset_id == doc.asset_id, TranslationVersion.created_by_id == user.id,
+            TranslationVersion.asset_id == doc.asset_id, TranslationVersion.created_by_id == doc.user_id,
             TranslationVersion.deleted_at.is_(None),
         )).all():
             version.deleted_at = utcnow()

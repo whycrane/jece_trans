@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import json
+import re
+import shutil
 import zipfile
 from html.parser import HTMLParser
 from pathlib import Path
@@ -9,13 +11,72 @@ from pathlib import Path
 import httpx
 
 from core.document_ir import BlockIR, DocumentIR, PageIR
+from core.document_images import normalize_asset_ref
 from core.model_profiles import get_profile, role_limit
 
 _HTTP_CLIENT_BACKENDS = {"hybrid-http-client", "vlm-http-client"}
+_ACCESS_MODE_LABELS = {
+    "service-default": "完整 MinerU 服务",
+    "vlm-http-client": "VLM HTTP Client",
+    "hybrid-http-client": "Hybrid HTTP Client",
+}
+_SECRET_RE = re.compile(
+    r"(?i)(authorization|api[_-]?key|access[_-]?token|token)"
+    r"(\s*[:=]\s*)(?:bearer\s+)?[^\s,;]+"
+)
+_BEARER_RE = re.compile(r"(?i)bearer\s+[^\s,;]+")
 
 
 class MinerUError(RuntimeError):
     pass
+
+
+def mineru_access_mode_label(backend: str) -> str:
+    """Return a stable user-facing label without exposing service addresses."""
+    value = str(backend or "service-default").strip()
+    return _ACCESS_MODE_LABELS.get(value, value or "未知模式")
+
+
+def safe_exception_detail(error: BaseException, *, limit: int = 300) -> str:
+    """Format an exception for logs/artifacts, including empty-message exceptions."""
+    name = type(error).__name__ or "Exception"
+    raw = " ".join(str(error).split())
+    if not raw:
+        return name[:limit]
+    cleaned = _SECRET_RE.sub(r"\1\2********", raw)
+    cleaned = _BEARER_RE.sub("Bearer ********", cleaned)
+    if isinstance(error, MinerUError):
+        return cleaned[:limit]
+    return f"{name}: {cleaned}"[:limit]
+
+
+def _request_error_message(
+    error: httpx.RequestError,
+    *,
+    timeout_seconds: float,
+    backend: str,
+) -> str:
+    name = type(error).__name__
+    mode = mineru_access_mode_label(backend)
+    timeout = f"{timeout_seconds:g}"
+    if isinstance(error, httpx.ConnectTimeout):
+        reason = f"连接 /file_parse 超时（{name}，连接上限 30 秒，模式：{mode}）"
+    elif isinstance(error, httpx.ReadTimeout):
+        reason = f"等待 /file_parse 返回超时（{name}，配置超时 {timeout} 秒，模式：{mode}）"
+    elif isinstance(error, httpx.WriteTimeout):
+        reason = f"上传 PDF 到 /file_parse 超时（{name}，配置超时 {timeout} 秒，模式：{mode}）"
+    elif isinstance(error, httpx.PoolTimeout):
+        reason = f"等待 MinerU 请求连接超时（{name}，配置超时 {timeout} 秒，模式：{mode}）"
+    elif isinstance(error, httpx.ConnectError):
+        reason = f"连接 /file_parse 失败（{name}，模式：{mode}）"
+    else:
+        reason = f"调用 /file_parse 失败（{name}，模式：{mode}）"
+    detail = " ".join(str(error).split())
+    if detail:
+        detail = _SECRET_RE.sub(r"\1\2********", detail)
+        detail = _BEARER_RE.sub("Bearer ********", detail)
+        reason = f"{reason}：{detail[:180]}"
+    return f"MinerU解析失败：{reason}"
 
 
 def _headers(profile: dict) -> dict[str, str]:
@@ -41,7 +102,7 @@ async def health_check(profile: dict, *, transport=None) -> dict:
     except MinerUError:
         raise
     except Exception as err:
-        raise MinerUError(f"MinerU健康检查失败：{err}") from err
+        raise MinerUError(f"MinerU健康检查失败：{safe_exception_detail(err)}") from err
     required = {"protocol_version", "processing_window_size", "max_concurrent_requests"}
     if not isinstance(payload, dict) or not required.issubset(payload):
         raise MinerUError("MinerU /health 返回缺少协议能力字段")
@@ -111,25 +172,45 @@ async def parse_document(
             raise MinerUError("MinerU HTTP 客户端后端缺少模型服务地址（server_url）")
         data["backend"] = backend
         data["server_url"] = server_url
-    timeout = httpx.Timeout(float(api.get("timeout") or 7200), connect=30)
-    async with role_limit("mineru_api", cfg):
-        async with httpx.AsyncClient(
-            timeout=timeout, transport=transport, trust_env=False,
-        ) as client:
-            with src.open("rb") as handle:
-                response = await client.post(
-                    url,
-                    data=data,
-                    files={"files": (src.name, handle, "application/pdf")},
-                    headers=_headers(api),
-                )
+    timeout_seconds = float(api.get("timeout") or 7200)
+    timeout = httpx.Timeout(timeout_seconds, connect=30)
+    try:
+        async with role_limit("mineru_api", cfg):
+            async with httpx.AsyncClient(
+                timeout=timeout, transport=transport, trust_env=False,
+            ) as client:
+                with src.open("rb") as handle:
+                    response = await client.post(
+                        url,
+                        data=data,
+                        files={"files": (src.name, handle, "application/pdf")},
+                        headers=_headers(api),
+                    )
+    except httpx.RequestError as err:
+        raise MinerUError(_request_error_message(
+            err,
+            timeout_seconds=timeout_seconds,
+            backend=backend,
+        )) from err
     if response.status_code >= 400:
         raise MinerUError(f"MinerU解析失败：HTTP {response.status_code} {response.text[:300]}")
     archive = out_dir / "mineru-raw.zip"
-    archive.write_bytes(response.content)
+    try:
+        archive.write_bytes(response.content)
+    except OSError as err:
+        raise MinerUError(
+            f"MinerU结果保存失败：{safe_exception_detail(err)}"
+        ) from err
     extracted = out_dir / "mineru"
     _safe_extract(archive, extracted)
-    return normalize_output(extracted, source_hash)
+    try:
+        return normalize_output(extracted, source_hash)
+    except MinerUError:
+        raise
+    except Exception as err:
+        raise MinerUError(
+            f"MinerU结果归一化失败：{safe_exception_detail(err)}"
+        ) from err
 
 
 def _safe_extract(archive: Path, target: Path) -> None:
@@ -137,10 +218,21 @@ def _safe_extract(archive: Path, target: Path) -> None:
     root = target.resolve()
     try:
         with zipfile.ZipFile(archive) as zf:
-            for info in zf.infolist():
+            infos = zf.infolist()
+            if len(infos) > 20000:
+                raise MinerUError("MinerU返回ZIP文件成员数超限")
+            total_size = 0
+            for info in infos:
                 dst = (target / info.filename).resolve()
                 if root not in dst.parents and dst != root:
                     raise MinerUError("MinerU返回了非法ZIP路径")
+                if info.file_size > 100 * 1024 * 1024:
+                    raise MinerUError("MinerU返回ZIP单文件过大")
+                total_size += info.file_size
+                if total_size > 512 * 1024 * 1024:
+                    raise MinerUError("MinerU返回ZIP解压总大小超限")
+                if info.compress_size and info.file_size / info.compress_size > 1000:
+                    raise MinerUError("MinerU返回ZIP压缩比异常")
             zf.extractall(target)
     except zipfile.BadZipFile as err:
         raise MinerUError("MinerU未返回有效ZIP结果") from err
@@ -200,11 +292,17 @@ def normalize_output(root: Path, source_hash: str) -> DocumentIR:
         if page_no < len(pages) and pages[page_no].width and pages[page_no].height:
             bbox = [bbox[0] / pages[page_no].width * 1000, bbox[1] / pages[page_no].height * 1000,
                     bbox[2] / pages[page_no].width * 1000, bbox[3] / pages[page_no].height * 1000]
+        if asset_ref:
+            try:
+                asset_ref = normalize_asset_ref(root, str(asset_ref))
+            except (ValueError, OSError):
+                asset_ref = ""
         blocks.append(BlockIR(
             id=f"p{page_no}-b{order}", type=block_type,
             page=page_no, order=order, bbox=bbox,
             source="mineru", confidence=item.get("score"), source_content=str(text),
             structured_content=structured, asset_ref=asset_ref,
+            coordinate_space="normalized",
         ))
     page_count = max([b.page for b in blocks], default=-1) + 1
     if not pages:

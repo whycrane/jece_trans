@@ -46,6 +46,18 @@ def test_release_accepts_protected_only_cell_unchanged():
     assert result["protected_token_retention"] == 1.0
 
 
+def test_release_accepts_preserved_tokens_next_to_chinese_text():
+    result = evaluate_release(_ir([
+        (
+            "b1",
+            "Product leaves through FV-101 at 12.5 MPa.",
+            "产品经FV-101在12.5 MPa时排出。",
+        ),
+    ]), required_artifacts={})
+
+    assert result["protected_token_retention"] == 1.0
+
+
 def test_release_summary_contains_quality_level_and_risk_pages(tmp_path):
     artifact = tmp_path / "reader.pdf"
     artifact.write_bytes(b"readable")

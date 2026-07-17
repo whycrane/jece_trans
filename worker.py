@@ -37,7 +37,8 @@ from core.production_acceptance import run_acceptance
 from core.layout_docx_translator import translate_layout_docx
 from core.versioned_translation import (
     DOCX_PIPELINE_VERSION, DOCX_PROMPT_VERSION, docx_model_fingerprint,
-    glossary_fingerprint, model_fingerprint, PROMPT_VERSION, translate_ir,
+    glossary_fingerprint, model_fingerprint, PROMPT_VERSION,
+    TranslationIncomplete, translate_ir,
 )
 from database import SessionLocal
 from models import Asset, AuditEvent, TaskRecord, TranslationVersion, utcnow
@@ -584,7 +585,7 @@ async def run_document_task_async(task_id: str) -> None:
             task_id, version_id, status="cancelled", stage="已停止"
         )
     except Exception as err:
-        if out_dir is not None and suffix == ".docx":
+        if out_dir is not None:
             shutil.rmtree(out_dir, ignore_errors=True)
         logging.getLogger("uvicorn.error").warning(
             "文档翻译任务失败 task_id=%s type=%s", task_id, type(err).__name__
@@ -605,6 +606,27 @@ def run_document_task(task_id: str) -> None:
     asyncio.run(run_document_task_async(task_id))
 
 
+def _acceptance_failure_message(err: Exception) -> str:
+    if isinstance(err, TranslationIncomplete):
+        ids = "、".join(err.failed_ids[:10])
+        if len(err.failed_ids) > 10:
+            ids += "等"
+        detail = f"（{ids}）" if ids else ""
+        return f"自动验收翻译不完整：{len(err.failed_ids)}个单元未通过{detail}"
+    return "自动验收运行失败，请检查服务状态后重试"
+
+
+def _acceptance_result_stage(result) -> str:
+    case_check = result.checks.get("case_execution") or {}
+    has_warnings = (
+        result.status == "passed"
+        and int(case_check.get("advisory_count") or 0) > 0
+    )
+    if has_warnings:
+        return "自动验收通过（有告警）"
+    return "自动验收通过" if result.status == "passed" else "自动验收未通过"
+
+
 async def run_production_acceptance_async(task_id: str) -> None:
     with SessionLocal.begin() as db:
         task = db.get(TaskRecord, task_id)
@@ -623,7 +645,7 @@ async def run_production_acceptance_async(task_id: str) -> None:
         update_task(task_id, status="running", stage="生成机器真值验收语料…", done=1, total=3)
         result = await run_acceptance(cfg, work_dir)
         config_store.record_acceptance(result.to_dict())
-        stage = "自动验收通过" if result.status == "passed" else "自动验收未通过"
+        stage = _acceptance_result_stage(result)
         update_task(
             task_id, status="done", stage=stage, done=3, total=3,
             result={
@@ -635,18 +657,20 @@ async def run_production_acceptance_async(task_id: str) -> None:
             },
         )
     except Exception as err:
+        public_error = _acceptance_failure_message(err)
         logging.getLogger("uvicorn.error").warning(
-            "生产自动验收失败 task_id=%s type=%s", task_id, type(err).__name__,
+            "生产自动验收失败 task_id=%s type=%s error=%s",
+            task_id, type(err).__name__, public_error,
         )
         now = datetime.now(timezone.utc).isoformat()
         config_store.record_acceptance({
             "status": "failed", "fingerprint": "", "tested_at": now,
             "checks": {}, "metrics": {}, "baseline": {}, "fallbacks": [],
-            "error": "自动验收运行失败，请检查服务状态后重试",
+            "error": public_error,
         })
         update_task(
             task_id, status="error", stage="自动验收运行失败", done=0, total=3,
-            error="自动验收运行失败，请检查服务状态后重试",
+            error=public_error,
         )
 
 
@@ -866,9 +890,14 @@ def run_engineering_excel_task(task_id: str) -> None:
 def _parse_fingerprint(cfg: dict) -> str:
     roles = ("mineru_api", "mineru_vlm", "paddle_ocr_vl", "unlimited_ocr", "vision_review_model")
     profiles = cfg.get("model_profiles") or {}
-    allowed = {"enabled", "model", "backend", "engine", "service_kind", "timeout", "concurrency"}
+    allowed = {"enabled", "model", "base_url", "backend", "engine", "service_kind", "timeout", "concurrency"}
     safe = {
-        role: {key: value for key, value in (profiles.get(role) or {}).items() if key in allowed}
+        role: {
+            **{key: value for key, value in (profiles.get(role) or {}).items() if key in allowed},
+            "api_key_fingerprint": hashlib.sha256(
+                str((profiles.get(role) or {}).get("api_key") or "").encode()
+            ).hexdigest(),
+        }
         for role in roles
     }
     workflow = cfg.get("four_model_workflow") or {}

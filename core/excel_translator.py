@@ -40,6 +40,8 @@ async def translate_excel(
     """翻译 src 的 A 列写入 B 列，保存到 dst。返回统计信息。"""
     await _maybe_await(progress, "读取表格…", 0, 0)
     # 同步解析放到线程池，避免阻塞事件循环（否则大文件解析时全服务卡住）
+    if src.suffix.lower() == ".xlsm":
+        raise ValueError("暂不支持保留宏的 XLSM 翻译，请另存为 XLSX 后上传")
     wb = await asyncio.to_thread(load_workbook, src)
     ws = wb.active
 
@@ -89,7 +91,10 @@ async def translate_excel(
     failed_rows: list[int] = []
     for row_str, zh in results.items():
         cell = ws.cell(row=int(row_str), column=2)
-        cell.value = zh
+        value = str(zh or "")
+        if value[:1] in {"=", "+", "-", "@"}:
+            value = "'" + value
+        cell.value = value
         if not zh:
             cell.fill = FAILED_FILL
             failed_rows.append(int(row_str))

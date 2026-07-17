@@ -1,4 +1,5 @@
 import json
+from pathlib import Path
 
 import config_store
 import pytest
@@ -7,7 +8,7 @@ from fastapi.testclient import TestClient
 import app as app_module
 from app import app
 from auth import current_user
-from core.model_profiles import public_profiles, resolve_profile
+from core.model_profiles import get_profile, public_profiles, resolve_profile
 from core.service_capability_tests import CapabilityResult
 from database import get_db
 from models import User
@@ -21,6 +22,30 @@ def _use_store(tmp_path, monkeypatch, payload=None):
     monkeypatch.setattr(config_store, "CONFIG_PATH", path)
     monkeypatch.setattr(config_store, "_cache", None)
     return path
+
+
+def _connect_required_services():
+    cfg = config_store.get()
+    profiles = cfg["model_profiles"]
+    for index, role in enumerate(config_store._REQUIRED_CAPABILITIES):
+        profiles[role]["enabled"] = True
+        profiles[role]["base_url"] = f"http://service-{index}.internal/v1"
+        if role in {
+            "translation_model", "general_vision_model", "unlimited_ocr",
+        }:
+            profiles[role]["model"] = f"model-{index}"
+    config_store.save({"model_profiles": profiles})
+    cfg = config_store.get()
+    for role, capabilities in config_store._REQUIRED_CAPABILITIES.items():
+        profile = get_profile(role, cfg)
+        for capability in capabilities:
+            config_store.record_service_test(role, capability, profile, {
+                "status": "connected",
+                "latency_ms": 1,
+                "tested_at": "2026-07-17T00:00:00+00:00",
+                "error": "",
+            })
+    return config_store.get()
 
 
 def test_legacy_profiles_migrate_without_exposing_secrets(tmp_path, monkeypatch):
@@ -100,6 +125,24 @@ def test_resolve_rejects_http_mineru_backend_without_server_url(tmp_path, monkey
         }})
 
 
+def test_resolve_accepts_full_mineru_service_without_vlm_server_url(
+    tmp_path, monkeypatch,
+):
+    _use_store(tmp_path, monkeypatch)
+
+    resolved = app_module._resolve({"model_profiles": {
+        "mineru_api": {
+            "enabled": True,
+            "base_url": "http://mineru-full:8000",
+            "backend": "service-default",
+        },
+        "mineru_vlm": {"enabled": False, "base_url": ""},
+    }})
+
+    assert resolved["model_profiles"]["mineru_api"]["backend"] == "service-default"
+    assert resolved["model_profiles"]["mineru_vlm"]["base_url"] == ""
+
+
 def test_mineru_backend_and_vlm_url_change_workflow_fingerprint(tmp_path, monkeypatch):
     _use_store(tmp_path, monkeypatch)
     cfg = config_store.get()
@@ -139,6 +182,7 @@ def test_service_test_result_matches_only_identical_connection(tmp_path, monkeyp
         "api_key": "a",
         "model": "",
         "timeout": 60,
+        "backend": "vlm-http-client",
     }
     config_store.record_service_test("mineru_api", "health", profile, {
         "status": "connected",
@@ -154,6 +198,86 @@ def test_service_test_result_matches_only_identical_connection(tmp_path, monkeyp
     changed = {**profile, "base_url": "http://other:8000"}
     assert config_store.service_test_view("mineru_api", changed)["status"] == "unverified"
     assert "fingerprint" not in view
+
+
+def test_full_mineru_service_requires_only_real_parse(tmp_path, monkeypatch):
+    _use_store(tmp_path, monkeypatch)
+    profile = {
+        "enabled": True,
+        "base_url": "http://mineru-full:8000",
+        "api_key": "",
+        "model": "",
+        "timeout": 7200,
+        "backend": "service-default",
+    }
+    config_store.record_service_test("mineru_api", "parse", profile, {
+        "status": "connected",
+        "latency_ms": 32,
+        "tested_at": "2026-07-17T00:00:00+00:00",
+        "error": "",
+    })
+
+    view = config_store.service_test_view("mineru_api", profile)
+
+    assert view["status"] == "connected"
+    assert view["passed_capabilities"] == ["parse"]
+
+
+def test_full_mineru_service_health_result_cannot_replace_parse(tmp_path, monkeypatch):
+    _use_store(tmp_path, monkeypatch)
+    profile = {
+        "enabled": True,
+        "base_url": "http://mineru-full:8000",
+        "api_key": "",
+        "model": "",
+        "timeout": 7200,
+        "backend": "service-default",
+    }
+    config_store.record_service_test("mineru_api", "health", profile, {
+        "status": "connected",
+        "latency_ms": 5,
+        "tested_at": "2026-07-17T00:00:00+00:00",
+        "error": "",
+    })
+
+    view = config_store.service_test_view("mineru_api", profile)
+
+    assert view["status"] != "connected"
+    assert view["passed_capabilities"] == []
+
+
+def test_mineru_http_client_still_requires_health_and_parse(tmp_path, monkeypatch):
+    _use_store(tmp_path, monkeypatch)
+    profile = {
+        "enabled": True,
+        "base_url": "http://mineru-api:8000",
+        "api_key": "",
+        "model": "",
+        "timeout": 7200,
+        "backend": "vlm-http-client",
+    }
+    config_store.record_service_test("mineru_api", "parse", profile, {
+        "status": "connected",
+        "latency_ms": 32,
+        "tested_at": "2026-07-17T00:00:00+00:00",
+        "error": "",
+    })
+
+    partial = config_store.service_test_view("mineru_api", profile)
+
+    assert partial["status"] == "partial"
+    assert partial["passed_capabilities"] == ["parse"]
+
+    config_store.record_service_test("mineru_api", "health", profile, {
+        "status": "connected",
+        "latency_ms": 5,
+        "tested_at": "2026-07-17T00:00:01+00:00",
+        "error": "",
+    })
+
+    connected = config_store.service_test_view("mineru_api", profile)
+    assert connected["status"] == "connected"
+    assert connected["passed_capabilities"] == ["health", "parse"]
 
 
 def test_service_test_result_is_invalidated_by_key_change(tmp_path, monkeypatch):
@@ -248,12 +372,65 @@ def test_admin_page_uses_protocol_aware_service_cards(db_session):
     assert "完整产线服务根地址" in html
     assert "测试真实 PDF 解析" in html
     assert 'id="mineru-backend"' in html
+    assert "MinerU 接入方式" in html
+    assert "完整 MinerU 服务（内置/自管 VLM）" in html
+    assert "VLM HTTP Client（外部模型服务）" in html
+    assert "Hybrid HTTP Client（旧配置兼容）" in html
+    assert 'value="service-default"' in html
+    assert 'value="vlm-http-client"' in html
+    assert 'id="mineru-health-test"' in html
+    assert 'id="mineru-health-result"' in html
     assert 'id="mineru-server-url"' in html
-    assert "模型服务地址（server_url）" in html
+    assert "外部 VLM 服务地址（server_url）" in html
+    assert "完整服务模式没有 /health" in html
     assert "测试多页解析" in html
     assert 'id="btn-production-acceptance"' in html
     assert 'data-workflow-mode="canary"' in html
+    assert "服务能力测试全部通过后可先仅管理员试用" in html
+    assert "灰度和全部启用仍须自动验收通过" in html
     assert 'id="ocr_backend"' not in html
+
+
+def test_mineru_health_controls_follow_selected_access_mode():
+    script = Path("web/static/admin_models.js").read_text(encoding="utf-8")
+    update = script[
+        script.index("function updateMineruBackendFields"):
+        script.index("async function testCapability")
+    ]
+    test_all = script[
+        script.index('byId("btn-test-all")'):
+        script.index('byId("btn-models")')
+    ]
+
+    assert 'byId("mineru-health-test").hidden' in update
+    assert 'byId("mineru-health-result").hidden' in update
+    assert "真实 PDF 解析验证服务可用性" in update
+    assert "button.hidden" in test_all
+
+
+def test_acceptance_polling_displays_terminal_task_error():
+    script = Path("web/static/admin_models.js").read_text(encoding="utf-8")
+
+    assert "task.error" in script
+    assert "const detail=" in script
+
+
+def test_acceptance_case_diagnostics_use_text_content():
+    script = Path("web/static/admin_models.js").read_text(encoding="utf-8")
+    render = script[
+        script.index("function renderAcceptance"):
+        script.index("function updatePaddleWarning")
+    ]
+
+    assert "case_execution" in render
+    assert "blocking_items" in render
+    assert "advisory_items" in render
+    assert "已通过 · 有告警" in render
+    assert "failure?.reason" in render
+    assert "unit_ids" in render
+    assert "rules" in render
+    assert ".textContent" in render
+    assert 'byId("acceptance-checks").innerHTML' not in render
 
 
 def test_workflow_cannot_activate_before_acceptance(tmp_path, monkeypatch, db_session):
@@ -273,6 +450,134 @@ def test_workflow_cannot_activate_before_acceptance(tmp_path, monkeypatch, db_se
 
     assert response.status_code == 409
     assert response.json()["detail"] == "四模型自动验收尚未通过，不能开放生产流量"
+
+
+def test_admin_mode_requires_current_service_results(
+    tmp_path, monkeypatch, db_session,
+):
+    _use_store(tmp_path, monkeypatch)
+    admin = db_session.query(User).filter_by(username="service-gate.admin").one_or_none()
+    if admin is None:
+        admin = User(
+            username="service-gate.admin", display_name="管理员", is_admin=True,
+        )
+        db_session.add(admin)
+        db_session.flush()
+    app.dependency_overrides[get_db] = lambda: db_session
+    app.dependency_overrides[current_user] = lambda: admin
+    try:
+        response = TestClient(app).post(
+            "/api/admin/workflow-activation", json={"mode": "admin"},
+        )
+    finally:
+        app.dependency_overrides.clear()
+
+    assert response.status_code == 409
+    assert response.json()["detail"] == (
+        "必需模型服务能力测试尚未全部通过，不能启用仅管理员模式"
+    )
+
+
+def test_connected_services_allow_admin_without_acceptance(tmp_path, monkeypatch):
+    _use_store(tmp_path, monkeypatch)
+    _connect_required_services()
+
+    activated = config_store.set_workflow_mode("admin")
+
+    assert activated["four_model_workflow"]["mode"] == "admin"
+    assert activated["production_acceptance"]["status"] == "unverified"
+
+
+def test_connected_services_do_not_allow_canary_without_acceptance(
+    tmp_path, monkeypatch,
+):
+    _use_store(tmp_path, monkeypatch)
+    _connect_required_services()
+
+    with pytest.raises(ValueError, match="自动验收"):
+        config_store.set_workflow_mode("canary")
+
+
+def test_failed_acceptance_keeps_ready_admin_but_disables_canary(
+    tmp_path, monkeypatch,
+):
+    _use_store(tmp_path, monkeypatch)
+    _connect_required_services()
+    config_store.set_workflow_mode("admin")
+    for status in ("running", "failed"):
+        config_store.record_acceptance({
+            "status": status,
+            "fingerprint": "",
+            "tested_at": "",
+            "checks": {},
+            "metrics": {},
+            "baseline": {},
+            "fallbacks": [],
+            "error": "",
+        })
+        assert config_store.get()["four_model_workflow"]["mode"] == "admin"
+
+    cfg = config_store.get()
+    config_store.record_acceptance({
+        "status": "passed",
+        "fingerprint": config_store.workflow_fingerprint(cfg),
+        "tested_at": "2026-07-17T00:00:00+00:00",
+        "checks": {},
+        "metrics": {},
+        "baseline": {},
+        "fallbacks": [],
+        "error": "",
+    })
+    config_store.set_workflow_mode("canary")
+    config_store.record_acceptance({
+        "status": "running",
+        "fingerprint": "",
+        "tested_at": "",
+        "checks": {},
+        "metrics": {},
+        "baseline": {},
+        "fallbacks": [],
+        "error": "",
+    })
+
+    assert config_store.get()["four_model_workflow"]["mode"] == "off"
+
+
+def test_failed_required_service_test_disables_admin(tmp_path, monkeypatch):
+    _use_store(tmp_path, monkeypatch)
+    _connect_required_services()
+    config_store.set_workflow_mode("admin")
+    cfg = config_store.get()
+    profile = get_profile("translation_model", cfg)
+
+    config_store.record_service_test(
+        "translation_model", "translation", profile, {
+            "status": "failed",
+            "latency_ms": 2,
+            "tested_at": "2026-07-17T00:01:00+00:00",
+            "error": "connection failed",
+        },
+    )
+
+    assert config_store.get()["four_model_workflow"]["mode"] == "off"
+
+
+def test_profile_change_disables_admin_and_invalidates_service_result(
+    tmp_path, monkeypatch,
+):
+    _use_store(tmp_path, monkeypatch)
+    _connect_required_services()
+    config_store.set_workflow_mode("admin")
+    cfg = config_store.get()
+    profiles = cfg["model_profiles"]
+    profiles["translation_model"]["model"] = "changed-translation-model"
+
+    saved = config_store.save({"model_profiles": profiles})
+
+    assert saved["four_model_workflow"]["mode"] == "off"
+    assert config_store.service_test_view(
+        "translation_model", get_profile("translation_model", saved),
+    )["status"] == "unverified"
 
 
 def test_changed_profile_invalidates_previous_acceptance(tmp_path, monkeypatch):

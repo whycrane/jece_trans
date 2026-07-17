@@ -10,6 +10,7 @@ from core.document_ir import BlockIR, DocumentIR
 
 _CJK = re.compile(r"[\u3400-\u9fff]")
 _ENGLISH_WORD = re.compile(r"[A-Za-z]{2,}")
+_PLACEHOLDER = re.compile(r"⟦KEEP_\d{4}⟧")
 
 
 class PublicationBlocked(RuntimeError):
@@ -20,9 +21,14 @@ def requires_chinese(source: str) -> bool:
     value = str(source or "")
     for token in extract_protected_tokens(value):
         value = value.replace(token, " ")
-    if _CJK.search(value):
-        return False
     return bool(_ENGLISH_WORD.search(value))
+
+
+def _has_english_residue(value: str) -> bool:
+    cleaned = _PLACEHOLDER.sub(" ", str(value or ""))
+    for token in extract_protected_tokens(cleaned):
+        cleaned = cleaned.replace(token, " ")
+    return bool(_ENGLISH_WORD.search(cleaned))
 
 
 def is_real_chinese(source: str, translated: str) -> bool:
@@ -30,6 +36,10 @@ def is_real_chinese(source: str, translated: str) -> bool:
     translated_value = " ".join(str(translated or "").split())
     if not requires_chinese(source_value):
         return bool(translated_value and translated_value == source_value)
+    if _has_english_residue(translated_value):
+        return False
+    if len(source_value) >= 40 and len(translated_value) < max(2, len(source_value) // 10):
+        return False
     return bool(
         translated_value
         and translated_value != source_value

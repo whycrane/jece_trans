@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import hashlib
 import shutil
 from dataclasses import dataclass
 from pathlib import Path
@@ -79,7 +80,26 @@ def export_image_pairs(ir: DocumentIR, out_dir: Path, *, base_dir: Path) -> Imag
 
 def _resolve_asset(base_dir: Path, asset_ref: str) -> Path:
     candidate = Path(asset_ref)
-    return candidate if candidate.is_absolute() else base_dir / candidate
+    if candidate.is_absolute() or any(part == ".." for part in candidate.parts):
+        raise ValueError("图片资源引用必须是受信目录内的相对路径")
+    root = base_dir.resolve()
+    resolved = (root / candidate).resolve()
+    if root not in resolved.parents or resolved.is_symlink() or not resolved.is_file():
+        raise ValueError("图片资源不在受信目录内")
+    return resolved
+
+
+def normalize_asset_ref(asset_root: Path, asset_ref: str) -> str:
+    """Return a content-addressed, trusted relative asset reference."""
+    source = _resolve_asset(asset_root, asset_ref)
+    suffix = source.suffix.lower() if source.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp"} else ".bin"
+    digest = hashlib.sha256(source.read_bytes()).hexdigest()
+    target_dir = asset_root / "assets"
+    target_dir.mkdir(parents=True, exist_ok=True)
+    target = target_dir / f"{digest}{suffix}"
+    if not target.exists():
+        shutil.copy2(source, target)
+    return f"assets/{target.name}"
 
 
 def _unique_name(name: str, used: set[str], block_id: str) -> str:

@@ -6,7 +6,7 @@ platform: linux/amd64
 compose_file: docker-compose.yml
 entry_service: pid-translate
 entry_container_port: 8000
-healthcheck: /health
+healthcheck: /ready
 access:
   endpoints:
     - name: JCEC 翻译中心登录

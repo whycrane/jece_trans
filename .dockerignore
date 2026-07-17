@@ -5,6 +5,9 @@ __pycache__/
 .env.dockpilot
 data/
 dist/
+*.tar
+*.tar.gz
+*.sha256
 uploads/
 outputs/
 backups/

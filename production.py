@@ -37,8 +37,8 @@ def production_errors(env: dict[str, str] | None = None) -> list[str]:
     ldap_url = env.get("LDAP_URL", "").strip()
     parsed = urlparse(ldap_url)
     start_tls = env.get("LDAP_START_TLS", "false").lower() in {"1", "true", "yes", "on"}
-    if parsed.scheme != "ldaps" and not (parsed.scheme == "ldap" and start_tls):
-        errors.append("LDAP_URL 必须使用 ldaps://，或 ldap:// 配合 LDAP_START_TLS=true")
+    if parsed.scheme not in {"ldap", "ldaps"}:
+        errors.append("LDAP_URL 必须使用 ldap:// 或 ldaps://")
     if env.get("LDAP_VALIDATE_CERT", "false").lower() not in {"1", "true", "yes", "on"}:
         errors.append("生产环境必须设置 LDAP_VALIDATE_CERT=true")
     for key in ("LDAP_BIND_DN", "LDAP_BIND_PASSWORD", "LDAP_SEARCH_BASE"):

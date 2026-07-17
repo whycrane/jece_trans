@@ -7,6 +7,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from contextlib import asynccontextmanager
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -33,7 +34,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 from task_queue import create_task, enqueue
 from worker import run_production_acceptance_async
-from document_api import router as document_router
+from document_api import router as document_router, workflow_for_request
 from engineering_excel_api import (
     cleanup_engineering_trash,
     cleanup_expired_engineering_excel,
@@ -45,7 +46,25 @@ from upload_limit import UploadBodyLimitMiddleware
 MASK = "********"
 _MINERU_HTTP_BACKENDS = {"hybrid-http-client", "vlm-http-client"}
 
-app = FastAPI(title="PID 翻译工具")
+@asynccontextmanager
+async def _lifespan(_app: FastAPI):
+    await asyncio.to_thread(init_db)
+    cleanup_task = asyncio.create_task(_cleanup_loop())
+    _bg_tasks.add(cleanup_task)
+    try:
+        yield
+    finally:
+        cleanup_task.cancel()
+        await asyncio.gather(cleanup_task, return_exceptions=True)
+        _bg_tasks.discard(cleanup_task)
+        close = getattr(llm, "aclose", None)
+        if close is not None:
+            result = close()
+            if hasattr(result, "__await__"):
+                await result
+
+
+app = FastAPI(title="PID 翻译工具", lifespan=_lifespan)
 app.add_middleware(
     SessionMiddleware, secret_key=settings.session_secret, same_site="lax",
     https_only=settings.session_https_only,
@@ -178,12 +197,6 @@ async def _cleanup_loop() -> None:
         await asyncio.sleep(300)
 
 
-@app.on_event("startup")
-async def _start_cleanup() -> None:
-    await asyncio.to_thread(init_db)
-    _spawn(_cleanup_loop())
-
-
 # ===================== 普通用户：翻译 =====================
 def _page_ctx(active: str) -> dict:
     cfg = config_store.get()
@@ -258,8 +271,8 @@ async def _save_upload(upload: UploadFile, job_id: str) -> Path:
 
 @app.post("/api/excel")
 async def api_excel(file: UploadFile = File(...), user=Depends(current_user)):
-    if not (file.filename or "").lower().endswith((".xlsx", ".xlsm")):
-        raise HTTPException(400, "请上传 .xlsx 文件")
+    if not (file.filename or "").lower().endswith(".xlsx"):
+        raise HTTPException(400, "请上传 .xlsx 文件；暂不支持 XLSM")
     job_id = jobs.create("excel", file.filename or "input.xlsx", user.id)
     src = await _save_upload(file, job_id)
     out = OUTPUT_DIR / f"{job_id}_{Path(file.filename).stem}_translated.xlsx"
@@ -285,6 +298,11 @@ async def api_document(file: UploadFile = File(...), mode: list[str] = Form(["re
     ext = Path(file.filename or "").suffix.lower()
     if ext not in DOC_EXTS:
         raise HTTPException(400, f"支持的格式：{', '.join(sorted(DOC_EXTS))}")
+    if ext == ".pdf" and workflow_for_request(
+        config_store.get(), user.id, "pdf", is_admin=bool(user.is_admin),
+        username=str(user.username or ""),
+    ) == "four_model":
+        raise HTTPException(409, "PDF 请从文档库上传，以确保使用持久任务和生产质量门禁")
     modes = mode or ["reader"]   # 多选；reader/layout/pure 由 translate_document 按格式归一
     if ext != ".pdf" and "images" in modes:
         raise HTTPException(400, "翻译图片仅支持 PDF 文件")
@@ -678,8 +696,7 @@ async def activate_workflow(body: dict, admin=Depends(current_admin)):
     try:
         cfg = config_store.set_workflow_mode(mode)
     except ValueError as err:
-        status = 409 if "验收" in str(err) else 400
-        raise HTTPException(status, str(err)) from err
+        raise HTTPException(409, str(err)) from err
     return {
         "workflow": cfg["four_model_workflow"],
         "production_acceptance": config_store.acceptance_view(cfg),
@@ -788,23 +805,40 @@ async def admin_test_bbox(body: dict):
         return {"ok": False, "error": msg, "config": _masked(saved)}
 
 
+_PROFILE_TEST_MAPPING = {
+    "translation_model": [("openai", "translation")],
+    "engineering_context_model": [("openai", "translation")],
+    "text_review_model": [("openai", "translation")],
+    "general_vision_model": [("openai", "vision")],
+    "vision_review_model": [("openai", "vision")],
+    "mineru_api": [("mineru", "health"), ("mineru", "parse")],
+    "mineru_vlm": [("mineru", "health"), ("mineru", "parse")],
+    "paddle_ocr_vl": [("paddleocr-vl", "layout")],
+    "unlimited_ocr": [("unlimited-ocr", "single"), ("unlimited-ocr", "multi")],
+}
+
+
+def _profile_test_pairs(role: str, cfg: dict) -> list[tuple[str, str]]:
+    pairs = _PROFILE_TEST_MAPPING.get(role)
+    if pairs is None:
+        return []
+    if role in {"mineru_api", "mineru_vlm"}:
+        backend = str(
+            get_profile("mineru_api", cfg).get("backend") or "service-default"
+        ).strip()
+        if backend == "service-default":
+            return [("mineru", "parse")]
+    return list(pairs)
+
+
 @app.post("/api/admin/profile-test/{role}", dependencies=[Depends(current_admin)])
 async def admin_test_profile(role: str, body: dict):
-    mapping = {
-        "translation_model": [("openai", "translation")],
-        "engineering_context_model": [("openai", "translation")],
-        "text_review_model": [("openai", "translation")],
-        "general_vision_model": [("openai", "vision")],
-        "vision_review_model": [("openai", "vision")],
-        "mineru_api": [("mineru", "health"), ("mineru", "parse")],
-        "mineru_vlm": [("mineru", "health"), ("mineru", "parse")],
-        "paddle_ocr_vl": [("paddleocr-vl", "layout")],
-        "unlimited_ocr": [("unlimited-ocr", "single"), ("unlimited-ocr", "multi")],
-    }
-    if role not in mapping:
+    if role not in _PROFILE_TEST_MAPPING:
         raise HTTPException(404, "未知模型角色")
+    cfg = _resolve(body)
+    pairs = _profile_test_pairs(role, cfg)
     results = [await _service_test_response(service, capability, body)
-               for service, capability in mapping[role]]
+               for service, capability in pairs]
     ok = all(result.get("ok") for result in results)
     return {
         "ok": ok,

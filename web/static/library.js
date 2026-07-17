@@ -450,7 +450,19 @@
 
   async function restoreActiveTasks() {
     const records = registry.list();
-    records.forEach(record => {
+    try {
+      const response = await fetch("/api/tasks");
+      if (response.ok) {
+        const payload = await response.json();
+        for (const task of (payload.tasks || [])) {
+          if (task.kind !== "document_translation" || !["queued", "running"].includes(task.status)) continue;
+          registry.upsert({task_id: task.id, document_id: task.document_id, version_id: task.version_id,
+            filename: "", created_at: task.created_at});
+        }
+      }
+    } catch (_) {}
+    const allRecords = registry.list();
+    allRecords.forEach(record => {
       if (tasks.has(record.task_id)) return;
       tasks.set(record.task_id, {
         id: record.task_id,
@@ -468,7 +480,7 @@
     });
     renderTaskbar();
     renderDocumentActivities();
-    await mapLimit(records, 4, record => pollTask(record.task_id));
+    await mapLimit(allRecords, 4, record => pollTask(record.task_id));
   }
 
   async function shareDocument(id) {
@@ -501,7 +513,7 @@
         ${fallbackCount?`<span class="fallback-notice">${fallbackCount} 次模型调用失败，已使用兜底解析</span>`:""}${exports}
         <div class="document-activity" data-document-activity="${esc(d.id)}">${renderDocumentActivity(taskForDocument(d.id))}</div></div>
         <div class="doc-actions">${done ? `<a class="btn compact" href="/documents/${d.id}/read/${v.id}">阅读</a>` : ""}
-        <button class="btn ghost compact translate" data-id="${d.id}">${v ? "重新翻译" : "开始翻译"}</button>
+        <button class="btn ghost compact translate" data-id="${d.id}" ${v?.status === "queued" || v?.status === "running" ? "disabled" : ""}>${v?.status === "queued" || v?.status === "running" ? "翻译进行中" : (v ? "重新翻译" : "开始翻译")}</button>
         ${d.can_manage?`<button class="btn ghost compact share" data-id="${d.id}">分享</button><button class="btn ghost compact remove" data-id="${d.id}">删除</button>`:""}</div></article>`;
     }).join("");
     list.querySelectorAll(".translate").forEach(b => b.onclick = () => createVersion(b.dataset.id, b.textContent.includes("重新")));

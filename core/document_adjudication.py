@@ -11,7 +11,7 @@ import fitz
 
 from core.document_fusion import extract_protected_tokens
 from core.document_ir import BlockCandidate, BlockIR, DocumentIR, FallbackEvent
-from core.mineru_client import parse_document
+from core.mineru_client import parse_document, safe_exception_detail
 from core.model_profiles import get_profile
 from core.ocr_adapters import paddle_region, vision_adjudicate
 
@@ -96,7 +96,10 @@ async def _add_mineru_high_evidence(
                     effort="high",
                 )
             except Exception as error:
-                message = f"MinerU high调用失败，保留双主线候选并继续裁决：{str(error)[:300]}"
+                message = (
+                    "MinerU high调用失败，保留双主线候选并继续裁决："
+                    f"{safe_exception_detail(error)}"
+                )
                 ir.fallback_events.append(FallbackEvent(
                     "MinerU", "high疑难页解析", "保留双主线并交Paddle/Qwen裁决",
                     message, page=page_index,
@@ -215,7 +218,17 @@ async def _resolve_block(ir: DocumentIR, block: BlockIR, image: bytes, cfg: dict
             _mark_conflict(ir, block.id, "resolved")
             return
         except Exception as error:
-            selected = _most_supported(candidates)
+            try:
+                selected = _most_supported(candidates)
+            except ValueError as tie_error:
+                block.confidence_level = "low"
+                block.locked = False
+                block.warnings.append(f"视觉裁决失败且候选无多数共识，保留人工复核：{tie_error}")
+                ir.fallback_events.append(FallbackEvent(
+                    "Qwen3.6", "视觉语义裁决", "保留冲突并阻止发布",
+                    f"候选无多数共识：{tie_error}", page=block.page, block_id=block.id,
+                ))
+                return
             _apply_candidate(block, selected, selected.content, selected.service)
             message = f"Qwen3.6视觉裁决调用失败，已采用证据最多的候选：{str(error)[:300]}"
             block.warnings.append(message)
@@ -229,9 +242,21 @@ async def _resolve_block(ir: DocumentIR, block: BlockIR, image: bytes, cfg: dict
             ))
             _mark_conflict(ir, block.id, "fallback_resolved")
             return
-    selected = _most_supported(candidates)
+    restricted = bool(workflow.get("restricted_recovery", True))
+    if len(candidates) == 1 and not restricted:
+        block.confidence_level = "low"
+        block.locked = False
+        block.warnings.append("仅有一个识别来源，受限恢复已关闭，等待人工复核")
+        return
+    try:
+        selected = _most_supported(candidates)
+    except ValueError as tie_error:
+        block.confidence_level = "low"
+        block.locked = False
+        block.warnings.append(f"候选无多数共识，保留人工复核：{tie_error}")
+        return
     _apply_candidate(block, selected, selected.content, selected.service)
-    if len(candidates) == 1 and workflow.get("restricted_recovery"):
+    if len(candidates) == 1 and restricted:
         message = "受限恢复：仅有一个识别来源，已继续翻译并将本页标记为低置信度，建议人工抽查"
         block.warnings.append(message)
         ir.fallback_events.append(FallbackEvent(
@@ -257,10 +282,10 @@ def _most_supported(candidates: list[BlockCandidate]) -> BlockCandidate:
     keys = [_normalized(candidate.content) for candidate in candidates]
     counts = Counter(keys)
     best_count = max(counts.values())
-    for candidate, key in zip(candidates, keys):
-        if counts[key] == best_count:
-            return candidate
-    return candidates[0]
+    winners = [candidate for candidate, key in zip(candidates, keys) if counts[key] == best_count]
+    if len(winners) != 1:
+        raise ValueError("候选来源无法形成多数共识")
+    return winners[0]
 
 
 def _normalized(value: str) -> str:
@@ -296,7 +321,7 @@ def _crop_block(pdf: fitz.Document, block: BlockIR) -> bytes:
         return b""
     page = pdf[block.page]
     x0, y0, x1, y1 = block.bbox
-    if max(abs(value) for value in block.bbox) <= 1000:
+    if block.coordinate_space == "normalized":
         rect = fitz.Rect(
             x0 / 1000 * page.rect.width,
             y0 / 1000 * page.rect.height,

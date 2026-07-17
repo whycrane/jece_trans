@@ -208,7 +208,7 @@ async def create_translation(
     document_id: str, background: BackgroundTasks, force: bool = False,
     db: Session = Depends(get_db), user: User = Depends(current_user),
 ):
-    doc = require_document(db, user, document_id)
+    doc = require_document(db, user, document_id, write=True)
     asset = db.get(Asset, doc.asset_id)
     if asset.suffix == ".pdf" and workflow_for_request(
         config_store.get(), user.id, "pdf", is_admin=bool(user.is_admin),
@@ -355,7 +355,7 @@ async def restore_document(document_id: str, db: Session = Depends(get_db), user
         raise HTTPException(410, "底层文件已被物理删除，无法恢复")
     asset.purge_after = None
     for version in db.scalars(select(TranslationVersion).where(
-        TranslationVersion.asset_id == doc.asset_id, TranslationVersion.created_by_id == user.id
+        TranslationVersion.asset_id == doc.asset_id, TranslationVersion.created_by_id == doc.user_id
     )).all():
         version.deleted_at = None
     db.add(AuditEvent(actor_id=user.id, action="document_restore", asset_id=doc.asset_id))
@@ -368,6 +368,12 @@ async def task_status(task_id: str, db: Session = Depends(get_db), user: User = 
     if not task or (task.user_id != user.id and not user.is_admin):
         raise HTTPException(404, "任务不存在")
     return public_task(task)
+
+
+@router.get("/api/tasks")
+async def list_tasks(db: Session = Depends(get_db), user: User = Depends(current_user)):
+    statement = select(TaskRecord).where(TaskRecord.user_id == user.id).order_by(TaskRecord.created_at.desc()).limit(100)
+    return {"tasks": [public_task(task) for task in db.scalars(statement).all()]}
 
 
 @router.post("/api/tasks/{task_id}/cancel")
@@ -387,7 +393,7 @@ async def reader_page(request: Request, document_id: str, version_id: str,
     if asset and asset.suffix == ".docx":
         raise HTTPException(409, "DOCX 翻译保留 Word 版式，请下载译文阅读。")
     version = db.get(TranslationVersion, version_id)
-    if not version or version.asset_id != doc.asset_id or version.status != "done":
+    if not version or version.asset_id != doc.asset_id or version.status != "done" or version.deleted_at is not None:
         raise HTTPException(404, "翻译版本不存在")
     db.add(AuditEvent(actor_id=user.id, action="reader_open", asset_id=doc.asset_id,
                       metadata_json={"version_id": version.id}))
@@ -405,7 +411,7 @@ async def reader_data(document_id: str, version_id: str, db: Session = Depends(g
     if asset and asset.suffix == ".docx":
         raise HTTPException(409, "DOCX 不提供网页重排阅读数据，请下载译文。")
     version = db.get(TranslationVersion, version_id)
-    if not version or version.asset_id != doc.asset_id or not version.translated_ir_path:
+    if not version or version.asset_id != doc.asset_id or version.status != "done" or version.deleted_at is not None or not version.translated_ir_path:
         raise HTTPException(404, "阅读数据不存在")
     payload = DocumentIR.load(Path(version.translated_ir_path)).to_dict()
     _attach_image_urls(payload, version, doc.id)
@@ -446,7 +452,7 @@ async def package_image_asset(
 ):
     doc = require_document(db, user, document_id)
     version = db.get(TranslationVersion, version_id)
-    if not version or version.asset_id != doc.asset_id or version.status != "done":
+    if not version or version.asset_id != doc.asset_id or version.status != "done" or version.deleted_at is not None:
         raise HTTPException(404, "图片资源不存在")
     manifest_path, manifest = _load_verified_manifest(version.package_manifest_path)
     images_dir = _manifest_export_path(manifest_path, manifest, "images")
@@ -578,7 +584,10 @@ async def reader_asset(document_id: str, version_id: str, name: str,
                        db: Session = Depends(get_db), user: User = Depends(current_user)):
     doc = require_document(db, user, document_id)
     version = db.get(TranslationVersion, version_id)
-    if not version or version.asset_id != doc.asset_id or not version.translated_ir_path:
+    if not version or version.asset_id != doc.asset_id or version.status != "done" or version.deleted_at is not None or not version.translated_ir_path:
+        raise HTTPException(404, "资源不存在")
+    relative_name = Path(name)
+    if relative_name.is_absolute() or ".." in relative_name.parts or relative_name.parts[:1] not in {("assets",), ("images",)}:
         raise HTTPException(404, "资源不存在")
     root = Path(version.translated_ir_path).parent.resolve()
     path = (root / name).resolve()

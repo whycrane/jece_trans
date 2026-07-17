@@ -156,6 +156,63 @@ def test_parse_document_sends_explicit_medium_effort(tmp_path):
     assert b'medium' in captured["body"]
 
 
+def test_parse_document_wraps_empty_read_timeout_with_actionable_detail(tmp_path):
+    source = tmp_path / "sample.pdf"
+    source.write_bytes(b"%PDF-test")
+
+    async def handler(request):
+        raise httpx.ReadTimeout("", request=request)
+
+    cfg = {"model_profiles": {
+        "mineru_api": {**_profile(), "backend": "service-default"},
+        "mineru_vlm": {"enabled": False, "base_url": ""},
+    }}
+
+    with pytest.raises(MinerUError) as caught:
+        asyncio.run(parse_document(
+            source,
+            tmp_path / "out",
+            "hash",
+            cfg,
+            transport=httpx.MockTransport(handler),
+        ))
+
+    detail = str(caught.value)
+    assert "ReadTimeout" in detail
+    assert "等待" in detail
+    assert "60" in detail
+    assert "完整 MinerU 服务" in detail
+    assert not detail.endswith("：")
+
+
+def test_parse_document_reports_http_client_connect_error_without_secret(tmp_path):
+    source = tmp_path / "sample.pdf"
+    source.write_bytes(b"%PDF-test")
+
+    async def handler(request):
+        raise httpx.ConnectError("connection refused", request=request)
+
+    cfg = {"model_profiles": {
+        "mineru_api": {**_profile(), "backend": "vlm-http-client"},
+        "mineru_vlm": {"enabled": True, "base_url": "http://gpustack:8000/v1"},
+    }}
+
+    with pytest.raises(MinerUError) as caught:
+        asyncio.run(parse_document(
+            source,
+            tmp_path / "out",
+            "hash",
+            cfg,
+            transport=httpx.MockTransport(handler),
+        ))
+
+    detail = str(caught.value)
+    assert "ConnectError" in detail
+    assert "连接" in detail
+    assert "VLM HTTP Client" in detail
+    assert "secret" not in detail
+
+
 def test_parse_document_rejects_unknown_effort_before_request(tmp_path):
     source = tmp_path / "sample.pdf"
     source.write_bytes(b"%PDF-test")

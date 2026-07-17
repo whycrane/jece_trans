@@ -1,6 +1,7 @@
 import asyncio
 
 import fitz
+import httpx
 import pytest
 
 import core.document_sources as sources_module
@@ -65,6 +66,27 @@ def test_primary_source_failure_records_actual_fallback(tmp_path, monkeypatch):
     assert result.failures[0].service == "MinerU"
     assert result.failures[0].fallback == "Unlimited-OCR + PyMuPDF几何"
     assert "调用失败" in result.failures[0].message
+
+
+def test_primary_source_failure_records_type_when_exception_message_is_empty(
+    tmp_path, monkeypatch,
+):
+    async def mineru(*args, **kwargs):
+        raise httpx.ReadTimeout("")
+
+    async def unlimited(*args, **kwargs):
+        return [{"pages": [0], "text": "Pump P-101", "raw_ref": "raw_responses/u.json"}]
+
+    monkeypatch.setattr(sources_module, "parse_document", mineru)
+    monkeypatch.setattr(sources_module, "_collect_unlimited", unlimited)
+
+    result = asyncio.run(collect_primary_sources(
+        tmp_path / "source.pdf", tmp_path, "hash", {}, [],
+    ))
+
+    message = result.failures[0].message
+    assert "ReadTimeout" in message
+    assert not message.endswith("：")
 
 
 def test_both_primary_sources_failed_stops_parsing(tmp_path, monkeypatch):

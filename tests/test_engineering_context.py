@@ -236,6 +236,39 @@ def test_structured_json_requires_json_object_and_uses_context_role(monkeypatch)
         asyncio.run(client.structured_json("system", "user", cfg))
 
 
+def test_single_translation_keeps_placeholders_without_json_response_mode(monkeypatch):
+    client = LLMClient()
+    seen = {}
+
+    async def fake_call(messages, model, cfg, response_format=None, **kwargs):
+        seen.update(messages=messages, response_format=response_format)
+        return "控制阀 ⟦KEEP_0000⟧"
+
+    monkeypatch.setattr(client, "_call", fake_call)
+    cfg = {
+        "json_mode": True,
+        "use_mock": False,
+        "temperature": 0.2,
+        "model_profiles": {
+            "translation_model": {
+                "enabled": True,
+                "base_url": "http://translation/v1",
+                "api_key": "key",
+                "model": "translation",
+            },
+        },
+    }
+
+    translated = asyncio.run(client.translate_text(
+        "control valve ⟦KEEP_0000⟧", cfg=cfg
+    ))
+
+    assert translated == "控制阀 ⟦KEEP_0000⟧"
+    assert seen["response_format"] is None
+    assert "原样保留" in seen["messages"][1]["content"]
+    assert "⟦KEEP_0000⟧" in seen["messages"][1]["content"]
+
+
 def test_context_role_falls_back_to_translation_profile():
     translation = {"enabled": True, "base_url": "http://translation/v1", "api_key": "key", "model": "trans"}
     for context in (None, {"enabled": False}, {"enabled": True, "base_url": "", "model": "context"}):

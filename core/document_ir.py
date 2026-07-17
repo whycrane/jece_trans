@@ -69,6 +69,7 @@ class BlockIR:
     final_source: str = ""
     confidence_level: str = "low"
     locked: bool = False
+    coordinate_space: str = "normalized"
 
     def __post_init__(self):
         if self.type not in BLOCK_TYPES:
@@ -77,6 +78,8 @@ class BlockIR:
         self.confidence_level = (
             self.confidence_level if self.confidence_level in CONFIDENCE_LEVELS else "low"
         )
+        if self.coordinate_space not in {"normalized", "native"}:
+            self.coordinate_space = "normalized"
         self.candidates = [
             item if isinstance(item, BlockCandidate) else BlockCandidate(**item)
             for item in self.candidates

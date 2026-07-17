@@ -129,8 +129,14 @@ class _CapabilityLLM:
 
     async def translate_engineering_batch(self, items, context_prompt="", cfg=None):
         if self.bad_stage == "ids":
-            return [("changed-id", "控制阀"), ("cap-009", "设计压力 2.5 MPa")]
-        return [("cap-001", "控制阀"), ("cap-009", "设计压力 2.5 MPa")]
+            return [
+                ("changed-id", "控制阀 ⟦KEEP_0000⟧"),
+                ("cap-009", "设计压力 ⟦KEEP_0000⟧"),
+            ]
+        return [
+            ("cap-001", "控制阀 ⟦KEEP_0000⟧"),
+            ("cap-009", "设计压力 ⟦KEEP_0000⟧"),
+        ]
 
 
 def _profile_client(db_session, fake):
@@ -150,6 +156,31 @@ def _profile_body():
     return {"use_mock": False, "model_profiles": {"translation_model": {
         "enabled": True, "base_url": "http://intranet/v1", "api_key": "secret", "model": "translation"
     }}}
+
+
+def test_full_mineru_profile_test_uses_parse_only():
+    cfg = {"model_profiles": {"mineru_api": {
+        "enabled": True,
+        "base_url": "http://mineru-full:8000",
+        "backend": "service-default",
+    }}}
+
+    assert app_module._profile_test_pairs("mineru_api", cfg) == [
+        ("mineru", "parse"),
+    ]
+
+
+def test_http_client_mineru_profile_test_keeps_health_and_parse():
+    cfg = {"model_profiles": {"mineru_api": {
+        "enabled": True,
+        "base_url": "http://mineru-api:8000",
+        "backend": "vlm-http-client",
+    }}}
+
+    assert app_module._profile_test_pairs("mineru_api", cfg) == [
+        ("mineru", "health"),
+        ("mineru", "parse"),
+    ]
 
 
 def test_translation_profile_test_checks_domain_terms_and_stable_ids(db_session):

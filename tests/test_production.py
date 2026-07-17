@@ -18,11 +18,18 @@ def test_valid_production_environment():
     assert production_errors(valid_env()) == []
 
 
+def test_allows_plain_ldap_on_trusted_internal_network():
+    env = valid_env()
+    env.update(LDAP_URL="ldap://10.180.41.1:389", LDAP_START_TLS="false")
+    assert production_errors(env) == []
+
+
 def test_rejects_defaults_and_insecure_ldap():
     env = valid_env()
     env.update(ADMIN_PASSWORD="admin", SESSION_SECRET="change-me-please",
-               LDAP_URL="ldap://ldap.internal:389", LDAP_START_TLS="false",
-               LDAP_VALIDATE_CERT="false", LOCAL_AUTH="true", USE_INLINE_TASKS="true")
+               LDAP_URL="http://ldap.internal:389", LDAP_START_TLS="false",
+               LDAP_VALIDATE_CERT="false",
+               LOCAL_AUTH="true", USE_INLINE_TASKS="true")
     errors = "\n".join(production_errors(env))
     assert "ADMIN_PASSWORD" in errors
     assert "SESSION_SECRET" in errors

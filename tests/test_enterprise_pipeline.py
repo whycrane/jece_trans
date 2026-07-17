@@ -39,6 +39,10 @@ def test_translation_batches_respect_configured_budget():
     assert sorted(key for batch in batches for key in batch) == sorted(items)
 
 
+def test_translation_prompt_version_tracks_protected_token_retry_contract():
+    assert versioned_translation.PROMPT_VERSION == "document-ir-v3"
+
+
 def test_export_never_emits_untrusted_mineru_html(tmp_path: Path):
     ir = DocumentIR("mineru", "1", "hash", 1, [PageIR(0, 100, 100)], [
         BlockIR("t", "table", 0, 0, [0, 0, 1, 1], structured_content={
@@ -58,7 +62,7 @@ def test_parse_fingerprint_ignores_secrets_but_tracks_models():
         "model": "paddle", "api_key": "b", "base_url": "http://paddle-b.internal",
     }}}
     changed = {"model_profiles": {"paddle_ocr_vl": {"model": "paddle-v2", "api_key": "b"}}}
-    assert _parse_fingerprint(first) == _parse_fingerprint(second)
+    assert _parse_fingerprint(first) != _parse_fingerprint(second)
     assert _parse_fingerprint(first) != _parse_fingerprint(changed)
 
 
@@ -102,6 +106,66 @@ def test_mineru_failure_records_pymupdf_fallback_and_progress(tmp_path, monkeypa
     assert ir.fallback_events[0].service == "MinerU"
     assert ir.fallback_events[0].fallback == "Unlimited-OCR + PyMuPDF几何"
     assert any("调用失败" in stage and "兜底解析" in stage for stage in stages)
+
+
+def test_pipeline_saves_prelock_ir_before_rejecting_unlocked_content(
+    tmp_path,
+    monkeypatch,
+):
+    src = _sample_pdf(tmp_path / "source.pdf", "Flow control valve FV-101")
+    unlocked = DocumentIR(
+        "four-model-fusion",
+        "1",
+        "hash",
+        1,
+        [PageIR(0, 300, 200)],
+        [BlockIR(
+            "p0-b0",
+            "paragraph",
+            0,
+            0,
+            [20, 20, 280, 60],
+            source_content="Flow control valve FV-101",
+            locked=False,
+        )],
+    )
+    monkeypatch.setattr(
+        pipeline,
+        "inspect_pdf",
+        lambda source: PreflightResult(
+            1,
+            [PageProfile(0, "native_text", 25, 0.0, [])],
+            "hash",
+            [{"page": 0, "width": 300, "height": 200, "rotation": 0}],
+        ),
+    )
+
+    async def sources(*args, **kwargs):
+        return PrimarySources(unlocked, [], [])
+
+    async def unchanged(ir, *args, **kwargs):
+        return ir
+
+    async def no_op(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr(pipeline, "collect_primary_sources", sources)
+    monkeypatch.setattr(
+        pipeline,
+        "fuse_primary_sources",
+        lambda *args, **kwargs: unlocked,
+    )
+    monkeypatch.setattr(pipeline, "adjudicate_document", unchanged)
+    monkeypatch.setattr(pipeline, "_fill_scan_pages", no_op)
+    monkeypatch.setattr(pipeline, "_enhance_visuals", no_op)
+
+    out_dir = tmp_path / "out"
+    with pytest.raises(RuntimeError, match="无法锁定"):
+        asyncio.run(pipeline.build_document_ir(src, out_dir, "hash", {}))
+
+    prelock = DocumentIR.load(out_dir / "prelock_english_ir.json")
+    assert prelock.blocks[0].locked is False
+    assert not (out_dir / "locked_english_ir.json").exists()
 
 
 def test_unlimited_failure_uses_general_vision_fallback(tmp_path, monkeypatch):
@@ -155,3 +219,139 @@ def test_translation_failure_is_counted_instead_of_succeeding_silently(monkeypat
         ))
 
     assert error.value.failed_ids == ("p0-b0",)
+    assert error.value.failure_rules == {"p0-b0": ("translation_failed",)}
+
+
+def test_invalid_batch_placeholders_trigger_single_item_recovery(monkeypatch):
+    ir = DocumentIR("mineru", "1", "hash", 1, [PageIR(0, 100, 100)], [
+        BlockIR(
+            "p0-b0", "paragraph", 0, 0, [0, 0, 100, 20],
+            source_content="Flow control valve FV-101 should open at 12.5 MPa",
+        )
+    ])
+    calls = {"single": 0}
+
+    async def invalid_batch(*args, **kwargs):
+        return {"p0-b0": "流量控制阀 FV-101 应在 12.5 MPa 时开启"}
+
+    async def valid_single(text, *args, **kwargs):
+        calls["single"] += 1
+        assert text == "Flow control valve ⟦KEEP_0000⟧ should open at ⟦KEEP_0001⟧"
+        return "流量控制阀 ⟦KEEP_0000⟧ 应在 ⟦KEEP_0001⟧ 时开启"
+
+    monkeypatch.setattr(versioned_translation.llm, "translate_batch", invalid_batch)
+    monkeypatch.setattr(versioned_translation.llm, "translate_text", valid_single)
+    translated, _ = asyncio.run(versioned_translation.translate_ir(
+        ir,
+        cfg=_translation_cfg(),
+        glossary={},
+    ))
+
+    assert calls["single"] == 1
+    assert translated.blocks[0].translation == "流量控制阀 FV-101 应在 12.5 MPa 时开启"
+    assert "protected_tokens_missing" not in translated.blocks[0].warnings
+
+
+def test_placeholder_loss_after_single_item_recovery_still_fails(monkeypatch):
+    ir = DocumentIR("mineru", "1", "hash", 1, [PageIR(0, 100, 100)], [
+        BlockIR(
+            "p0-b0", "paragraph", 0, 0, [0, 0, 100, 20],
+            source_content="Flow control valve FV-101 should open at 12.5 MPa",
+        )
+    ])
+
+    async def invalid_translation(*args, **kwargs):
+        return {"p0-b0": "流量控制阀 FV-101 应在 12.5 MPa 时开启"}
+
+    async def invalid_single(*args, **kwargs):
+        return "流量控制阀 FV-101 应在 12.5 MPa 时开启"
+
+    monkeypatch.setattr(versioned_translation.llm, "translate_batch", invalid_translation)
+    monkeypatch.setattr(versioned_translation.llm, "translate_text", invalid_single)
+    with pytest.raises(versioned_translation.TranslationIncomplete) as error:
+        asyncio.run(versioned_translation.translate_ir(
+            ir,
+            cfg=_translation_cfg(),
+            glossary={},
+        ))
+
+    assert error.value.failed_ids == ("p0-b0",)
+    assert error.value.failure_rules == {"p0-b0": ("translation_failed",)}
+
+
+def test_translation_context_masks_neighboring_engineering_tokens(monkeypatch):
+    ir = DocumentIR("mineru", "1", "hash", 1, [PageIR(0, 100, 100)], [
+        BlockIR("p0-b0", "paragraph", 0, 0, [0, 0, 100, 20], source_content="control valve FV-101"),
+        BlockIR("p0-b1", "paragraph", 0, 1, [0, 20, 100, 40], source_content="feed pump P-202"),
+    ])
+    captured = []
+
+    async def valid_batch(items, glossary_prompt="", **kwargs):
+        captured.append(glossary_prompt)
+        return {
+            "p0-b0": "控制阀 ⟦KEEP_0000⟧",
+            "p0-b1": "进料泵 ⟦KEEP_0000⟧",
+        }
+
+    monkeypatch.setattr(versioned_translation.llm, "translate_batch", valid_batch)
+    asyncio.run(versioned_translation.translate_ir(
+        ir,
+        cfg=_translation_cfg(),
+        glossary={},
+    ))
+
+    context_prompt = "\n".join(captured)
+    assert "FV-101" not in context_prompt
+    assert "P-202" not in context_prompt
+    assert "⟦KEEP_0000⟧" in context_prompt
+
+
+def test_protected_only_units_bypass_model_and_restore_without_missing(monkeypatch):
+    ir = DocumentIR("mineru", "1", "hash", 1, [PageIR(0, 100, 100)], [
+        BlockIR(
+            "p0-b0", "paragraph", 0, 0, [0, 0, 100, 20],
+            source_content="FV-101",
+        ),
+        BlockIR(
+            "p0-b1", "paragraph", 0, 1, [0, 20, 100, 40],
+            source_content="12.5 MPa",
+        ),
+        BlockIR(
+            "p0-b2", "paragraph", 0, 2, [0, 40, 100, 60],
+            source_content="GB 150-2011",
+        ),
+    ])
+
+    async def unexpected(*args, **kwargs):
+        raise AssertionError("纯工程标记不应调用翻译模型")
+
+    monkeypatch.setattr(versioned_translation.llm, "translate_batch", unexpected)
+    monkeypatch.setattr(versioned_translation.llm, "translate_text", unexpected)
+
+    translated, stats = asyncio.run(versioned_translation.translate_ir(
+        ir,
+        cfg=_translation_cfg(),
+        glossary={},
+    ))
+
+    assert [block.translation for block in translated.blocks] == [
+        "FV-101", "12.5 MPa", "GB 150-2011",
+    ]
+    assert all(
+        "protected_tokens_missing" not in block.warnings
+        for block in translated.blocks
+    )
+    assert stats["untranslated"] == 0
+
+
+def _translation_cfg():
+    return {
+        "use_mock": False,
+        "enable_document_context": False,
+        "model_profiles": {"translation_model": {
+            "enabled": True,
+            "base_url": "http://llm/v1",
+            "model": "translate",
+            "concurrency": 1,
+        }},
+    }

@@ -13,6 +13,7 @@ from docx.oxml.ns import qn
 from docx.shared import Inches
 
 from core.document_ir import DocumentIR
+from core.document_images import _resolve_asset
 
 
 CSS = """
@@ -50,7 +51,10 @@ def render_html(ir: DocumentIR, *, base_dir: Path) -> str:
         elif block.type == "equation":
             parts.append(f"<div class='formula'>{html.escape(str(zh))}</div>")
         elif block.type in {"figure", "chart", "drawing"}:
-            asset = base_dir / block.asset_ref if block.asset_ref else None
+            try:
+                asset = _resolve_asset(base_dir, block.asset_ref) if block.asset_ref else None
+            except (ValueError, OSError):
+                asset = None
             parts.append("<figure>")
             if asset and asset.exists():
                 parts.append(f"<img src='{asset.resolve().as_uri()}'>")
@@ -144,7 +148,10 @@ def _append_docx_block(document: Document, block, base_dir: Path):
         return paragraph.runs[0] if paragraph.runs else paragraph.add_run(latex)
     if block.type in {"figure", "chart", "drawing"}:
         paragraph = document.add_paragraph()
-        asset = base_dir / block.asset_ref if block.asset_ref and not Path(block.asset_ref).is_absolute() else Path(block.asset_ref or "")
+        try:
+            asset = _resolve_asset(base_dir, block.asset_ref) if block.asset_ref else Path("")
+        except (ValueError, OSError):
+            asset = Path("")
         if asset.is_file():
             run = paragraph.add_run()
             run.add_picture(str(asset), width=Inches(6.2))
@@ -201,13 +208,13 @@ def _copy_web_assets(ir: DocumentIR, dst_dir: Path, base_dir: Path) -> None:
     for block in ir.blocks:
         if not block.asset_ref:
             continue
-        source = Path(block.asset_ref)
-        if not source.is_absolute():
-            source = base_dir / source
+        try:
+            source = _resolve_asset(base_dir, block.asset_ref)
+        except (ValueError, OSError):
+            continue
         if not source.is_file():
             continue
-        relative = Path(block.asset_ref) if not Path(block.asset_ref).is_absolute() else Path(source.name)
-        target = assets / relative
+        target = assets / source.name
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(source, target)
 

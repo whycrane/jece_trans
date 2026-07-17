@@ -17,10 +17,10 @@ from core.document_ir import (
 
 
 _PROTECTED_RE = re.compile(
-    r"\b(?:GB|HG|SH|API|ASME|ISO)\s*\d+(?:[-.]\d+)*\b"
-    r"|\b[A-Z]{1,6}-\d{2,6}[A-Z]?\b"
-    r"|(?<![A-Za-z])[-+]?\d+(?:\.\d+)?(?![A-Za-z])"
-    r"|\b(?:m3/h|m³/h|Nm3/h|MPa|kPa|Pa|bar|psi|mm|cm|kg|t/h|°C|K|V|A|Hz)\b",
+    r"(?<![A-Za-z0-9])(?:GB|HG|SH|API|ASME|ISO)\s*\d+(?:[-.]\d+)*(?![A-Za-z0-9])"
+    r"|(?<![A-Za-z0-9])[A-Z]{1,6}-\d{2,6}[A-Z]?(?![A-Za-z0-9])"
+    r"|(?<![A-Za-z0-9.])[-+]?\d+(?:\.\d+)?(?![A-Za-z0-9.])"
+    r"|(?<![A-Za-z0-9])(?:m3/h|m³/h|Nm3/h|MPa|kPa|Pa|bar|psi|mm|cm|kg|t/h|°C|K|V|A|Hz)(?![A-Za-z0-9])",
     re.IGNORECASE,
 )
 
@@ -33,6 +33,8 @@ def fuse_primary_sources(
     mineru: DocumentIR | None,
     unlimited_groups: list[dict],
     preflight_pages: list[PageProfile],
+    *,
+    native: DocumentIR | None = None,
 ) -> DocumentIR:
     base = copy.deepcopy(mineru) if mineru is not None else _geometry_fallback(
         unlimited_groups, preflight_pages
@@ -40,7 +42,7 @@ def fuse_primary_sources(
     base.parser_name = "four-model-fusion"
     base.page_profiles = list(preflight_pages)
     base.conflicts = []
-    matched_groups: set[int] = set()
+    matched_chunks: set[tuple[int, int]] = set()
     for block in base.blocks:
         original_service = (
             "pymupdf"
@@ -54,12 +56,15 @@ def fuse_primary_sources(
             dict(block.structured_content),
         )
         block.candidates = [original]
+        native_candidate = _best_native_candidate(block, native)
+        if native_candidate is not None:
+            block.candidates.append(native_candidate)
         best = _best_unlimited_candidate(block, unlimited_groups)
         if best is not None and mineru is not None:
-            group_index, candidate, score = best
+            group_index, chunk_index, candidate, score = best
             if score >= 0.20:
                 block.candidates.append(candidate)
-                matched_groups.add(group_index)
+                matched_chunks.add((group_index, chunk_index))
         conflict = _classify_conflict(block)
         if conflict is None:
             similarity = _candidate_similarity(block.candidates[0], block.candidates[1])
@@ -72,7 +77,7 @@ def fuse_primary_sources(
             block.locked = False
             base.conflicts.append(conflict)
     if mineru is not None:
-        _append_unmatched_unlimited(base, unlimited_groups, matched_groups)
+        _append_unmatched_unlimited(base, unlimited_groups, matched_chunks)
     base.blocks.sort(key=lambda item: (item.page, item.order, item.bbox[1], item.bbox[0]))
     for order, block in enumerate(base.blocks):
         block.order = order
@@ -124,7 +129,7 @@ def _block_text(block: BlockIR) -> str:
 
 def _best_unlimited_candidate(
     block: BlockIR, groups: list[dict]
-) -> tuple[int, BlockCandidate, float] | None:
+) -> tuple[int, int, BlockCandidate, float] | None:
     source = _block_text(block)
     best = None
     for index, group in enumerate(groups):
@@ -133,7 +138,9 @@ def _best_unlimited_candidate(
         chunks = _text_chunks(str(group.get("text") or ""))
         if not chunks:
             continue
-        chunk = max(chunks, key=lambda value: _text_similarity(source, value))
+        chunk_index, chunk = max(
+            enumerate(chunks), key=lambda item: _text_similarity(source, item[1])
+        )
         score = _text_similarity(source, chunk)
         candidate = BlockCandidate(
             "unlimited_ocr",
@@ -141,9 +148,79 @@ def _best_unlimited_candidate(
             [],
             raw_ref=str(group.get("raw_ref") or ""),
         )
-        if best is None or score > best[2]:
-            best = (index, candidate, score)
+        if best is None or score > best[3]:
+            best = (index, chunk_index, candidate, score)
     return best
+
+
+def _best_native_candidate(
+    block: BlockIR,
+    native: DocumentIR | None,
+) -> BlockCandidate | None:
+    if native is None:
+        return None
+    source = _block_text(block)
+    if not source:
+        return None
+    candidates: list[tuple[float, BlockCandidate]] = []
+    for candidate_block in native.blocks:
+        if (
+            candidate_block.page != block.page
+            or not _compatible_types(block, candidate_block)
+        ):
+            continue
+        content = _block_text(candidate_block)
+        if not _reliable_native_text(content):
+            continue
+        bbox = _normalized_native_bbox(candidate_block, native)
+        similarity = _text_similarity(source, content)
+        overlap = _bbox_iou(block.bbox, bbox) if block.bbox and bbox else 0.0
+        if similarity < 0.82 and not (similarity >= 0.55 and overlap >= 0.35):
+            continue
+        candidates.append((
+            similarity + overlap * 0.25,
+            BlockCandidate(
+                "pymupdf_native",
+                content,
+                bbox,
+                dict(candidate_block.structured_content),
+            ),
+        ))
+    return max(candidates, key=lambda item: item[0])[1] if candidates else None
+
+
+def _compatible_types(left: BlockIR, right: BlockIR) -> bool:
+    return left.type == right.type or {
+        left.type,
+        right.type,
+    } <= {"title", "paragraph"}
+
+
+def _reliable_native_text(text: str) -> bool:
+    value = str(text or "").strip()
+    if not value or "\ufffd" in value:
+        return False
+    printable_ratio = sum(character.isprintable() for character in value) / len(value)
+    alphanumeric_ratio = sum(character.isalnum() for character in value) / len(value)
+    return printable_ratio >= 0.95 and alphanumeric_ratio >= 0.20
+
+
+def _normalized_native_bbox(block: BlockIR, native: DocumentIR) -> list[float]:
+    bbox = list(block.bbox)
+    if block.coordinate_space == "normalized" or len(bbox) < 4:
+        return bbox
+    page = next(
+        (item for item in native.pages if item.index == block.page),
+        None,
+    )
+    if page is None or page.width <= 0 or page.height <= 0:
+        return []
+    return [
+        bbox[0] / page.width * 1000,
+        bbox[1] / page.height * 1000,
+        bbox[2] / page.width * 1000,
+        bbox[3] / page.height * 1000,
+    ]
 
 
 def _text_chunks(text: str) -> list[str]:
@@ -215,37 +292,54 @@ def _bbox_iou(left: list[float], right: list[float]) -> float:
 
 
 def _append_unmatched_unlimited(
-    ir: DocumentIR, groups: list[dict], matched: set[int]
+    ir: DocumentIR, groups: list[dict], matched: set[tuple[int, int]]
 ) -> None:
     for index, group in enumerate(groups):
-        if index in matched:
-            continue
-        text = str(group.get("text") or "").strip()
-        if not text:
-            continue
         pages = [int(page) for page in group.get("pages", [])]
         page = pages[0] if pages else 0
-        block_id = f"p{page}-unlimited-extra-{index}"
-        candidate = BlockCandidate(
-            "unlimited_ocr", text, [], raw_ref=str(group.get("raw_ref") or "")
-        )
-        ir.blocks.append(BlockIR(
-            block_id,
-            "paragraph",
-            page,
-            len(ir.blocks),
-            [0, 0, 1000, 1000],
-            source="unlimited",
-            source_content=text,
-            candidates=[candidate],
-            final_source="unlimited_ocr",
-            confidence_level="low",
-            locked=False,
-        ))
-        ir.conflicts.append(ConflictRecord(
-            block_id,
-            "omission",
-            ["unlimited_ocr"],
-            "open",
-            "Unlimited-OCR提供了MinerU未匹配到的独有内容",
-        ))
+        for chunk_index, text in enumerate(_text_chunks(str(group.get("text") or ""))):
+            if (
+                (index, chunk_index) in matched
+                or not text
+                or _covered_by_existing_blocks(ir, page, text)
+            ):
+                continue
+            block_id = f"p{page}-unlimited-extra-{index}-{chunk_index}"
+            candidate = BlockCandidate(
+                "unlimited_ocr", text, [], raw_ref=str(group.get("raw_ref") or "")
+            )
+            ir.blocks.append(BlockIR(
+                block_id, "paragraph", page, len(ir.blocks), [0, 0, 1000, 1000],
+                source="unlimited", source_content=text, candidates=[candidate],
+                final_source="unlimited_ocr", confidence_level="low", locked=False,
+                coordinate_space="normalized",
+            ))
+            ir.conflicts.append(ConflictRecord(
+                block_id, "omission", ["unlimited_ocr"], "open",
+                "Unlimited-OCR提供了MinerU未匹配到的独有内容",
+            ))
+
+
+def _covered_by_existing_blocks(ir: DocumentIR, page: int, text: str) -> bool:
+    existing = [
+        _block_text(block)
+        for block in ir.blocks
+        if block.page == page and _block_text(block)
+    ]
+    candidate_tokens = extract_protected_tokens(text)
+    for value in existing:
+        if (
+            _text_similarity(text, value) >= 0.82
+            and candidate_tokens == extract_protected_tokens(value)
+        ):
+            return True
+    candidate = _canonical(text)
+    joined = " ".join(_canonical(value) for value in existing)
+    if not candidate or not joined:
+        return False
+    joined_tokens = extract_protected_tokens(" ".join(existing))
+    tokens_covered = all(token in joined_tokens for token in candidate_tokens)
+    return tokens_covered and (
+        candidate in joined
+        or difflib.SequenceMatcher(None, candidate, joined).ratio() >= 0.82
+    )

@@ -3,9 +3,13 @@ from __future__ import annotations
 
 import re
 
+from core.document_fusion import extract_protected_tokens
+
 
 NUMBER = re.compile(r"\d+(?:\.\d+)?")
-TAG = re.compile(r"\b[A-Z]{1,6}[-/]?\d{1,6}[A-Z0-9-]*\b")
+TAG = re.compile(
+    r"(?<![A-Za-z0-9])[A-Z]{1,6}[-/]?\d{1,6}[A-Z0-9-]*(?![A-Za-z0-9])"
+)
 
 
 def validate_translation(source: str, translated: str, glossary: dict[str, str] | None = None) -> list[str]:
@@ -15,6 +19,12 @@ def validate_translation(source: str, translated: str, glossary: dict[str, str] 
         return ["empty"]
     if src == zh and re.search(r"[A-Za-z]{3}", src):
         issues.append("same_as_source")
+    protected = set(extract_protected_tokens(src)) | set(extract_protected_tokens(zh))
+    residue = zh
+    for token in protected:
+        residue = residue.replace(token, " ")
+    if re.search(r"[A-Za-z]{2,}", residue):
+        issues.append("english_residue")
     if sorted(NUMBER.findall(src)) != sorted(NUMBER.findall(zh)):
         issues.append("numbers_changed")
     if sorted(TAG.findall(src)) != sorted(TAG.findall(zh)):

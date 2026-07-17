@@ -51,6 +51,19 @@ class LLMClient:
             )
         return self._clients[key]
 
+    async def aclose(self) -> None:
+        """Close all cached HTTP clients during application shutdown."""
+        clients, self._clients = list(self._clients.values()), {}
+        for client in clients:
+            close = getattr(client, "close", None)
+            if close is None:
+                close = getattr(client, "aclose", None)
+            if close is None:
+                continue
+            result = close()
+            if hasattr(result, "__await__"):
+                await result
+
     async def list_models(self, cfg: dict) -> list[str]:
         client = self._client(cfg["base_url"], cfg["api_key"], cfg.get("timeout"))
         resp = await client.models.list()
@@ -71,6 +84,8 @@ class LLMClient:
             f"{glossary_prompt}"
             "下面是一个 JSON 对象，键是行号、值是英文。请逐条翻译为简体中文，"
             "返回**同样键集合**的 JSON 对象，键不变、值替换为中文译文。"
+            "值中任何形如 ⟦KEEP_0000⟧ 的工程占位符都必须逐字原样保留，"
+            "数量和顺序不得改变；不得删除、展开、翻译或改写为 LaTeX。"
             "只输出 JSON，不要 markdown 代码块、不要多余文字。\n\n"
             f"{payload}"
         )
@@ -139,8 +154,21 @@ class LLMClient:
         if cfg["use_mock"]:
             return _mock(text)
         cfg = _translation_cfg(cfg)
-        user = f"{glossary_prompt}把下面内容翻译成简体中文，只输出译文：\n\n{text}"
-        content = await self._chat(user, cfg)
+        user = (
+            f"{glossary_prompt}"
+            "把下面内容翻译成简体中文。任何形如 ⟦KEEP_0000⟧ 的工程占位符"
+            "必须逐字原样保留，数量和顺序不得改变；不得删除、展开、"
+            "翻译或改写为 LaTeX。只输出译文，不要 JSON、引号或解释：\n\n"
+            f"{text}"
+        )
+        messages = [
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user", "content": user},
+        ]
+        # Single-item fallback is plain text even when the profile's batch mode
+        # requests JSON objects.  Sending response_format here caused compliant
+        # endpoints to wrap or reject the translation.
+        content = await self._call(messages, cfg["model"], cfg, response_format=None)
         if raw_cb:
             raw_cb(content)
         return content.strip()
@@ -213,7 +241,9 @@ class LLMClient:
         cfg = cfg or config_store.get()
         if cfg["use_mock"]:
             return "Pump station inlet\nFlow control valve\nPressure gauge"
-        model = (cfg.get("vision_model") or "").strip()
+        from core.model_profiles import resolve_profile
+        _, profile = resolve_profile("general_vision_model", cfg)
+        model = (profile.get("model") or "").strip()
         if not model:
             return ""
         b64 = base64.b64encode(image_bytes).decode()
@@ -224,7 +254,10 @@ class LLMClient:
             )},
             {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64}"}},
         ]}]
-        return (await self._call(messages, model, cfg)).strip()
+        call_cfg = {**cfg, **profile}
+        call_cfg.setdefault("temperature", 0.0)
+        call_cfg.setdefault("json_mode", False)
+        return (await self._call(messages, model, call_cfg)).strip()
 
     async def vision_table(self, image_bytes: bytes, cfg: dict | None = None) -> list[list[str]]:
         """用视觉模型把表格图读成结构化网格（只取英文原文，不翻译——翻译交文本模型走术语库）。
@@ -232,7 +265,9 @@ class LLMClient:
         cfg = cfg or config_store.get()
         if cfg["use_mock"]:
             return [["Tag", "Description", "Value"], ["FT-101", "Flow transmitter", "12 m3/h"]]
-        model = (cfg.get("vision_model") or "").strip()
+        from core.model_profiles import resolve_profile
+        _, profile = resolve_profile("general_vision_model", cfg)
+        model = (profile.get("model") or "").strip()
         if not model:
             return []
         b64 = base64.b64encode(image_bytes).decode()
@@ -244,7 +279,10 @@ class LLMClient:
             )},
             {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64}"}},
         ]}]
-        content = await self._call(messages, model, cfg)
+        call_cfg = {**cfg, **profile}
+        call_cfg.setdefault("temperature", 0.0)
+        call_cfg.setdefault("json_mode", False)
+        content = await self._call(messages, model, call_cfg)
         rows = _extract_grid(content)
         if not rows:
             return []

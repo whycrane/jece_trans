@@ -20,7 +20,7 @@ def test_dockpilot_compose_manifest_matches_entry_service():
     assert manifest["type"] == "compose"
     assert manifest["entry_service"] == "pid-translate"
     assert manifest["entry_container_port"] == 8000
-    assert manifest["healthcheck"] == "/health"
+    assert manifest["healthcheck"] == "/ready"
     assert manifest["entry_service"] in compose["services"]
 
 

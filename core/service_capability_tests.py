@@ -10,12 +10,14 @@ from pathlib import Path
 import fitz
 
 import config_store
+from core.document_quality import is_real_chinese
 from core.engineering_context import DomainProfile, TaskTermPlan
 from core.llm_client import llm
 from core.mineru_client import health_check as mineru_health
 from core.mineru_client import parse_document as parse_mineru_document
 from core.model_profiles import get_profile
 from core.paddleocr_vl_client import parse_image as parse_paddle_image
+from core.text_protection import placeholder_sequence
 from core.unlimited_ocr_client import parse_pages as parse_unlimited_pages
 
 
@@ -93,12 +95,31 @@ def _sample_pdf(path: Path) -> Path:
 
 async def _translation_test(cfg: dict, client) -> str:
     domain_raw = await client.structured_json(
-        "你是化工工程专业识别器，只输出严格 JSON。",
-        "识别样例 control valve datasheet 的行业、专业、文档类型、子领域、置信度、证据和提示画像。",
+        (
+            "你是化工工程专业识别器。只输出一个严格 JSON 对象，"
+            "不得输出 Markdown、代码围栏或解释文字。"
+        ),
+        """识别样例 control valve datasheet 的工程领域。
+必须返回以下全部 7 个英文字段，字段名不得翻译、改名或省略：
+{
+  "industry": "chemical_engineering",
+  "disciplines": ["instrumentation"],
+  "document_type": "datasheet",
+  "subdomains": ["control_valves"],
+  "confidence": 0.95,
+  "evidence": ["control valve datasheet"],
+  "prompt_profile": "化工工程：仪表与自控"
+}
+industry、document_type、prompt_profile 必须是非空字符串；
+disciplines 必须是非空字符串数组；subdomains、evidence 必须是字符串数组；
+confidence 必须是 0 到 1 之间的数字。只输出 JSON 对象。""",
         cfg=cfg,
         role="translation_model",
     )
-    DomainProfile.from_dict(domain_raw)
+    try:
+        DomainProfile.from_dict(domain_raw)
+    except ValueError as err:
+        raise RuntimeError(f"领域识别JSON不完整：{err}") from err
     terms_raw = await client.structured_json(
         "你是化工工程术语规划器，只输出严格 JSON。",
         "为 control valve 制定含 source、target、category、confidence、protected、ambiguous 的 terms 数组。",
@@ -117,14 +138,22 @@ async def _translation_test(cfg: dict, client) -> str:
             raise RuntimeError(f"术语计划第{index + 1}项缺少必需字段：{','.join(missing)}")
     if not TaskTermPlan.from_dict(terms_raw).terms:
         raise RuntimeError("术语计划未返回术语")
-    pairs = await client.translate_engineering_batch({
-        "cap-001": "control valve",
-        "cap-009": "design pressure 2.5 MPa",
-    }, cfg=cfg)
+    samples = {
+        "cap-001": "control valve ⟦KEEP_0000⟧",
+        "cap-009": "design pressure ⟦KEEP_0000⟧",
+    }
+    pairs = await client.translate_engineering_batch(samples, cfg=cfg)
     found = [key for key, value in pairs if isinstance(value, str) and value.strip()]
     if len(found) != 2 or set(found) != {"cap-001", "cap-009"}:
         raise RuntimeError("结构化翻译ID被修改、遗漏、增加、重复或译文为空")
-    return "专业识别JSON、术语计划JSON和稳定ID翻译均通过"
+    translated = dict(pairs)
+    for key, source in samples.items():
+        value = translated[key]
+        if placeholder_sequence(value) != placeholder_sequence(source):
+            raise RuntimeError(f"结构化翻译{key}的工程占位符被修改或遗漏")
+        if not is_real_chinese(source, value):
+            raise RuntimeError(f"结构化翻译{key}未返回真实中文译文")
+    return "专业识别JSON、术语计划JSON和稳定ID翻译均通过，工程占位符保留通过"
 
 
 async def _vision_test(cfg: dict, client) -> str:

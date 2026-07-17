@@ -1,6 +1,8 @@
 .venv/
 __pycache__/
 *.pyc
+*.tar.gz
+*.tar.gz.sha256
 .env
 .env.dockpilot
 data/

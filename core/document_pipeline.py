@@ -51,15 +51,21 @@ async def build_document_ir(
         progress=progress,
         cancelled=cancelled,
     )
-    structural = sources.mineru
-    if structural is None:
-        structural = await asyncio.to_thread(_legacy_ir, src, source_hash)
-    ir = fuse_primary_sources(structural, sources.unlimited, preflight.pages)
+    native = await asyncio.to_thread(_legacy_ir, src, source_hash)
+    structural = sources.mineru or native
+    ir = fuse_primary_sources(
+        structural,
+        sources.unlimited,
+        preflight.pages,
+        native=native if sources.mineru is not None else None,
+    )
     ir.source_hash = source_hash
     ir.fallback_events.extend(sources.failures)
     for event in sources.failures:
         ir.warnings.append(event.message)
         await _report(progress, event.message, 0, max(1, preflight.page_count))
+    await _fill_scan_pages(ir, src, out_dir, cfg, progress, cancelled)
+    await _enhance_visuals(ir, src, out_dir, cfg, progress, cancelled)
     await _report(
         progress,
         "检查解析分歧…",
@@ -74,6 +80,7 @@ async def build_document_ir(
         progress=progress,
         cancelled=cancelled,
     )
+    ir.save(Path(out_dir) / "prelock_english_ir.json")
     assert_lockable(ir)
     ir.blocks.sort(key=lambda b: (b.page, b.order))
     for order, block in enumerate(ir.blocks):
@@ -102,13 +109,15 @@ def _legacy_ir(src: Path, source_hash: str) -> DocumentIR:
             bbox = [rect["x"], rect["y"], rect["x"] + rect["w"], rect["y"] + rect["h"]]
             page = rect["page"]
             block = BlockIR(f"p{page}-b{order}", "paragraph", page, order, bbox,
-                            source="native", source_content=item.get("text", ""))
+                            source="native", source_content=item.get("text", ""),
+                            coordinate_space="native")
         else:
             rect = item["rect"]
             bbox = [rect["x"], rect["y"], rect["x"] + rect["w"], rect["y"] + rect["h"]]
             structured = {"rows": item.get("rows", [])} if typ == "table" else {}
             block = BlockIR(f"p{rect['page']}-b{order}", "table" if typ == "table" else "figure",
-                            rect["page"], order, bbox, source="native", structured_content=structured)
+                            rect["page"], order, bbox, source="native", structured_content=structured,
+                            coordinate_space="native")
         blocks.append(block)
         order += 1
     pages = [PageIR(i, d["w"], d["h"]) for i, d in enumerate(dims)]
@@ -156,7 +165,10 @@ async def _enhance_visuals(ir, src, out_dir, cfg, progress, cancelled):
             if block.page >= len(pdf):
                 block.warnings.append("页面索引超出PDF范围")
                 continue
-            clip = _clip_for_block(pdf[block.page], block.bbox, normalized=ir.parser_name == "mineru")
+            clip = _clip_for_block(
+                pdf[block.page], block.bbox,
+                normalized=block.coordinate_space == "normalized",
+            )
             if clip.is_empty:
                 block.warnings.append("视觉区域坐标无效")
                 continue
@@ -266,7 +278,8 @@ async def _fill_scan_pages(ir, src, out_dir, cfg, progress, cancelled):
                     ir.blocks.append(BlockIR(
                         id=f"p{group[0]}-unlimited", type="paragraph", page=group[0], order=10_000 + group[0],
                         bbox=[0, 0, 1000, 1000], source="unlimited", source_content=text,
-                        confidence=None, warnings=["扫描页OCR结果覆盖连续页面，需抽样复核"] if len(group) > 1 else [],
+                        confidence=None, coordinate_space="normalized",
+                        warnings=["扫描页OCR结果覆盖连续页面，需抽样复核"] if len(group) > 1 else [],
                     ))
             except Exception as err:
                 message = f"Unlimited-OCR调用失败，已使用通用视觉模型兜底解析：{err}"
@@ -298,7 +311,7 @@ async def _general_vision_scan(ir: DocumentIR, pages: list[int], images: list[by
         ir.blocks.append(BlockIR(
             id=f"p{page}-vision-fallback", type="paragraph", page=page,
             order=20_000 + page, bbox=[0, 0, 1000, 1000], source="vision",
-            source_content=text, confidence=None,
+            source_content=text, confidence=None, coordinate_space="normalized",
             warnings=["扫描页由通用视觉模型兜底识别，需抽样复核"],
         ))
 

@@ -7,11 +7,12 @@ from dataclasses import dataclass
 
 PATTERN = re.compile(
     r"https?://\S+|www\.\S+|\$\$.*?\$\$|\$[^$\n]+\$|"
-    r"\b(?:[A-Z]{1,6}[-/]?\d{1,6}[A-Z0-9-/]*)\b|"
-    r"\b\d+(?:\.\d+)?\s*(?:mm|cm|m|km|kg|g|MPa|kPa|Pa|bar|°C|K|m3/h|m³/h|%|Hz|kW|MW)\b|"
-    r"\b(?:API|ASME|ASTM|ISO|GB|HG|SH)[ -]?\d[\w.-]*\b",
+    r"(?<![A-Za-z0-9])(?:[A-Z]{1,6}[-/]?\d{1,6}[A-Z0-9-/]*)(?![A-Za-z0-9])|"
+    r"(?<![A-Za-z0-9.])\d+(?:\.\d+)?\s*(?:mm|cm|m|km|kg|g|MPa|kPa|Pa|bar|°C|K|m3/h|m³/h|%|Hz|kW|MW)(?![A-Za-z0-9])|"
+    r"(?<![A-Za-z0-9])(?:API|ASME|ASTM|ISO|GB|HG|SH)[ -]?\d[A-Za-z0-9_.-]*(?![A-Za-z0-9])",
     re.IGNORECASE | re.DOTALL,
 )
+PLACEHOLDER_PATTERN = re.compile(r"⟦KEEP_\d{4}⟧")
 
 
 @dataclass
@@ -29,6 +30,11 @@ def protect(text: str) -> ProtectedText:
         return key
 
     return ProtectedText(PATTERN.sub(repl, text or ""), tokens)
+
+
+def placeholder_sequence(text: str) -> tuple[str, ...]:
+    """Return protected placeholders exactly as they occur in model output."""
+    return tuple(PLACEHOLDER_PATTERN.findall(str(text or "")))
 
 
 def restore(text: str, tokens: dict[str, str]) -> tuple[str, list[str]]:

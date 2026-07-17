@@ -18,6 +18,7 @@ from config import CONFIG_PATH, LLM_DEFAULTS
 _ALLOWED = set(LLM_DEFAULTS.keys())
 _lock = threading.Lock()
 _cache: dict | None = None
+_cache_mtime_ns: int | None = None
 _MINERU_BACKENDS = {"service-default", "hybrid-http-client", "vlm-http-client"}
 
 _TEST_FIELDS = (
@@ -32,6 +33,15 @@ _REQUIRED_CAPABILITIES = {
 }
 
 
+def required_capabilities(role: str, profile: dict) -> tuple[str, ...]:
+    """Return the tests required for readiness under the active service mode."""
+    supported = _REQUIRED_CAPABILITIES.get(role, ())
+    backend = str(profile.get("backend") or "service-default").strip()
+    if role == "mineru_api" and backend == "service-default":
+        return ("parse",)
+    return supported
+
+
 def _read_file() -> dict:
     try:
         data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
@@ -44,12 +54,17 @@ def _read_file() -> dict:
 
 def get() -> dict:
     """返回当前运行时配置（缺项用默认补全）。"""
-    global _cache
+    global _cache, _cache_mtime_ns
     with _lock:
-        if _cache is None:
+        try:
+            mtime_ns = CONFIG_PATH.stat().st_mtime_ns
+        except FileNotFoundError:
+            mtime_ns = None
+        if _cache is None or mtime_ns != _cache_mtime_ns:
             _cache = _load_current()
             if not CONFIG_PATH.exists():
                 _write(_cache)
+            _cache_mtime_ns = CONFIG_PATH.stat().st_mtime_ns if CONFIG_PATH.exists() else None
         return deepcopy(_cache)
 
 
@@ -62,9 +77,10 @@ def normalize_runtime(cfg: dict) -> dict:
 
 def save(patch: dict) -> dict:
     """合并更新允许的字段并持久化，返回最新完整配置。"""
-    global _cache
+    global _cache, _cache_mtime_ns
     with _lock:
-        current = deepcopy(_cache) if _cache is not None else _load_current()
+        current = _load_current()
+        _cache = current
         old = deepcopy(current)
         for k, v in patch.items():
             if k in _ALLOWED and v is not None:
@@ -91,11 +107,10 @@ def save(patch: dict) -> dict:
         requested_mode = (current.get("four_model_workflow") or {}).get("mode", "off")
         old_mode = (old.get("four_model_workflow") or {}).get("mode", "off")
         if requested_mode != old_mode and requested_mode != "off":
-            view = acceptance_view(current)
-            if view["status"] != "passed":
-                raise ValueError("四模型自动验收尚未通过，不能开放生产流量")
+            _validate_workflow_activation(current, requested_mode)
         _write(current)
         _cache = current
+        _cache_mtime_ns = CONFIG_PATH.stat().st_mtime_ns
         return dict(current)
 
 
@@ -405,21 +420,29 @@ def acceptance_view(cfg: dict | None = None) -> dict:
 
 
 def record_acceptance(result: dict) -> dict:
-    global _cache
+    global _cache, _cache_mtime_ns
     with _lock:
-        current = deepcopy(_cache) if _cache is not None else _load_current()
+        current = _load_current()
         safe = {
             key: deepcopy(result.get(key, LLM_DEFAULTS["production_acceptance"].get(key)))
             for key in LLM_DEFAULTS["production_acceptance"]
         }
         current["production_acceptance"] = safe
-        if safe.get("status") != "passed" or safe.get("fingerprint") != workflow_fingerprint(current):
-            current["four_model_workflow"]["mode"] = "off"
-        else:
+        passed_current = (
+            safe.get("status") == "passed"
+            and safe.get("fingerprint") == workflow_fingerprint(current)
+        )
+        mode = current["four_model_workflow"]["mode"]
+        if passed_current:
             _record_component_snapshot(current, safe)
+        elif mode in {"canary", "on"}:
+            current["four_model_workflow"]["mode"] = "off"
+        elif mode == "admin" and not required_service_tests_ready(current):
+            current["four_model_workflow"]["mode"] = "off"
         _normalize(current)
         _write(current)
         _cache = current
+        _cache_mtime_ns = CONFIG_PATH.stat().st_mtime_ns
         return deepcopy(current)
 
 
@@ -429,8 +452,8 @@ def set_workflow_mode(mode: str) -> dict:
         raise ValueError("四模型工作流模式无效")
     with _lock:
         current = deepcopy(_cache) if _cache is not None else _load_current()
-        if mode != "off" and acceptance_view(current)["status"] != "passed":
-            raise ValueError("四模型自动验收尚未通过，不能开放生产流量")
+        if mode != "off":
+            _validate_workflow_activation(current, mode)
         current["four_model_workflow"]["mode"] = mode
         if mode != "off":
             active = current["four_model_workflow"].get("active_component_version")
@@ -580,7 +603,7 @@ def record_service_test(role: str, capability: str, profile: dict, result: dict)
         "error": str(result.get("error") or "")[:500],
     }
     with _lock:
-        current = dict(_cache) if _cache is not None else _load_current()
+        current = deepcopy(_cache) if _cache is not None else _load_current()
         results = dict(current.get("service_test_results") or {})
         fingerprint = service_fingerprint(profile)
         previous = results.get(role) if isinstance(results.get(role), dict) else {}
@@ -591,18 +614,26 @@ def record_service_test(role: str, capability: str, profile: dict, result: dict)
         capabilities[capability] = allowed
         results[role] = {"fingerprint": fingerprint, "capabilities": capabilities}
         current["service_test_results"] = results
+        if (
+            current["four_model_workflow"]["mode"] != "off"
+            and not required_service_tests_ready(current)
+        ):
+            current["four_model_workflow"]["mode"] = "off"
         _write(current)
         _cache = current
 
 
-def service_test_view(role: str, profile: dict) -> dict:
+def service_test_view(
+    role: str, profile: dict, cfg: dict | None = None,
+) -> dict:
     if role not in _REQUIRED_CAPABILITIES:
         return _unverified_test_view()
-    stored = (get().get("service_test_results") or {}).get(role) or {}
+    current = cfg if cfg is not None else get()
+    stored = (current.get("service_test_results") or {}).get(role) or {}
     if stored.get("fingerprint") != service_fingerprint(profile):
         return _unverified_test_view()
     items = stored.get("capabilities") if isinstance(stored.get("capabilities"), dict) else {}
-    required = _REQUIRED_CAPABILITIES[role]
+    required = required_capabilities(role, profile)
     passed = [
         name for name in required if (items.get(name) or {}).get("status") == "connected"
     ]
@@ -626,6 +657,28 @@ def service_test_view(role: str, profile: dict) -> dict:
             for name in attempted if (items.get(name) or {}).get("error")
         )[:500],
     }
+
+
+def required_service_tests_ready(cfg: dict | None = None) -> bool:
+    from core.model_profiles import get_profile
+
+    current = deepcopy(cfg) if cfg is not None else get()
+    for role in _REQUIRED_CAPABILITIES:
+        profile = get_profile(role, current)
+        if not profile.get("enabled"):
+            return False
+        if service_test_view(role, profile, current)["status"] != "connected":
+            return False
+    return True
+
+
+def _validate_workflow_activation(cfg: dict, mode: str) -> None:
+    if mode == "admin" and not required_service_tests_ready(cfg):
+        raise ValueError(
+            "必需模型服务能力测试尚未全部通过，不能启用仅管理员模式"
+        )
+    if mode in {"canary", "on"} and acceptance_view(cfg)["status"] != "passed":
+        raise ValueError("四模型自动验收尚未通过，不能开放生产流量")
 
 
 def _unverified_test_view() -> dict:

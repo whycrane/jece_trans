@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 from datetime import timezone
 from pathlib import Path
@@ -11,6 +12,8 @@ from sqlalchemy.orm import Session
 from config import DATA_DIR, OUTPUT_DIR, settings
 from database import SessionLocal
 from models import TaskRecord, TranslationVersion, new_id, utcnow
+
+logger = logging.getLogger(__name__)
 
 
 _PUBLIC_FALLBACK_FIELDS = ("service", "capability", "fallback", "page")
@@ -292,5 +295,6 @@ def reconcile_rq_tasks() -> int:
                         version.status, version.error = "error", task.error
                     changed += 1
             return changed
-    except Exception:
+    except Exception as err:
+        logger.exception("RQ任务对账失败 type=%s", type(err).__name__)
         return 0

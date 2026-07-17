@@ -1,6 +1,7 @@
 """LDAP authentication and request-session authorization."""
 from __future__ import annotations
 
+import logging
 import ssl
 from datetime import datetime, timezone
 from urllib.parse import urlparse
@@ -15,6 +16,8 @@ from sqlalchemy.orm import Session
 from config import settings
 from database import get_db
 from models import User
+
+logger = logging.getLogger(__name__)
 
 
 def normalize_username(username: str) -> str:
@@ -53,9 +56,8 @@ def _ldap_server() -> Server | None:
     raw = settings.ldap_url.strip()
     parsed = urlparse(raw if "://" in raw else f"ldap://{raw}")
     use_ssl = parsed.scheme.lower() == "ldaps"
-    if not use_ssl and not settings.ldap_start_tls:
-        return None
-    tls = Tls(validate=ssl.CERT_REQUIRED if settings.ldap_validate_cert else ssl.CERT_NONE)
+    tls = Tls(validate=ssl.CERT_REQUIRED if settings.ldap_validate_cert else ssl.CERT_NONE) \
+        if use_ssl or settings.ldap_start_tls else None
     return Server(parsed.hostname or "", port=parsed.port or (636 if use_ssl else 389),
                   use_ssl=use_ssl, get_info=NONE, tls=tls)
 
@@ -65,12 +67,27 @@ def _open_ldap_connection(connection: Connection) -> bool:
     try:
         connection.open()
         if connection.closed:
+            logger.warning("LDAP连接打开后仍处于关闭状态")
             return False
         if settings.ldap_start_tls and not settings.ldap_url.lower().startswith("ldaps://"):
-            return bool(connection.start_tls())
+            ok = bool(connection.start_tls())
+            if not ok:
+                logger.warning("LDAP StartTLS 协商失败：%s", _ldap_result(connection))
+            return ok
         return True
-    except (LDAPException, OSError):
+    except (LDAPException, OSError) as exc:
+        logger.warning("LDAP连接或 StartTLS 异常：%s；结果=%s", type(exc).__name__, _ldap_result(connection))
         return False
+
+
+def _ldap_result(connection: Connection) -> str:
+    """Return a safe LDAP diagnostic without credentials or bind payloads."""
+    result = getattr(connection, "result", None) or {}
+    if not isinstance(result, dict):
+        return "unknown"
+    code = result.get("result", "unknown")
+    description = str(result.get("description", ""))[:160]
+    return f"code={code}, description={description}"
 
 
 def _upsert_user(db: Session, username: str, display_name: str = "", email: str = "", admin=False) -> User:
@@ -96,6 +113,8 @@ def _upsert_user(db: Session, username: str, display_name: str = "", email: str 
 
 def authenticate(db: Session, username: str, password: str) -> User | None:
     username = normalize_username(username)
+    if not str(password or ""):
+        return None
     if settings.local_auth and username == "admin":
         import hmac
         if hmac.compare_digest(password, settings.admin_password):
@@ -108,20 +127,27 @@ def authenticate(db: Session, username: str, password: str) -> User | None:
     service = Connection(server, user=settings.ldap_bind_dn, password=settings.ldap_bind_password, auto_bind=False)
     try:
         if not _open_ldap_connection(service):
+            logger.warning("LDAP认证失败：服务账号连接阶段，用户名=%s", username)
             return None
         if not service.bind():
+            logger.warning("LDAP认证失败：服务账号绑定阶段，用户名=%s，结果=%s", username, _ldap_result(service))
             return None
         attr = settings.ldap_user_attribute
         filt = f"({attr}={escape_filter_chars(username)})"
-        service.search(settings.ldap_search_base, filt, attributes=[attr, settings.ldap_mail_attribute, "displayName"])
+        if not service.search(settings.ldap_search_base, filt, attributes=[attr, settings.ldap_mail_attribute, "displayName"]):
+            logger.warning("LDAP认证失败：用户搜索阶段，用户名=%s，结果=%s", username, _ldap_result(service))
+            return None
         if len(service.entries) != 1:
+            logger.warning("LDAP认证失败：用户搜索结果数量=%s，用户名=%s", len(service.entries), username)
             return None
         entry = service.entries[0]
         user_conn = Connection(server, user=entry.entry_dn, password=password, auto_bind=False)
         try:
             if not _open_ldap_connection(user_conn):
+                logger.warning("LDAP认证失败：用户连接阶段，用户名=%s", username)
                 return None
             if not user_conn.bind():
+                logger.warning("LDAP认证失败：用户密码绑定阶段，用户名=%s，结果=%s", username, _ldap_result(user_conn))
                 return None
             display = str(getattr(entry, "displayName", "") or username)
             email = str(getattr(entry, settings.ldap_mail_attribute, "") or "")

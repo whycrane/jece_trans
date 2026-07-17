@@ -9,7 +9,7 @@ from pathlib import Path
 import fitz
 
 from core.document_ir import DocumentIR, FallbackEvent, PageProfile
-from core.mineru_client import parse_document
+from core.mineru_client import parse_document, safe_exception_detail
 from core.ocr_adapters import unlimited_pages
 
 
@@ -71,7 +71,7 @@ async def collect_primary_sources(
             Path(out_dir) / "mineru-medium",
             source_hash,
             cfg,
-            effort="medium",
+            effort=str((cfg.get("four_model_workflow") or {}).get("mineru_effort") or "medium"),
         )
     )
     unlimited_task = asyncio.create_task(
@@ -95,7 +95,7 @@ async def collect_primary_sources(
     if isinstance(mineru_result, BaseException):
         message = (
             "MinerU调用失败，使用Unlimited-OCR + PyMuPDF几何兜底解析："
-            f"{str(mineru_result)[:300]}"
+            f"{safe_exception_detail(mineru_result)}"
         )
         failures.append(FallbackEvent(
             "MinerU",
@@ -127,7 +127,11 @@ async def _collect_unlimited(
     progress=None,
     cancelled=lambda: False,
 ) -> list[dict]:
-    groups = plan_unlimited_groups(profiles)
+    workflow = cfg.get("four_model_workflow") if isinstance(cfg.get("four_model_workflow"), dict) else {}
+    budget = max(1000, int(workflow.get("unlimited_char_budget") or 10000))
+    max_pages = max(1, int(workflow.get("unlimited_max_pages") or 4))
+    render_dpi = max(72, min(600, int(workflow.get("render_dpi") or 300)))
+    groups = plan_unlimited_groups(profiles, budget=budget, max_pages=max_pages)
     if not groups:
         return []
     root = Path(out_dir)
@@ -140,7 +144,7 @@ async def _collect_unlimited(
             if cancelled():
                 raise asyncio.CancelledError
             images = [
-                pdf[page].get_pixmap(matrix=fitz.Matrix(300 / 72, 300 / 72)).tobytes("png")
+                pdf[page].get_pixmap(matrix=fitz.Matrix(render_dpi / 72, render_dpi / 72)).tobytes("png")
                 for page in pages
             ]
             response = await unlimited_pages(images, cfg)

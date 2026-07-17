@@ -19,6 +19,52 @@ def _cfg():
     }
 
 
+class _TranslationCapabilityClient:
+    def __init__(self, domain, *, drop_placeholders=False):
+        self.domain = domain
+        self.drop_placeholders = drop_placeholders
+        self.structured_prompts = []
+
+    async def structured_json(self, system, user, cfg=None, role=None):
+        self.structured_prompts.append((system, user, role))
+        if len(self.structured_prompts) == 1:
+            return self.domain
+        return {
+            "terms": [{
+                "source": "control valve",
+                "target": "控制阀",
+                "category": "instrumentation",
+                "confidence": 0.98,
+                "protected": False,
+                "ambiguous": False,
+            }],
+        }
+
+    async def translate_engineering_batch(self, items, cfg=None):
+        translations = {
+            "cap-001": "控制阀 ⟦KEEP_0000⟧",
+            "cap-009": "设计压力 ⟦KEEP_0000⟧",
+        }
+        if self.drop_placeholders:
+            translations = {
+                key: value.replace(" ⟦KEEP_0000⟧", "")
+                for key, value in translations.items()
+            }
+        return [(key, translations[key]) for key in items]
+
+
+def _valid_domain():
+    return {
+        "industry": "chemical_engineering",
+        "disciplines": ["instrumentation"],
+        "document_type": "datasheet",
+        "subdomains": ["control_valves"],
+        "confidence": 0.95,
+        "evidence": ["control valve datasheet"],
+        "prompt_profile": "化工工程：仪表与自控",
+    }
+
+
 def test_capability_result_public_shape():
     result = CapabilityResult(
         True, "connected", "mineru", "health", 25, "协议 1", "",
@@ -42,6 +88,56 @@ def test_profile_role_allowlist():
     assert profile_role("mineru", "health") == "mineru_api"
     assert profile_role("paddleocr-vl", "layout") == "paddle_ocr_vl"
     assert profile_role("unlimited-ocr", "multi") == "unlimited_ocr"
+
+
+def test_translation_capability_prompt_requires_exact_domain_schema():
+    client = _TranslationCapabilityClient(_valid_domain())
+
+    result = asyncio.run(
+        run_capability("openai", "translation", _cfg(), client=client)
+    )
+
+    assert result.ok is True
+    assert "稳定ID翻译均通过" in result.summary
+    _system, domain_prompt, role = client.structured_prompts[0]
+    assert role == "translation_model"
+    for field in (
+        "industry",
+        "disciplines",
+        "document_type",
+        "subdomains",
+        "confidence",
+        "evidence",
+        "prompt_profile",
+    ):
+        assert field in domain_prompt
+
+
+def test_translation_capability_explains_incomplete_domain_json():
+    domain = _valid_domain()
+    domain.pop("industry")
+    client = _TranslationCapabilityClient(domain)
+
+    result = asyncio.run(
+        run_capability("openai", "translation", _cfg(), client=client)
+    )
+
+    assert result.ok is False
+    assert result.status == "failed"
+    assert "领域识别JSON不完整" in result.error
+    assert "industry 必须是非空字符串" in result.error
+
+
+def test_translation_capability_rejects_modified_engineering_placeholders():
+    client = _TranslationCapabilityClient(_valid_domain(), drop_placeholders=True)
+
+    result = asyncio.run(
+        run_capability("openai", "translation", _cfg(), client=client)
+    )
+
+    assert result.ok is False
+    assert result.status == "failed"
+    assert "工程占位符被修改或遗漏" in result.error
 
 
 def test_mineru_health_dispatches_official_client(monkeypatch):
