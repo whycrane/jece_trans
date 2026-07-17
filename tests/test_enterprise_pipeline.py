@@ -242,6 +242,27 @@ def test_fast_path_keeps_source_and_delivers_when_model_translation_fails(monkey
     assert "翻译失败，已保留原文" in translated.blocks[0].warnings
 
 
+def test_fast_path_keeps_chinese_prose_when_formula_placeholder_is_omitted(monkeypatch):
+    ir = DocumentIR("mineru", "1", "hash", 1, [PageIR(0, 100, 100)], [
+        BlockIR(
+            "p0-b0", "paragraph", 0, 0, [0, 0, 100, 20],
+            source_content="Pressure drop follows $Re=\\rho vd/\\mu$.",
+        )
+    ])
+
+    async def translated_without_formula(*args, **kwargs):
+        return {"p0-b0": "压降按下式计算。"}
+
+    monkeypatch.setattr(versioned_translation.llm, "translate_batch", translated_without_formula)
+    translated, stats = asyncio.run(versioned_translation.translate_ir(
+        ir, cfg=_translation_cfg(), glossary={}, allow_partial_delivery=True,
+    ))
+
+    assert stats["untranslated"] == 0
+    assert "压降按下式计算" in translated.blocks[0].translation
+    assert "$Re=\\rho vd/\\mu$" in translated.blocks[0].translation
+
+
 def test_invalid_batch_placeholders_trigger_single_item_recovery(monkeypatch):
     ir = DocumentIR("mineru", "1", "hash", 1, [PageIR(0, 100, 100)], [
         BlockIR(

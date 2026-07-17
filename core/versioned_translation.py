@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import re
 from copy import deepcopy
 from pathlib import Path
 
@@ -35,11 +36,33 @@ _PUBLIC_FAILURE_RULES = frozenset({
     "translation_failed",
     "quality_gate_failed",
 })
+_CJK = re.compile(r"[\u3400-\u9fff]")
 
 
 def _public_failure_rule(value: object) -> str:
     rule = str(value or "")
     return rule if rule in _PUBLIC_FAILURE_RULES else "quality_gate_failed"
+
+
+def _restore_relaxed(text: str, tokens: dict[str, str]) -> tuple[str, list[str]]:
+    """Restore protected values without discarding an otherwise useful translation.
+
+    Models occasionally omit a formula placeholder while translating the prose
+    around it.  In fast delivery mode, retain that prose and append the exact
+    protected value rather than reverting the whole unit to English.
+    """
+    restored, missing = restore(text, tokens)
+    if missing:
+        restored = " ".join(part for part in (restored.strip(), " ".join(missing)) if part)
+    return restored, missing
+
+
+def _contains_usable_chinese(source: str, translated: str) -> bool:
+    return bool(
+        translated
+        and translated.strip() != source.strip()
+        and _CJK.search(translated)
+    )
 
 
 class TranslationIncomplete(RuntimeError):
@@ -180,7 +203,10 @@ async def translate_ir(ir: DocumentIR, progress=None, cancelled=lambda: False,
             for key in batch:
                 candidate = batch_result.get(key, "")
                 expected = tuple(protected[key].tokens)
-                if candidate and placeholder_sequence(candidate) == expected:
+                if candidate and (
+                    allow_partial_delivery
+                    or placeholder_sequence(candidate) == expected
+                ):
                     got[key] = candidate
         except Exception:
             # A failed model request is isolated to its units; item fallback below can recover.
@@ -203,16 +229,17 @@ async def translate_ir(ir: DocumentIR, progress=None, cancelled=lambda: False,
                     )
             except Exception:
                 translated = ""
-        if (
-            needs_translation
-            and translated
-            and placeholder_sequence(translated) != tuple(protected[key].tokens)
+        if needs_translation and translated and not allow_partial_delivery and (
+            placeholder_sequence(translated) != tuple(protected[key].tokens)
         ):
             translated = ""
         missing_model_translation = needs_translation and not translated
         if needs_translation and not translated:
             untranslated.append(key)
-        translated, missing = restore(translated, protected[key].tokens)
+        if allow_partial_delivery:
+            translated, missing = _restore_relaxed(translated, protected[key].tokens)
+        else:
+            translated, missing = restore(translated, protected[key].tokens)
         issues = validate_translation(source, translated, glossary)
         block = slots[key][0]
         persistent_issues = []
@@ -233,13 +260,21 @@ async def translate_ir(ir: DocumentIR, progress=None, cancelled=lambda: False,
                 review_issues.extend(persistent_issues)
                 if len(review_issues) <= len(issues):
                     translated, issues = reviewed, review_issues
-        if not is_real_chinese(source, translated) and "translation_failed" not in issues:
+        usable = (
+            _contains_usable_chinese(source, translated)
+            if allow_partial_delivery else is_real_chinese(source, translated)
+        )
+        if not usable and "translation_failed" not in issues:
             issues.append("translation_failed")
             if key not in untranslated:
                 untranslated.append(key)
-        if missing and key not in untranslated:
+        if missing and not allow_partial_delivery and key not in untranslated:
             untranslated.append(key)
-        if any(issue in {"numbers_changed", "tags_changed", "length_ratio", "english_residue"} for issue in issues) and key not in untranslated:
+        if (
+            not allow_partial_delivery
+            and any(issue in {"numbers_changed", "tags_changed", "length_ratio", "english_residue"} for issue in issues)
+            and key not in untranslated
+        ):
             untranslated.append(key)
         if key in untranslated:
             if missing_model_translation or "translation_failed" in issues:
@@ -259,7 +294,13 @@ async def translate_ir(ir: DocumentIR, progress=None, cancelled=lambda: False,
                 translated, _ = restore(protected[key].text, protected[key].tokens)
                 if "翻译失败，已保留原文" not in issues:
                     issues.append("翻译失败，已保留原文")
-        _assign(slots[key], translated, issues)
+        # Formula variables (for example Re, ln and sin) are expected English
+        # residue.  Keep them out of user-facing red warnings in fast mode.
+        visible_issues = (
+            [issue for issue in issues if issue != "english_residue"]
+            if allow_partial_delivery else issues
+        )
+        _assign(slots[key], translated, visible_issues)
         if issues:
             failed.append({"id": key, "issues": issues})
         if progress:

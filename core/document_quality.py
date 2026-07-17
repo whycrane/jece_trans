@@ -75,7 +75,7 @@ def evaluate_release(
         raise PublicationBlocked(
             f"仍有内容未得到真实中文译文：{','.join(missing_chinese[:10])}"
         )
-    if token_mismatches:
+    if token_mismatches and not allow_incomplete_translation:
         raise PublicationBlocked(
             "位号、数字、单位或标准号校验失败：" + ",".join(token_mismatches[:10])
         )
@@ -98,7 +98,7 @@ def evaluate_release(
         if block.id == conflict.block_id
     }
     risk_pages = sorted(fallback_pages | low_pages | open_conflict_pages)
-    if missing_chinese:
+    if missing_chinese or token_mismatches:
         quality_level = "可用，需复核未译内容"
     elif open_conflict_pages:
         quality_level = "存在风险"
@@ -114,7 +114,10 @@ def evaluate_release(
         "translation_coverage": translated_count / total if total else 1.0,
         "untranslated_blocks": missing_chinese,
         "partial_delivery": bool(missing_chinese),
-        "protected_token_retention": 1.0,
+        "protected_token_retention": (
+            1.0 - (len(token_mismatches) / total if total else 0.0)
+        ),
+        "protected_token_mismatches": token_mismatches,
         "fallback_count": len(ir.fallback_events),
         "conflict_count": len(ir.conflicts),
         "adjudicated_count": sum(
