@@ -404,11 +404,12 @@ llm = LLMClient()
 
 
 def _translation_cfg(cfg: dict) -> dict:
-    """Map the role-based translation profile onto the legacy client contract."""
+    """Map only the active translation profile onto the client call contract."""
     profile = (cfg.get("model_profiles") or {}).get("translation_model") or {}
-    if not profile.get("enabled") or not profile.get("base_url") or not profile.get("model"):
-        return cfg
     out = deepcopy(cfg)
+    if not profile.get("enabled") or not profile.get("base_url") or not profile.get("model"):
+        out.update(base_url="", api_key="EMPTY", model="")
+        return out
     out.update(base_url=profile["base_url"], api_key=profile.get("api_key") or "EMPTY", model=profile["model"],
                timeout=float(profile.get("timeout") or settings.timeout),
                temperature=float(profile.get("temperature", cfg.get("temperature", 0.2))),

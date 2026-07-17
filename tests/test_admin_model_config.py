@@ -46,7 +46,7 @@ def _connect_required_services():
     return config_store.get()
 
 
-def test_legacy_profiles_migrate_to_active_profiles_without_exposing_secrets(tmp_path, monkeypatch):
+def test_legacy_top_level_model_fields_remain_inert(tmp_path, monkeypatch):
     _use_store(tmp_path, monkeypatch, {
         "base_url": "http://gateway/v1",
         "api_key": "translate-secret",
@@ -67,9 +67,12 @@ def test_legacy_profiles_migrate_to_active_profiles_without_exposing_secrets(tmp
 
     cfg = config_store.get()
 
-    assert cfg["model_profiles"]["translation_model"]["model"] == "translate"
+    assert cfg["model_profiles"]["translation_model"]["enabled"] is True
+    assert cfg["model_profiles"]["translation_model"]["base_url"] == ""
+    assert cfg["model_profiles"]["translation_model"]["api_key"] == ""
+    assert cfg["model_profiles"]["translation_model"]["model"] != "translate"
     assert set(cfg["model_profiles"]) == {"mineru_api", "translation_model"}
-    assert public_profiles(cfg)["translation_model"]["api_key"] == "********"
+    assert public_profiles(cfg)["translation_model"]["api_key"] == ""
 
 
 def test_canonical_profiles_keep_translation_aliases_without_activating_legacy_roles(tmp_path, monkeypatch):

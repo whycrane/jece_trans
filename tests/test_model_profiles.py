@@ -7,6 +7,7 @@ import app as app_module
 from app import app
 from auth import current_user
 from core.model_profiles import get_profile, public_profiles, resolve_profile, role_limit
+from core.llm_client import _translation_cfg
 from database import get_db
 from models import User
 
@@ -17,6 +18,51 @@ def test_profile_secret_is_masked():
     }}}
     assert get_profile("translation_model", cfg)["model"] == "local-model"
     assert public_profiles(cfg)["translation_model"]["api_key"] == "********"
+
+
+def test_disabled_translation_profile_does_not_fall_back_to_legacy_connection_fields():
+    cfg = {
+        "use_mock": False,
+        "base_url": "http://legacy/v1",
+        "api_key": "legacy-key",
+        "model": "legacy-model",
+        "model_profiles": {"translation_model": {
+            "enabled": False, "base_url": "", "api_key": "", "model": "",
+        }},
+    }
+
+    role, profile = resolve_profile("translation_model", cfg)
+    call_cfg = _translation_cfg(cfg)
+
+    assert role == "translation_model"
+    assert profile["enabled"] is False
+    assert profile["base_url"] == ""
+    assert profile["model"] == ""
+    assert call_cfg["base_url"] == ""
+    assert call_cfg["api_key"] == "EMPTY"
+    assert call_cfg["model"] == ""
+
+
+def test_incomplete_translation_profile_does_not_fall_back_to_legacy_connection_fields():
+    cfg = {
+        "use_mock": False,
+        "base_url": "http://legacy/v1",
+        "api_key": "legacy-key",
+        "model": "legacy-model",
+        "model_profiles": {"translation_model": {
+            "enabled": True, "base_url": "", "api_key": "", "model": "",
+        }},
+    }
+
+    _, profile = resolve_profile("translation_model", cfg)
+    call_cfg = _translation_cfg(cfg)
+
+    assert profile["enabled"] is True
+    assert profile["base_url"] == ""
+    assert profile["model"] == ""
+    assert call_cfg["base_url"] == ""
+    assert call_cfg["api_key"] == "EMPTY"
+    assert call_cfg["model"] == ""
 
 
 def test_text_context_roles_reuse_translation_profile_without_public_metadata():

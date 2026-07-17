@@ -264,25 +264,9 @@ def _normalize(cfg: dict) -> None:
 def _load_current() -> dict:
     raw = _read_file()
     merged = {**LLM_DEFAULTS, **raw}
-    _migrate_legacy(merged, raw)
     current = {k: merged.get(k, LLM_DEFAULTS[k]) for k in _ALLOWED}
     _normalize(current)
     return current
-
-
-def _migrate_legacy(cfg: dict, raw: dict) -> None:
-    """Copy legacy connection fields into canonical profiles without deleting old keys."""
-    raw_profiles = raw.get("model_profiles") if isinstance(raw.get("model_profiles"), dict) else {}
-    profiles = {k: dict(v) for k, v in raw_profiles.items() if isinstance(v, dict)}
-
-    if "translation_model" not in profiles:
-        profiles["translation_model"] = {
-            "enabled": not bool(raw.get("use_mock", cfg.get("use_mock", False))),
-            "base_url": raw.get("base_url", cfg.get("base_url", "")),
-            "api_key": raw.get("api_key", cfg.get("api_key", "")),
-            "model": raw.get("model", cfg.get("model", "")),
-        }
-    cfg["model_profiles"] = profiles
 
 
 def _sync_legacy_aliases(cfg: dict) -> None:

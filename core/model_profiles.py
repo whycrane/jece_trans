@@ -1,4 +1,4 @@
-"""Resolve role-based model profiles while retaining legacy configuration fallback."""
+"""Resolve the active role-based model profiles."""
 from __future__ import annotations
 
 import asyncio
@@ -30,9 +30,6 @@ def resolve_profile(role: str, cfg: dict | None = None) -> tuple[str, dict]:
 
 def _profile_for_role(role: str, cfg: dict, profile: dict | None = None) -> dict:
     profile = copy.deepcopy((cfg.get("model_profiles") or {}).get(role) or {}) if profile is None else profile
-    if role == "translation_model" and not profile.get("base_url"):
-        profile.update(enabled=not cfg.get("use_mock"), base_url=cfg.get("base_url", ""),
-                       api_key=cfg.get("api_key", ""), model=cfg.get("model", ""))
     profile.setdefault("enabled", False)
     profile.setdefault("timeout", settings.ocr_timeout if "ocr" in role else settings.timeout)
     profile.setdefault("concurrency", settings.max_concurrency)
