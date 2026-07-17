@@ -288,7 +288,7 @@
   file.onchange = () => {
     upload.disabled = !file.files[0];
     drop.classList.toggle("has-file", !!file.files[0]);
-    drop.querySelector(".drop-text").textContent = file.files[0]?.name || "选择或拖入PDF";
+    drop.querySelector(".drop-text").textContent = file.files[0]?.name || "选择或拖入文档";
   };
   upload.onclick = async () => {
     upload.disabled = true; msg.className = "msg"; msg.textContent = "正在上传并计算文件指纹…";
@@ -500,13 +500,14 @@
     if (!r.ok) { list.innerHTML = `<div class="empty">${esc(data.detail || r.status)}</div>`; return; }
     const documents = Array.isArray(data.documents) ? data.documents : [];
     documentsById = new Map(documents.map(documentRow => [documentRow.id, documentRow]));
-    if (!documents.length) { list.innerHTML = '<div class="empty">还没有文档，先上传一份PDF。</div>'; return; }
+    if (!documents.length) { list.innerHTML = '<div class="empty">还没有文档，先上传一份文档。</div>'; return; }
     list.innerHTML = documents.map(d => {
       const v=d.latest_version, done=v?.status === "done";
       const fallbackCount=Number(v?.stats?.fallback_count||0);
       const quality=v?.stats?.quality_level||"";
       const exports=v?.package_ready?`<div class="result-links"><a href="/api/documents/${d.id}/exports/${v.id}/layout-pdf">固定版PDF</a><a href="/api/documents/${d.id}/exports/${v.id}/reader-pdf">阅读版PDF</a><a href="/api/documents/${d.id}/exports/${v.id}/word">Word</a><a href="/api/documents/${d.id}/exports/${v.id}/images">图片</a><a href="/api/documents/${d.id}/exports/${v.id}/quality-html">质量报告</a><a href="/api/documents/${d.id}/exports/${v.id}/package">完整结果包</a></div>`:"";
-      return `<article class="doc-card"><div class="doc-icon">PDF</div><div class="doc-main"><h3>${esc(d.filename)}</h3>
+      const extension = String(d.filename || "").split(".").pop().toUpperCase().slice(0, 5) || "DOC";
+      return `<article class="doc-card"><div class="doc-icon">${esc(extension)}</div><div class="doc-main"><h3>${esc(d.filename)}</h3>
         <p>${esc(d.owner)} · ${new Date(d.created_at).toLocaleString()}</p>
         <span class="version-state ${esc(v?.status || "none")}">${esc(v?.status === "error" ? (v.error || "翻译未完成") : statusLabel(v?.status))}</span>
         ${quality?`<span class="quality-level">质量：${esc(quality)}</span>`:""}${v?.package_ready?`<span class="package-ready">完整结果包已核验</span>`:""}

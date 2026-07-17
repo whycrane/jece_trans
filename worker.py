@@ -9,7 +9,6 @@ import logging
 import shutil
 import fcntl
 import os
-import tempfile
 import time
 from datetime import datetime, timezone
 from enum import Enum
@@ -20,12 +19,12 @@ from sqlalchemy import update
 import config_store
 from config import ACCEPTANCE_DIR, CONTENT_DIR, DATA_DIR, OUTPUT_DIR, PARSE_DIR
 from core.engineering_excel_translator import (
-    DefaultEngineeringExcelServices, DefaultEngineeringServices, translate_engineering_excel,
+    DefaultEngineeringExcelServices, translate_engineering_excel,
 )
 from core.glossary import load_glossary
 from core.document_export import (
     export_bilingual_web, export_editable_docx, export_fixed_layout_pdf,
-    export_reader_pdf, export_pdf,
+    export_reader_pdf, FixedLayoutResult,
 )
 from core.document_images import export_image_pairs
 from core.document_package import (
@@ -33,11 +32,13 @@ from core.document_package import (
 )
 from core.document_quality import evaluate_release
 from core.document_ir import DocumentIR
+from core.local_document_ir import (
+    LOCAL_DOCUMENT_PIPELINE_VERSION, LOCAL_DOCUMENT_PROMPT_VERSION,
+    build_local_document_ir, is_local_document_suffix,
+)
 from core.document_pipeline import FOUR_MODEL_PIPELINE_VERSION, build_document_ir
 from core.production_acceptance import run_acceptance
-from core.layout_docx_translator import translate_layout_docx
 from core.versioned_translation import (
-    DOCX_PIPELINE_VERSION, DOCX_PROMPT_VERSION, docx_model_fingerprint,
     glossary_fingerprint, model_fingerprint, PROMPT_VERSION,
     TranslationIncomplete, translate_ir,
 )
@@ -148,40 +149,6 @@ def _throttled_cancel(task_id: str, interval: float = 0.25):
     return cancelled
 
 
-def _docx_report_summary(report: dict) -> dict:
-    integer_fields = (
-        "total_visible_paragraphs", "translatable_segments", "translated_paragraphs",
-        "failed_paragraphs", "translated_segments", "failed_segments", "skipped_paragraphs",
-        "english_residual_paragraph_count", "low_confidence_paragraph_count",
-        "term_issue_count", "textbox_count", "image_relationship_count",
-        "section_break_count", "page_break_count",
-    )
-    summary = {key: report[key] for key in integer_fields if type(report.get(key)) is int and report[key] >= 0}
-    render = report.get("render_check") if isinstance(report.get("render_check"), dict) else {}
-    summary["render_check"] = {
-        key: render[key] for key in ("status", "pages", "reason")
-        if isinstance(render.get(key), (str, int, float, bool))
-    }
-    domain = report.get("domain") if isinstance(report.get("domain"), dict) else {}
-    summary["domain"] = {
-        key: domain[key] for key in ("industry", "disciplines", "document_type", "confidence", "evidence_count")
-        if isinstance(domain.get(key), (str, int, float, bool, list))
-    }
-    return summary
-
-
-def _atomic_json(path: Path, payload: dict) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, temporary = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".json", dir=path.parent)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as stream:
-            json.dump(payload, stream, ensure_ascii=False, sort_keys=True)
-            stream.flush(); os.fsync(stream.fileno())
-        os.replace(temporary, path)
-    finally:
-        Path(temporary).unlink(missing_ok=True)
-
-
 def _finish_document_success(
     task_id: str, version_id: str, *, version_values: dict, result: dict, stage: str = "完成",
 ) -> None:
@@ -192,17 +159,16 @@ def _finish_document_success(
         if not version or not task or version.status != "running":
             raise RuntimeError("翻译版本状态已变更")
         asset = db.get(Asset, version.asset_id)
-        if asset and asset.suffix == ".pdf":
-            manifest_value = str(version_values.get("package_manifest_path") or "")
-            output_value = str(version_values.get("output_path") or "")
-            if not manifest_value or not output_value:
-                raise RuntimeError("PDF翻译版本缺少已验证的结果包 manifest")
-            verification = verify_manifest(Path(manifest_value))
-            if (
-                not verification.ok
-                or not verify_zip_against_manifest(Path(output_value), Path(manifest_value)).ok
-            ):
-                raise RuntimeError("PDF翻译版本的结果包 manifest 校验失败")
+        manifest_value = str(version_values.get("package_manifest_path") or "")
+        output_value = str(version_values.get("output_path") or "")
+        if not manifest_value or not output_value:
+            raise RuntimeError("翻译版本缺少已验证的结果包 manifest")
+        verification = verify_manifest(Path(manifest_value))
+        if (
+            not verification.ok
+            or not verify_zip_against_manifest(Path(output_value), Path(manifest_value)).ok
+        ):
+            raise RuntimeError("翻译版本的结果包 manifest 校验失败")
         for key, value in version_values.items():
             setattr(version, key, value)
         version.status, version.error = "done", ""
@@ -235,12 +201,9 @@ def _published_document_success(task_id: str, version_id: str) -> _CompletionOut
             ]
             if not published_paths or not all(path.is_file() for path in published_paths):
                 return _CompletionOutcome.COMMITTED_INVALID
-            asset = db.get(Asset, version.asset_id)
-            if asset and asset.suffix == ".pdf" and not verify_manifest(
-                Path(version.package_manifest_path)
-            ).ok:
+            if not verify_manifest(Path(version.package_manifest_path)).ok:
                 return _CompletionOutcome.COMMITTED_INVALID
-            if asset and asset.suffix == ".pdf" and not verify_zip_against_manifest(
+            if not verify_zip_against_manifest(
                 Path(version.output_path), Path(version.package_manifest_path)
             ).ok:
                 return _CompletionOutcome.COMMITTED_INVALID
@@ -344,6 +307,11 @@ def _publish_running_fallbacks(task_id: str, fallback_events: list[dict]) -> lis
     return public
 
 
+def _export_reflow_layout_pdf(ir: DocumentIR, destination: Path, *, base_dir: Path) -> FixedLayoutResult:
+    """Use the complete reflowed Chinese PDF where a source has no fixed page geometry."""
+    return FixedLayoutResult(export_reader_pdf(ir, destination, base_dir=base_dir), [])
+
+
 async def run_document_task_async(task_id: str) -> None:
     seed = _claim_document_task(task_id)
     if seed is None:
@@ -363,9 +331,14 @@ async def run_document_task_async(task_id: str) -> None:
         # Everything after the durable claim stays inside this guarded region.
         cfg = copy.deepcopy(config_store.get())
         glossary_snapshot = copy.deepcopy(load_glossary())
-        expected_model = docx_model_fingerprint(cfg) if suffix == ".docx" else model_fingerprint(cfg)
-        expected_pipeline = DOCX_PIPELINE_VERSION if suffix == ".docx" else FOUR_MODEL_PIPELINE_VERSION
-        expected_prompt = DOCX_PROMPT_VERSION if suffix == ".docx" else PROMPT_VERSION
+        local_document = is_local_document_suffix(suffix)
+        expected_model = model_fingerprint(cfg)
+        expected_pipeline = (
+            LOCAL_DOCUMENT_PIPELINE_VERSION if local_document else FOUR_MODEL_PIPELINE_VERSION
+        )
+        expected_prompt = (
+            LOCAL_DOCUMENT_PROMPT_VERSION if local_document else PROMPT_VERSION
+        )
         if (
             expected_model != seed["expected_model_fingerprint"]
             or glossary_fingerprint(glossary_snapshot) != seed["expected_glossary_fingerprint"]
@@ -373,71 +346,52 @@ async def run_document_task_async(task_id: str) -> None:
             or seed["expected_prompt_version"] != expected_prompt
         ):
             raise _DocumentConfigChanged
-        parse_key = _parse_fingerprint(cfg)
-        parse_dir = PARSE_DIR / asset_id / f"parse-{parse_key[:16]}"
-        final_dir = PARSE_DIR / asset_id / "versions" / version_id
-        out_dir = (
-            OUTPUT_DIR / "documents" / asset_id / version_id
-            if suffix == ".docx"
-            else final_dir.parent / f".{version_id}.building-{task_id}"
+        parse_key = _parse_fingerprint(cfg) if suffix == ".pdf" else ""
+        parse_dir = PARSE_DIR / asset_id / f"parse-{parse_key[:16]}" if parse_key else None
+        final_dir = (
+            PARSE_DIR / asset_id / "versions" / version_id
+            if suffix == ".pdf"
+            else OUTPUT_DIR / "documents" / asset_id / version_id
         )
-        if suffix == ".pdf" and out_dir.exists():
+        out_dir = final_dir.parent / f".{version_id}.building-{task_id}"
+        if out_dir.exists():
             shutil.rmtree(out_dir)
         out_dir.mkdir(parents=True, exist_ok=True)
         src = _document_source_path(seed["source_path"], suffix)
-        if suffix == ".docx":
-            update_task(task_id, status="running", stage="准备 DOCX 翻译…")
-            output = out_dir / "translated.docx"
-            report_path = out_dir / "quality-report.json"
-            services = DefaultEngineeringServices(cfg=cfg, session_factory=SessionLocal)
-            services.locked_terms = lambda: dict(glossary_snapshot or {})
-            result = await translate_layout_docx(
-                src, output, report_path=report_path, services=services,
-                progress=progress, cancelled=cancel,
-            )
-            summary = _docx_report_summary(result.report)
-            render_summary_path = out_dir / "render-summary.json"
-            _atomic_json(render_summary_path, summary.get("render_check", {}))
-            _finish_document_success_resilient(
-                task_id, version_id,
-                version_values={
-                    "parser_version": DOCX_PIPELINE_VERSION, "ir_path": "",
-                    "translated_ir_path": "", "pdf_path": "",
-                    "output_path": str(output), "stats": summary,
-                },
-                result={
-                    "document_id": document_id, "version_id": version_id,
-                    "download_url": f"/api/documents/{document_id}/translations/{version_id}/download",
-                    "output_path": str(output), "report_path": str(report_path),
-                    "render_summary_path": str(render_summary_path),
-                },
-            )
-            return
-        if suffix != ".pdf":
+        if not local_document and suffix != ".pdf":
             raise ValueError("不支持的文档类型")
-        update_task(task_id, status="running", stage="准备解析…")
-        parse_dir.mkdir(parents=True, exist_ok=True)
-        lock = (parse_dir / ".lock").open("a+b")
-        await asyncio.to_thread(fcntl.flock, lock.fileno(), fcntl.LOCK_EX)
-        try:
-            cached = parse_dir / "locked_english_ir.json"
-            if cached.is_file():
-                candidate = DocumentIR.load(cached)
-                if candidate.source_hash == source_hash and all(
-                    block.locked for block in candidate.blocks
-                ):
-                    progress("复用已有解析结果…", 1, 1)
-                    ir = candidate
+        if local_document:
+            update_task(task_id, status="running", stage="解析本地文档…", done=0, total=1)
+            ir = await asyncio.to_thread(build_local_document_ir, src, source_hash)
+            ir_path = out_dir / "locked_english_ir.json"
+            ir.save(ir_path)
+            progress("解析本地文档…", 1, 1)
+        else:
+            update_task(task_id, status="running", stage="准备解析…")
+            assert parse_dir is not None
+            parse_dir.mkdir(parents=True, exist_ok=True)
+            lock = (parse_dir / ".lock").open("a+b")
+            await asyncio.to_thread(fcntl.flock, lock.fileno(), fcntl.LOCK_EX)
+            try:
+                cached = parse_dir / "locked_english_ir.json"
+                if cached.is_file():
+                    candidate = DocumentIR.load(cached)
+                    if candidate.source_hash == source_hash and all(
+                        block.locked for block in candidate.blocks
+                    ):
+                        progress("复用已有解析结果…", 1, 1)
+                        ir = candidate
+                    else:
+                        ir = await build_document_ir(src, parse_dir, source_hash, cfg, progress, cancel)
                 else:
                     ir = await build_document_ir(src, parse_dir, source_hash, cfg, progress, cancel)
-            else:
-                ir = await build_document_ir(src, parse_dir, source_hash, cfg, progress, cancel)
-        finally:
-            fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
-            lock.close()
+            finally:
+                fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+                lock.close()
+            ir_path = parse_dir / "locked_english_ir.json"
         if cancel():
             raise asyncio.CancelledError
-        if (parse_dir / "assets").is_dir():
+        if parse_dir is not None and (parse_dir / "assets").is_dir():
             shutil.copytree(parse_dir / "assets", out_dir / "assets", dirs_exist_ok=True)
         translated, stats = await translate_ir(
             ir, progress, cancel, out_dir / "raw_responses",
@@ -462,7 +416,6 @@ async def run_document_task_async(task_id: str) -> None:
         stats["fallback_count"] = len(fallback_events)
         stats["fallback_events"] = fallback_events
         stats["parse_warnings"] = list(translated.warnings)[:100]
-        ir_path = parse_dir / "locked_english_ir.json"
         translated_path = out_dir / "translated_ir.json"
         translated.save(translated_path)
         layout_path = out_dir / "fixed-layout.pdf"
@@ -485,8 +438,11 @@ async def run_document_task_async(task_id: str) -> None:
                 )
             return result
 
+        layout_export = export_fixed_layout_pdf if suffix == ".pdf" else _export_reflow_layout_pdf
+        layout_args = (translated, src, layout_path) if suffix == ".pdf" else (translated, layout_path)
+        layout_kwargs = {} if suffix == ".pdf" else {"base_dir": out_dir}
         layout, reader, word, images, web = await asyncio.gather(
-            run_export("生成中文原版式PDF…", export_fixed_layout_pdf, translated, src, layout_path),
+            run_export("生成中文原版式PDF…", layout_export, *layout_args, **layout_kwargs),
             run_export("生成中文阅读版PDF…", export_reader_pdf, translated, reader_path, base_dir=out_dir),
             run_export("生成可编辑Word…", export_editable_docx, translated, word_path, base_dir=out_dir),
             run_export("生成中文图片…", export_image_pairs, translated, images_dir, base_dir=out_dir),
@@ -530,7 +486,7 @@ async def run_document_task_async(task_id: str) -> None:
                     "images": images.image_map,
                 },
                 quality=quality,
-                versions={"workflow": FOUR_MODEL_PIPELINE_VERSION, **_public_model_versions(cfg)},
+                versions={"workflow": expected_pipeline, **_public_model_versions(cfg)},
             ),
             out_dir / "package",
         )
@@ -544,6 +500,8 @@ async def run_document_task_async(task_id: str) -> None:
         if final_dir.exists():
             raise RuntimeError("翻译版本发布目录已存在")
         out_dir.rename(final_dir)
+        if local_document:
+            ir_path = final_dir / ir_path.relative_to(out_dir)
         translated_path = final_dir / translated_path.relative_to(out_dir)
         manifest_path = final_dir / package.manifest.relative_to(out_dir)
         zip_path = final_dir / package.zip_path.relative_to(out_dir)
@@ -595,8 +553,8 @@ async def run_document_task_async(task_id: str) -> None:
             public_error = "配置已变化，请新建翻译版本"
         else:
             public_error = (
-                "DOCX 翻译失败，请检查文件或模型配置后重试"
-                if suffix == ".docx" else "PDF 翻译失败，请检查文件或模型配置后重试"
+                "PDF 翻译失败，请检查文件或模型配置后重试"
+                if suffix == ".pdf" else "文档翻译失败，请检查文件或模型配置后重试"
             )
         _finish_document_terminal(
             task_id, version_id, status="error", stage="失败", error=public_error

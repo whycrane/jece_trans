@@ -4,7 +4,7 @@
 <div id="document-library-app">
   <div class="content-head">
     <h1>文档库与翻译</h1>
-    <p>上传英文PDF后长期保存。相同文件自动复用已有结果，也可以创建新的翻译版本。</p>
+    <p>上传英文 PDF、DOCX、TXT 或 Markdown 后长期保存。相同文件自动复用已有结果，也可以创建新的翻译版本。</p>
   </div>
   <section id="document-taskbar" class="document-taskbar" hidden>
     <div class="document-task-head">
@@ -38,9 +38,9 @@
   <div class="library-layout">
     <section class="card upload-card">
       <label class="drop" id="library-drop">
-        <span class="up-ic">⬆</span><span class="drop-text">选择或拖入PDF</span>
-        <span class="hint">当前企业链路支持PDF，上传过程按文件哈希安全去重</span>
-        <input id="library-file" type="file" accept=".pdf">
+        <span class="up-ic">⬆</span><span class="drop-text">选择或拖入文档</span>
+        <span class="hint">支持 PDF、DOCX、UTF-8 TXT 与 Markdown，上传过程按文件哈希安全去重</span>
+        <input id="library-file" type="file" accept=".pdf,.docx,.txt,.md,.markdown">
       </label>
       <button id="library-upload" class="btn" disabled>上传并检查已有结果</button>
       <div id="library-message" class="msg"></div>

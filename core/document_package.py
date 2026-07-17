@@ -229,7 +229,7 @@ def _validate_input_paths(artifacts: dict[str, Path], root: Path) -> None:
 
 
 def _validate_artifact(role: str, path: Path) -> None:
-    if role in {"source", "layout_pdf", "reader_pdf"}:
+    if role in {"layout_pdf", "reader_pdf"}:
         try:
             with fitz.open(path) as pdf:
                 if pdf.page_count < 1:
@@ -238,6 +238,8 @@ def _validate_artifact(role: str, path: Path) -> None:
                     _ = page.rect
         except Exception as exc:
             raise ValueError(f"{role} PDF 无法读取：{exc}") from exc
+    elif role == "source":
+        _validate_source_document(path)
     elif role == "editable_docx":
         if not zipfile.is_zipfile(path):
             raise ValueError("可编辑 Word 不是有效的 DOCX")
@@ -261,6 +263,30 @@ def _validate_artifact(role: str, path: Path) -> None:
     elif role == "quality_html":
         if "<html" not in path.read_text(encoding="utf-8").lower():
             raise ValueError("质量报告 HTML 无效")
+
+
+def _validate_source_document(path: Path) -> None:
+    """Validate the original artifact according to the accepted library type."""
+    suffix = path.suffix.lower()
+    if suffix == ".pdf":
+        try:
+            with fitz.open(path) as pdf:
+                if pdf.page_count < 1:
+                    raise ValueError("PDF 没有页面")
+        except Exception as exc:
+            raise ValueError(f"source PDF 无法读取：{exc}") from exc
+    elif suffix == ".docx":
+        try:
+            Document(path)
+        except Exception as exc:
+            raise ValueError(f"source DOCX 无法读取：{exc}") from exc
+    elif suffix in {".txt", ".md", ".markdown"}:
+        try:
+            path.read_text(encoding="utf-8")
+        except UnicodeDecodeError as exc:
+            raise ValueError("source TXT/Markdown 不是 UTF-8") from exc
+    else:
+        raise ValueError("source 文档类型不受支持")
 
 
 def _validate_offline_web(directory: Path) -> None:

@@ -19,6 +19,7 @@ from sqlalchemy import or_, select, text
 from sqlalchemy.orm import Session
 
 from config import CONTENT_DIR, OUTPUT_DIR, PARSE_DIR, TRASH_DIR, settings
+from core.local_document_ir import is_local_document_suffix
 from models import Asset, AuditEvent, DocumentGrant, TaskRecord, TranslationVersion, User, UserDocument, utcnow
 
 
@@ -95,6 +96,7 @@ async def store_document_upload(upload: UploadFile) -> StoredDocumentUpload:
             os.fsync(out.fileno())
         with staged.open("rb") as source:
             magic = source.read(8)
+        requested_suffix = Path(upload.filename or "").suffix.lower()
         if magic.startswith(b"%PDF-"):
             suffix = ".pdf"
             def validate_pdf() -> None:
@@ -116,8 +118,16 @@ async def store_document_upload(upload: UploadFile) -> StoredDocumentUpload:
                 await asyncio.to_thread(scan_docx, staged)
             except ValueError as exc:
                 raise HTTPException(400, str(exc)) from exc
+        elif requested_suffix in {".txt", ".md", ".markdown"}:
+            suffix = requested_suffix
+            try:
+                await asyncio.to_thread(staged.read_text, encoding="utf-8")
+            except UnicodeDecodeError as exc:
+                raise HTTPException(400, "TXT/Markdown 文件必须使用 UTF-8 编码。") from exc
+            if not is_local_document_suffix(suffix):  # Keep accepted types centralised.
+                raise HTTPException(400, "不支持的本地文档类型。")
         else:
-            raise HTTPException(400, "仅支持未加密的 PDF 或 DOCX 文件。")
+            raise HTTPException(400, "仅支持未加密的 PDF、DOCX、UTF-8 TXT 或 Markdown 文件。")
         sha = digest.hexdigest()
         lock_dir = CONTENT_DIR / ".locks"
         lock_dir.mkdir(parents=True, exist_ok=True)

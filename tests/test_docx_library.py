@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from copy import deepcopy
 import io
 import json
 import threading
@@ -24,6 +25,7 @@ import worker
 from app import app
 from auth import current_user
 from core.document_ir import BlockIR, DocumentIR, PageIR
+from core.local_document_ir import LOCAL_DOCUMENT_PIPELINE_VERSION, LOCAL_DOCUMENT_PROMPT_VERSION
 from core.document_package import PackageInput, build_package
 from core.layout_docx_translator import LayoutDocxResult
 from database import get_db
@@ -124,9 +126,21 @@ async def _fake_translate(source, output, *, report_path, progress, cancelled, *
     return LayoutDocxResult(output, report_path, report)
 
 
-def test_docx_upload_worker_owner_download_and_no_ir(db_session, library_env, monkeypatch):
+async def _fake_translate_ir(ir, progress=None, cancelled=lambda: False, raw_dir=None, **_kwargs):
+    translated = deepcopy(ir)
+    values = {"Flow meter": "流量计", "Pressure switch": "压力开关"}
+    for block in translated.blocks:
+        if block.source_content:
+            block.translation = values.get(block.source_content, "中文译文")
+            block.translation_status = "translated"
+    if progress:
+        progress("翻译与质量检查…", len(translated.blocks), len(translated.blocks))
+    return translated, {"total": len(translated.blocks), "failed": 0, "untranslated": 0}
+
+
+def test_docx_uses_common_delivery_with_ir_and_package(db_session, library_env, monkeypatch):
     client = _client(db_session, library_env.alice)
-    uploaded = _upload(client, name="仪表 数据表.exe")
+    uploaded = _upload(client, name="仪表 数据表.exe", payload=_docx_bytes("Flow meter"))
     assert uploaded.status_code == 200
     document_id = uploaded.json()["document_id"]
     document = db_session.get(UserDocument, document_id)
@@ -136,13 +150,16 @@ def test_docx_upload_worker_owner_download_and_no_ir(db_session, library_env, mo
     created = client.post(f"/api/documents/{document_id}/translations")
     assert created.status_code == 200
     payload = created.json()
-    monkeypatch.setattr(worker, "translate_layout_docx", _fake_translate)
+    monkeypatch.setattr(worker, "translate_ir", _fake_translate_ir)
     asyncio.run(worker.run_document_task_async(payload["task_id"]))
     db_session.expire_all()
     version = db_session.get(TranslationVersion, payload["version"]["id"])
     task = db_session.get(TaskRecord, payload["task_id"])
-    assert version.status == "done" and version.output_path.endswith("translated.docx")
-    assert not version.ir_path and not version.translated_ir_path and not version.pdf_path
+    assert version.status == "done" and version.output_path.endswith(".zip")
+    assert Path(version.ir_path).is_file()
+    assert Path(version.translated_ir_path).is_file()
+    assert Path(version.pdf_path).is_file()
+    assert Path(version.package_manifest_path).is_file()
     assert "output_path" in task.result
     assert db_session.scalar(select(StorageReference).where(
         StorageReference.owner_type == "version", StorageReference.owner_id == version.id,
@@ -153,8 +170,39 @@ def test_docx_upload_worker_owner_download_and_no_ir(db_session, library_env, mo
     response = client.get(f"/api/documents/{document_id}/translations/{version.id}/download")
     assert response.status_code == 200 and response.content.startswith(b"PK")
     header = response.headers["content-disposition"]
-    assert "filename*=UTF-8''" in header and "%E4%B8%AD%E6%96%87.docx" in header
+    assert "filename*=UTF-8''" in header and "%E7%BF%BB%E8%AF%91" in header
+    assert client.get(f"/api/documents/{document_id}/read/{version.id}").status_code == 200
+    reader = client.get(f"/api/documents/{document_id}/read/{version.id}")
+    assert reader.json()["blocks"][0]["translation"] == "流量计"
     assert db_session.scalar(select(AuditEvent).where(AuditEvent.action == "translation_download")).actor_id == library_env.alice.id
+
+
+def test_library_accepts_utf8_text_and_marks_it_for_common_delivery(db_session, library_env):
+    client = _client(db_session, library_env.alice)
+
+    uploaded = _upload(client, name="procedure.md", payload=b"# Instrument\n\nFlow meter")
+
+    assert uploaded.status_code == 200
+    document_id = uploaded.json()["document_id"]
+    document = db_session.get(UserDocument, document_id)
+    asset = db_session.get(Asset, document.asset_id)
+    assert asset.suffix == ".md"
+    created = client.post(f"/api/documents/{document_id}/translations")
+    assert created.status_code == 200
+    version = db_session.get(TranslationVersion, created.json()["version"]["id"])
+    task = db_session.get(TaskRecord, created.json()["task_id"])
+    assert version.parser_version == LOCAL_DOCUMENT_PIPELINE_VERSION
+    assert task.result["pipeline_version"] == LOCAL_DOCUMENT_PIPELINE_VERSION
+    assert task.result["prompt_version"] == LOCAL_DOCUMENT_PROMPT_VERSION
+
+
+def test_library_rejects_non_utf8_text_upload(db_session, library_env):
+    client = _client(db_session, library_env.alice)
+
+    response = _upload(client, name="broken.txt", payload=b"\xff\xfebroken")
+
+    assert response.status_code == 400
+    assert "UTF-8" in response.json()["detail"]
 
 
 def test_worker_recovers_when_success_commit_raises_after_commit(

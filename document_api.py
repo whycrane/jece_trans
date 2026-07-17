@@ -22,6 +22,10 @@ import config_store
 from config import OUTPUT_DIR, PARSE_DIR, settings
 from auth import authenticate, current_admin, current_user, find_directory_user, normalize_username
 from core.document_ir import DocumentIR
+from core.local_document_ir import (
+    LOCAL_DOCUMENT_PIPELINE_VERSION, LOCAL_DOCUMENT_PROMPT_VERSION,
+    is_local_document_suffix,
+)
 from core.document_package import verify_manifest, verify_zip_against_manifest
 from core.ooxml_excel import scan_workbook
 from core.term_memory import (
@@ -31,8 +35,7 @@ from core.term_memory import (
     normalize_term_source, update_managed_term,
 )
 from core.versioned_translation import (
-    DOCX_PIPELINE_VERSION, DOCX_PROMPT_VERSION, PROMPT_VERSION,
-    docx_model_fingerprint, glossary_fingerprint, model_fingerprint,
+    PROMPT_VERSION, glossary_fingerprint, model_fingerprint,
 )
 from core.document_pipeline import FOUR_MODEL_PIPELINE_VERSION
 from database import SessionLocal, get_db
@@ -182,12 +185,17 @@ async def document_detail(document_id: str, db: Session = Depends(get_db), user:
 def _provisional_signature(asset: Asset) -> tuple[str, str, str]:
     cfg = config_store.get()
     glossary = glossary_fingerprint()
-    if asset.suffix == ".docx":
-        model = docx_model_fingerprint(cfg)
-        raw = "|".join([asset.sha256, DOCX_PIPELINE_VERSION, model, glossary, DOCX_PROMPT_VERSION])
-    else:
+    if asset.suffix == ".pdf":
         model = model_fingerprint(cfg)
         raw = "|".join([asset.sha256, FOUR_MODEL_PIPELINE_VERSION, model, glossary, PROMPT_VERSION])
+    elif is_local_document_suffix(asset.suffix):
+        model = model_fingerprint(cfg)
+        raw = "|".join([
+            asset.sha256, LOCAL_DOCUMENT_PIPELINE_VERSION, model, glossary,
+            LOCAL_DOCUMENT_PROMPT_VERSION,
+        ])
+    else:
+        raise HTTPException(400, "不支持的文档类型")
     return hashlib.sha256(raw.encode()).hexdigest(), model, glossary
 
 
@@ -222,7 +230,9 @@ async def create_translation(
         version.created_by_id, version.created_at = user.id, utcnow()
         version.status, version.deleted_at, version.error = "queued", None, ""
         version.model_fingerprint, version.glossary_version = model_fp, glossary_fp
-        version.parser_version = DOCX_PIPELINE_VERSION if asset.suffix == ".docx" else ""
+        version.parser_version = (
+            LOCAL_DOCUMENT_PIPELINE_VERSION if is_local_document_suffix(asset.suffix) else ""
+        )
         version.ir_path = version.translated_ir_path = version.pdf_path = version.output_path = ""
         version.package_manifest_path = ""
         version.stats = {}
@@ -230,7 +240,9 @@ async def create_translation(
         version = TranslationVersion(
             asset_id=asset.id, created_by_id=user.id, signature=signature, status="queued",
             model_fingerprint=model_fp, glossary_version=glossary_fp,
-            parser_version=DOCX_PIPELINE_VERSION if asset.suffix == ".docx" else "",
+            parser_version=(
+                LOCAL_DOCUMENT_PIPELINE_VERSION if is_local_document_suffix(asset.suffix) else ""
+            ),
         )
         db.add(version)
     try:
@@ -249,8 +261,13 @@ async def create_translation(
         raise HTTPException(409, "相同翻译版本正在创建，请刷新后重试") from None
     task = create_task(db, kind="document_translation", user_id=user.id, document_id=doc.id, version_id=version.id)
     task.result = {
-        "pipeline_version": DOCX_PIPELINE_VERSION if asset.suffix == ".docx" else FOUR_MODEL_PIPELINE_VERSION,
-        "prompt_version": DOCX_PROMPT_VERSION if asset.suffix == ".docx" else PROMPT_VERSION,
+        "pipeline_version": (
+            FOUR_MODEL_PIPELINE_VERSION if asset.suffix == ".pdf"
+            else LOCAL_DOCUMENT_PIPELINE_VERSION
+        ),
+        "prompt_version": (
+            PROMPT_VERSION if asset.suffix == ".pdf" else LOCAL_DOCUMENT_PROMPT_VERSION
+        ),
         "config_fingerprint": model_fp,
     }
     db.add(AuditEvent(actor_id=user.id, action="translation_create", asset_id=asset.id,
@@ -377,9 +394,6 @@ async def cancel_task(task_id: str, db: Session = Depends(get_db), user: User = 
 async def reader_page(request: Request, document_id: str, version_id: str,
                       db: Session = Depends(get_db), user: User = Depends(current_user)):
     doc = require_document(db, user, document_id)
-    asset = db.get(Asset, doc.asset_id)
-    if asset and asset.suffix == ".docx":
-        raise HTTPException(409, "DOCX 翻译保留 Word 版式，请下载译文阅读。")
     version = db.get(TranslationVersion, version_id)
     if not version or version.asset_id != doc.asset_id or version.status != "done" or version.deleted_at is not None:
         raise HTTPException(404, "翻译版本不存在")
@@ -395,9 +409,6 @@ async def reader_page(request: Request, document_id: str, version_id: str,
 @router.get("/api/documents/{document_id}/read/{version_id}")
 async def reader_data(document_id: str, version_id: str, db: Session = Depends(get_db), user: User = Depends(current_user)):
     doc = require_document(db, user, document_id)
-    asset = db.get(Asset, doc.asset_id)
-    if asset and asset.suffix == ".docx":
-        raise HTTPException(409, "DOCX 不提供网页重排阅读数据，请下载译文。")
     version = db.get(TranslationVersion, version_id)
     if not version or version.asset_id != doc.asset_id or version.status != "done" or version.deleted_at is not None or not version.translated_ir_path:
         raise HTTPException(404, "阅读数据不存在")
@@ -471,9 +482,15 @@ async def source_document(document_id: str, db: Session = Depends(get_db), user:
     if not path or not path.is_file():
         raise HTTPException(404, "原文件已被物理清理")
     db.add(AuditEvent(actor_id=user.id, action="source_view", asset_id=doc.asset_id))
-    media = "application/vnd.openxmlformats-officedocument.wordprocessingml.document" if asset.suffix == ".docx" else "application/pdf"
+    media = {
+        ".pdf": "application/pdf",
+        ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        ".txt": "text/plain; charset=utf-8",
+        ".md": "text/markdown; charset=utf-8",
+        ".markdown": "text/markdown; charset=utf-8",
+    }.get(asset.suffix, "application/octet-stream")
     return FileResponse(path, media_type=media, filename=Path(doc.filename).name,
-                        content_disposition_type="attachment" if asset.suffix == ".docx" else "inline")
+                        content_disposition_type="inline" if asset.suffix == ".pdf" else "attachment")
 
 
 def _open_controlled_version_file(path_value: str, root: Path) -> tuple[int, int]:
@@ -540,19 +557,12 @@ def _resolve_version_download(
         raise HTTPException(404, "翻译版本不存在")
     if version.status != "done":
         raise HTTPException(409, "翻译尚未完成")
-    if asset.suffix == ".docx":
-        root = OUTPUT_DIR / "documents" / asset.id / version.id
-        descriptor, size = _open_controlled_version_file(version.output_path, root)
-        return descriptor, size, f"{Path(doc.filename).stem}_中文.docx", (
-            "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
-        )
-    if asset.suffix == ".pdf":
-        # Never accept another version's artifact merely because it is under
-        # the same asset.  Older non-versioned paths are intentionally rejected.
-        root = PARSE_DIR / asset.id / "versions" / version.id
-        descriptor, size = _open_controlled_version_file(version.pdf_path, root)
-        return descriptor, size, f"{Path(doc.filename).stem}_中文.pdf", "application/pdf"
-    raise HTTPException(409, "该文档类型暂不支持下载译文")
+    manifest_path, _ = _load_verified_manifest(version.package_manifest_path)
+    path = Path(version.output_path)
+    if not verify_zip_against_manifest(path, manifest_path).ok:
+        raise HTTPException(409, "结果包校验失败，请重新生成")
+    descriptor, size = _open_controlled_version_file(str(path), manifest_path.parent)
+    return descriptor, size, f"{Path(doc.filename).stem}_完整翻译结果包.zip", "application/zip"
 
 
 @router.get("/api/documents/{document_id}/translations/{version_id}/download")
@@ -587,11 +597,13 @@ async def reader_asset(document_id: str, version_id: str, name: str,
 @router.get("/api/documents/{document_id}/exports/{version_id}/pdf")
 async def download_pdf(document_id: str, version_id: str, db: Session = Depends(get_db), user: User = Depends(current_user)):
     doc = require_document(db, user, document_id)
-    asset = db.get(Asset, doc.asset_id)
-    if asset and asset.suffix == ".docx":
-        raise HTTPException(409, "DOCX 版本请下载 Word 译文。")
     version = db.get(TranslationVersion, version_id)
-    descriptor, size, filename, media = _resolve_version_download(doc, version, asset)
+    if not version or version.asset_id != doc.asset_id or version.status != "done" or version.deleted_at is not None:
+        raise HTTPException(404, "翻译版本不存在")
+    manifest_path, manifest = _load_verified_manifest(version.package_manifest_path)
+    path = _manifest_export_path(manifest_path, manifest, "layout_pdf")
+    descriptor, size = _open_controlled_version_file(str(path), manifest_path.parent)
+    filename, media = f"{Path(doc.filename).stem}_中文.pdf", "application/pdf"
     db.add(AuditEvent(actor_id=user.id, action="download_pdf", asset_id=doc.asset_id,
                       metadata_json={"version_id": version.id}))
     return _download_response(descriptor, size, filename, media)
@@ -697,9 +709,6 @@ def _download_name(filename: str, role: str, path: Path) -> str:
 async def create_export(document_id: str, body: dict, db: Session = Depends(get_db),
                         user: User = Depends(current_user)):
     doc = require_document(db, user, document_id)
-    asset = db.get(Asset, doc.asset_id)
-    if asset and asset.suffix == ".docx":
-        raise HTTPException(409, "DOCX 暂不支持 PDF 导出，请下载 Word 译文。")
     version = db.get(TranslationVersion, str(body.get("version_id") or ""))
     if not version or version.asset_id != doc.asset_id or version.status != "done":
         raise HTTPException(404, "翻译版本不存在")

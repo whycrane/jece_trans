@@ -132,20 +132,27 @@ def test_reader_pdf_and_offline_web_contain_full_translation(tmp_path):
     assert (tmp_path / "offline/offline_reader.css").is_file()
 
 
-def _package_input(tmp_path, injected=None):
+def _package_input(tmp_path, injected=None, source_suffix=".pdf"):
     artifacts = {
-        "source": tmp_path / "source.pdf",
+        "source": tmp_path / f"source{source_suffix}",
         "layout_pdf": tmp_path / "layout.pdf",
         "reader_pdf": tmp_path / "reader.pdf",
         "editable_docx": tmp_path / "translated.docx",
         "bilingual_web": tmp_path / "reader/index.html",
         "images": tmp_path / "images/image-map.json",
     }
-    for role in ("source", "layout_pdf", "reader_pdf"):
+    for role in ("layout_pdf", "reader_pdf"):
         pdf = fitz.open()
         pdf.new_page().insert_text((20, 40), role)
         pdf.save(artifacts[role])
         pdf.close()
+    if source_suffix == ".pdf":
+        pdf = fitz.open()
+        pdf.new_page().insert_text((20, 40), "source")
+        pdf.save(artifacts["source"])
+        pdf.close()
+    else:
+        artifacts["source"].write_text("Flow meter", encoding="utf-8")
     document = Document()
     document.add_paragraph("中文")
     document.save(artifacts["editable_docx"])
@@ -158,7 +165,7 @@ def _package_input(tmp_path, injected=None):
     artifacts["images"].parent.mkdir(parents=True, exist_ok=True)
     artifacts["images"].write_text('{"images":[]}', encoding="utf-8")
     return PackageInput(
-        source_name="source.pdf",
+        source_name=artifacts["source"].name,
         source_root=tmp_path,
         artifacts=artifacts,
         quality={"status": "pass", **(injected or {})},
@@ -176,6 +183,13 @@ def test_package_contains_required_artifacts_and_verified_hashes(tmp_path):
     }
     assert verify_manifest(result.manifest).ok is True
     assert result.zip_path.is_file()
+
+
+def test_package_accepts_utf8_text_as_source_artifact(tmp_path):
+    result = build_package(_package_input(tmp_path, source_suffix=".md"), tmp_path / "publish")
+
+    assert verify_manifest(result.manifest).ok is True
+    assert (result.root / "source/source.md").read_text(encoding="utf-8") == "Flow meter"
 
 
 def test_manifest_and_report_never_contain_credentials_or_internal_urls(tmp_path):
