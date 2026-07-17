@@ -650,3 +650,14 @@ body { letter-spacing: .002em; }
 @media (prefers-reduced-motion: reduce) {
   .reader-app .reader-top button:hover, .reader-app .reader-top a:hover, .reader-app .reader-image-tabs button:hover { transform: none; }
 }
+
+/* ---------- 边缘状态统一收口 ---------- */
+.msg.err, .engineering-error, .reader-fallback-alert, .protocol-warning { box-shadow: 0 12px 30px -26px rgba(180, 83, 9, .55); }
+.msg.err { padding: 10px 12px; border: 1px solid rgba(220, 38, 38, .22); border-radius: 11px; background: rgba(220, 38, 38, .07); }
+.reader-app #reader-flow > p, .reader-app #reader-outline:empty, #document-list > .empty { min-height: 94px; display: grid; place-items: center; color: var(--muted); }
+.reader-app #reader-flow > p { padding: 28px; border: 1px dashed var(--border-strong); border-radius: 13px; background: var(--surface-2); }
+.reader-app #reader-outline:empty { border: 1px dashed var(--border); border-radius: 10px; }
+.reader-app .reader-top strong { letter-spacing: -.01em; }
+.result-links a, .reader-downloads a { padding: 5px 8px; border-radius: 8px; color: var(--accent-ink); text-decoration: none; transition: background-color .18s ease, color .18s ease; }
+.result-links a:hover, .reader-downloads a:hover { background: var(--accent-soft); color: var(--ink); }
+@media (prefers-reduced-motion: reduce) { .result-links a, .reader-downloads a { transition: none; } }
