@@ -19,8 +19,9 @@ from sqlalchemy import update
 
 import config_store
 from config import ACCEPTANCE_DIR, CONTENT_DIR, DATA_DIR, OUTPUT_DIR, PARSE_DIR
-from core.engineering_context import DOMAIN_OVERRIDE_PROFILES
-from core.engineering_excel_translator import DefaultEngineeringServices, translate_engineering_excel
+from core.engineering_excel_translator import (
+    DefaultEngineeringExcelServices, DefaultEngineeringServices, translate_engineering_excel,
+)
 from core.glossary import load_glossary
 from core.document_export import (
     export_bilingual_web, export_editable_docx, export_fixed_layout_pdf,
@@ -678,20 +679,6 @@ def run_production_acceptance(task_id: str) -> None:
     asyncio.run(run_production_acceptance_async(task_id))
 
 
-class _OverrideEngineeringServices:
-    """Force only domain detection while retaining the standard service surface."""
-
-    def __init__(self, delegate: DefaultEngineeringServices, override: str) -> None:
-        self._delegate = delegate
-        self._profile = DOMAIN_OVERRIDE_PROFILES[override]
-
-    async def detect_domain(self, _samples):
-        return self._profile
-
-    def __getattr__(self, name):
-        return getattr(self._delegate, name)
-
-
 def _worker_data_path(value: object, root: Path) -> Path:
     if not isinstance(value, str) or not value:
         raise ValueError("工程 Excel 任务缺少受控输入路径")
@@ -762,24 +749,13 @@ def _report_summary(report: dict) -> dict:
     """Whitelisted result fields; source strings, prompts and credentials stay out."""
     integer_fields = (
         "total_text_cells", "translated_cells", "skipped_cells", "failed_cells",
-        "low_confidence_cell_count", "skipped_formula_cells", "protected_token_count",
+        "skipped_formula_cells", "protected_token_count",
         "preexisting_error_cells", "drawing_parts",
     )
     summary = {
         key: report[key]
         for key in integer_fields
         if type(report.get(key)) is int and report[key] >= 0
-    }
-    render = report.get("render_check") if isinstance(report.get("render_check"), dict) else {}
-    summary["render_check"] = {
-        key: render[key] for key in ("status", "pages", "reason")
-        if key in render and isinstance(render[key], (str, int, float, bool))
-    }
-    term_plan = report.get("term_plan") if isinstance(report.get("term_plan"), dict) else {}
-    summary["term_plan"] = {
-        key: term_plan[key]
-        for key in ("term_count", "active_term_count", "conflict_count")
-        if type(term_plan.get(key)) is int and term_plan[key] >= 0
     }
     return summary
 
@@ -806,7 +782,6 @@ async def run_engineering_excel_task_async(task_id: str) -> None:
     output_dir = OUTPUT_DIR / task_id
     output = output_dir / "translated.xlsx"
     report_path = output_dir / "quality-report.json"
-    render_dir = output_dir / "render-check"
 
     def progress(stage: str, done: int, total: int) -> None:
         update_task(task_id, status="running", stage=stage, done=done, total=total)
@@ -819,13 +794,8 @@ async def run_engineering_excel_task_async(task_id: str) -> None:
             if task and task.status == "running":
                 task.result = {**dict(task.result or {}), "config_fingerprint": config_fingerprint}
         source = _worker_data_path(seed.get("upload_path"), Path(DATA_DIR) / "uploads")
-        override = seed.get("domain_override")
-        if override is not None and override not in DOMAIN_OVERRIDE_PROFILES:
-            raise ValueError("工程 Excel 专业覆盖值无效")
         output_dir.mkdir(parents=True, exist_ok=True)
-        render_dir.mkdir(parents=True, exist_ok=True)
-        base_services = DefaultEngineeringServices(cfg=cfg_snapshot, session_factory=SessionLocal)
-        services = _OverrideEngineeringServices(base_services, override) if override else base_services
+        services = DefaultEngineeringExcelServices(cfg=cfg_snapshot)
         result = await translate_engineering_excel(
             source,
             output,
@@ -835,37 +805,16 @@ async def run_engineering_excel_task_async(task_id: str) -> None:
             cancelled=lambda: is_cancelled(task_id),
         )
         summary = _report_summary(result.report)
-        render_summary = summary.get("render_check", {})
-        render_summary_path = render_dir / "summary.json"
-        try:
-            render_summary_path.write_text(
-                json.dumps(render_summary, ensure_ascii=False, indent=2), encoding="utf-8"
-            )
-        except OSError:
-            # The quality report already carries the render result; failure to
-            # create this convenience copy must not invalidate committed output.
-            render_summary_path = None
-        domain = result.report.get("domain") if isinstance(result.report.get("domain"), dict) else {}
-        safe_domain = {
-            key: domain[key] for key in (
-                "industry", "disciplines", "document_type", "subdomains", "confidence",
-                "evidence_count", "prompt_profile",
-            ) if key in domain and isinstance(domain[key], (str, int, float, bool, list))
-        }
         final = {
             "original_filename": seed.get("original_filename", "workbook.xlsx"),
             "upload_path": seed.get("upload_path"),
             "output_path": output.resolve().relative_to(DATA_DIR.resolve()).as_posix(),
             "report_path": report_path.resolve().relative_to(DATA_DIR.resolve()).as_posix(),
             "expires_at": seed.get("expires_at"),
-            "domain_override": override,
             "client_upload_id": seed.get("client_upload_id"),
             "config_fingerprint": config_fingerprint,
-            "domain": safe_domain,
             "report_summary": summary,
         }
-        if render_summary_path is not None:
-            final["render_check_path"] = render_summary_path.resolve().relative_to(DATA_DIR.resolve()).as_posix()
         # A cancellation after the translator's publication commit must not hide a
         # valid deliverable.  The translator owns that exact commit boundary.
         update_task(
@@ -888,7 +837,6 @@ async def run_engineering_excel_task_async(task_id: str) -> None:
                 "original_filename": seed.get("original_filename", "workbook.xlsx"),
                 "upload_path": seed.get("upload_path"),
                 "expires_at": seed.get("expires_at"),
-                "domain_override": seed.get("domain_override"),
                 "client_upload_id": seed.get("client_upload_id"),
                 "config_fingerprint": locals().get("config_fingerprint"),
             },

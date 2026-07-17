@@ -40,7 +40,7 @@
   if (!root) return;
 
   const API = "/api/engineering-excel";
-  const STAGES = ["解析工作簿", "识别专业场景", "规划术语", "翻译", "一致性复核", "生成文件", "版式检查"];
+  const STAGES = ["解析工作簿", "翻译", "生成文件", "结构校验"];
   const STATES = new Set(["idle", "uploading", "queued", "running", "done", "error", "cancelled", "expired", "deleted"]);
   const ACTIVE_STATES = new Set(["queued", "running"]);
   const TERMINAL_STATES = new Set(["done", "error", "cancelled"]);
@@ -55,7 +55,6 @@
   const uploadIcon = drop.querySelector(".up-ic");
   const defaultDropText = dropText.textContent;
   const filename = document.getElementById("engineering-filename");
-  const override = document.getElementById("domain-override");
   const start = document.getElementById("engineering-start");
   const taskPanel = document.getElementById("engineering-task");
   const taskTitle = document.getElementById("engineering-task-title");
@@ -194,11 +193,6 @@
     });
   }
 
-  function selectedOverrideLabel(value) {
-    const option = Array.from(override.options).find(function (item) { return item.value === value; });
-    return option ? option.textContent : "手动指定专业";
-  }
-
   function present(value) {
     return value === 0 || (value !== null && value !== undefined && value !== "");
   }
@@ -210,22 +204,10 @@
   function renderSummary(result) {
     const data = result && typeof result === "object" ? result : {};
     const counts = data.report_summary && typeof data.report_summary === "object" ? data.report_summary : {};
-    const domain = data.domain && typeof data.domain === "object" ? data.domain : {};
-    const disciplines = Array.isArray(domain.disciplines)
-      ? domain.disciplines.filter(function (value) { return typeof value === "string"; }) : [];
-    let domainText = "—";
-    if (data.domain_override) {
-      domainText = "手动指定：" + selectedOverrideLabel(data.domain_override);
-    } else if (disciplines.length) {
-      domainText = "自动识别：" + disciplines.join("、");
-      if (present(domain.document_type)) domainText += " / " + domain.document_type;
-    }
-    document.getElementById("summary-domain").textContent = domainText;
     document.getElementById("summary-translated").textContent = summaryValue(counts, "translated_cells");
     document.getElementById("summary-formulas").textContent = summaryValue(counts, "skipped_formula_cells");
     document.getElementById("summary-skipped").textContent = summaryValue(counts, "skipped_cells");
     document.getElementById("summary-protected").textContent = summaryValue(counts, "protected_token_count");
-    document.getElementById("summary-low-confidence").textContent = summaryValue(counts, "low_confidence_cell_count");
     document.getElementById("summary-failed").textContent = summaryValue(counts, "failed_cells");
     let expiry = "—";
     if (present(data.expires_at)) {
@@ -235,12 +217,9 @@
     document.getElementById("summary-expiry").textContent = expiry;
     summary.hidden = false;
 
-    const low = Object.prototype.hasOwnProperty.call(counts, "low_confidence_cell_count")
-      ? Number(counts.low_confidence_cell_count) : null;
     const failed = Object.prototype.hasOwnProperty.call(counts, "failed_cells")
       ? Number(counts.failed_cells) : null;
     const messages = [];
-    if (low > 0) messages.push("有 " + low + " 个低置信项需要人工核对");
     if (failed > 0) messages.push("有 " + failed + " 个单元格翻译失败");
     warning.textContent = messages.length ? messages.join("；") + "。请下载质量报告查看详情。" : "";
     warning.hidden = messages.length === 0;
@@ -534,7 +513,6 @@
 
     const body = new FormData();
     body.append("file", file);
-    if (override.value) body.append("domain_override", override.value);
     let clientUploadId;
     try { clientUploadId = newClientUploadId(); }
     catch (_) {

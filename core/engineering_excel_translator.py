@@ -50,12 +50,9 @@ from core.term_memory import observe_terms as persist_term_observations
 
 STAGES = (
     "解析工作簿",
-    "识别专业场景",
-    "规划术语",
     "翻译",
-    "一致性复核",
     "生成文件",
-    "版式检查",
+    "结构校验",
 )
 ProgressCb = Callable[[str, int, int], None]
 CancelledCb = Callable[[], bool]
@@ -238,6 +235,17 @@ class DefaultEngineeringServices:
         with self._session_factory.begin() as db:
             rows = persist_term_observations(db, discipline, observations)
             return tuple(row.id for row in rows)
+
+
+class DefaultEngineeringExcelServices:
+    """Minimal engineering-Excel model boundary: one canonical translation role."""
+
+    def __init__(self, *, cfg: dict | None = None) -> None:
+        self.cfg = cfg
+
+    async def translate_batch(self, items: Mapping[str, str]) -> list[tuple[str, object]]:
+        cfg = self.cfg if self.cfg is not None else config_store.get()
+        return await llm.translate_engineering_batch(dict(items), cfg=cfg)
 
 
 def _bounded_context_text(value: Any) -> str:
@@ -1216,174 +1224,133 @@ async def async_render_smoke_check(
         }
 
 
+async def _simple_request_exact(
+    services: Any,
+    batch: list[ExcelTextItem],
+    protected: Mapping[str, ProtectedText],
+    cancelled: CancelledCb,
+) -> tuple[dict[str, str], str | None]:
+    payload = {_business_id(item): protected[item.id].text for item in batch}
+    _cancel(cancelled)
+    try:
+        response = await services.translate_batch(payload)
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        return {}, "模型请求失败"
+    values, duplicate = _normalise_response(response)
+    if duplicate or set(values) != set(payload) or any(not value for value in values.values()):
+        return {}, "模型返回的 ID 或空值校验失败"
+    if any(not validate_placeholders(protected[item.id], values[_business_id(item)]) for item in batch):
+        return {}, "工程占位符校验失败"
+    return values, None
+
+
+async def _simple_translate_items(
+    items: tuple[ExcelTextItem, ...], services: Any,
+    protected: Mapping[str, ProtectedText], progress: ProgressCb,
+    cancelled: CancelledCb, *, batch_size: int, retries: int,
+) -> tuple[dict[str, str], list[dict[str, str]], list[str]]:
+    translations = {item.id: item.text for item in items}
+    candidates = [item for item in items if _ENGLISH.search(protected[item.id].text)]
+    translated_ids: list[str] = []
+    failures: dict[str, str] = {}
+    _progress(progress, "翻译", 0, len(candidates))
+    for offset in range(0, len(candidates), min(_MAX_MODEL_BATCH, max(1, batch_size))):
+        batch = candidates[offset: offset + min(_MAX_MODEL_BATCH, max(1, batch_size))]
+        values, reason = await _simple_request_exact(services, batch, protected, cancelled)
+        if reason:
+            values = {}
+            for item in batch:
+                single_reason = reason
+                for _ in range(max(0, retries - 1)):
+                    single, single_reason = await _simple_request_exact(services, [item], protected, cancelled)
+                    if single_reason is None:
+                        values.update(single)
+                        break
+                if single_reason is not None:
+                    failures[_business_id(item)] = single_reason
+        for item in batch:
+            value = values.get(_business_id(item))
+            if value is None:
+                continue
+            try:
+                translations[item.id] = restore_engineering_text(value, protected[item.id].tokens)
+                translated_ids.append(item.id)
+            except ValueError:
+                failures[_business_id(item)] = "工程占位符恢复失败"
+        _progress(progress, "翻译", min(offset + len(batch), len(candidates)), len(candidates))
+    return translations, [
+        {"id": item_id, "reason": reason} for item_id, reason in failures.items()
+    ][: _MAX_REPORT_IDS], translated_ids
+
+
 async def translate_engineering_excel(
-    source: str | os.PathLike[str],
-    output: str | os.PathLike[str],
-    *,
-    services: EngineeringServices | None = None,
-    progress: ProgressCb | None = None,
-    cancelled: CancelledCb | None = None,
-    report_path: str | os.PathLike[str] | None = None,
-    batch_size: int | None = None,
-    max_retries: int | None = None,
-    soffice: str = "soffice",
+    source: str | os.PathLike[str], output: str | os.PathLike[str], *,
+    services: Any | None = None, progress: ProgressCb | None = None,
+    cancelled: CancelledCb | None = None, report_path: str | os.PathLike[str] | None = None,
+    batch_size: int | None = None, max_retries: int | None = None,
 ) -> EngineeringExcelResult:
-    """Translate ordinary XLSX text constants while preserving package structure."""
-    source_path = Path(source)
-    output_path = Path(output)
+    """Translate protected cell text through only the canonical translation model."""
+    source_path, output_path = Path(source), Path(output)
     report_file = Path(report_path) if report_path else output_path.with_name("quality-report.json")
-    if source_path.resolve() == output_path.resolve():
-        raise ValueError("工程 Excel 输出路径不能覆盖源文件")
-    if report_file.resolve() in {source_path.resolve(), output_path.resolve()}:
-        raise ValueError("质量报告路径必须与源文件和输出文件不同")
-    services = services or DefaultEngineeringServices()
+    if source_path.resolve() == output_path.resolve() or report_file.resolve() in {source_path.resolve(), output_path.resolve()}:
+        raise ValueError("工程 Excel 输出、报告和源文件必须使用不同路径")
+    services = services or DefaultEngineeringExcelServices()
     progress = progress or (lambda _stage, _done, _total: None)
     cancelled = cancelled or (lambda: False)
     retries = max(1, max_retries if max_retries is not None else settings.max_retries)
-    batch_size = max(1, batch_size if batch_size is not None else settings.excel_batch_size)
-
+    size = max(1, batch_size if batch_size is not None else settings.excel_batch_size)
     _cancel(cancelled)
-    _progress(progress, STAGES[0], 0, 1)
+    _progress(progress, "解析工作簿", 0, 1)
     scan = scan_workbook(source_path)
-    before = scan.snapshot
-    items = scan.items
-    _progress(progress, STAGES[0], 1, 1)
-
-    _cancel(cancelled)
-    _progress(progress, STAGES[1], 0, 1)
-    profile = await services.detect_domain(_domain_samples(source_path, items))
-    if not isinstance(profile, DomainProfile):
-        raise ValueError("专业场景识别服务必须返回 DomainProfile")
-    _progress(progress, STAGES[1], 1, 1)
-
-    _cancel(cancelled)
-    _progress(progress, STAGES[2], 0, 1)
-    texts = tuple(dict.fromkeys(item.text for item in items))
-    protected_texts = {item.id: protect_engineering_text(item.text) for item in items}
-    locked = _matched_locked_terms(dict(services.locked_terms()), items, protected_texts)
-    memory_result = services.memory_terms(profile, texts)
-    if inspect.isawaitable(memory_result):
-        memory_result = await memory_result
-    memories = tuple(memory_result)
-    plan = await services.plan_terms(texts, profile, locked, memories)
-    if not isinstance(plan, TaskTermPlan):
-        raise ValueError("术语规划服务必须返回 TaskTermPlan")
-    active_terms = select_matching_engineering_terms(
-        plan, (protected.text for protected in protected_texts.values())
+    before, items = scan.snapshot, scan.items
+    _progress(progress, "解析工作簿", 1, 1)
+    protected = {item.id: protect_engineering_text(item.text) for item in items}
+    translations, failures, translated_ids = await _simple_translate_items(
+        items, services, protected, progress, cancelled, batch_size=size, retries=retries,
     )
-    matcher = _TermMatcher(active_terms)
-    hit_index = matcher.index(items, protected_texts)
-    _progress(progress, STAGES[2], 1, 1)
-
+    translated_set = set(translated_ids)
+    residual = [
+        _business_id(item) for item in items if item.id in translated_set
+        and _ENGLISH.search(protect_engineering_text(translations[item.id]).text)
+    ][: _MAX_REPORT_IDS]
     _cancel(cancelled)
-    translations, failures, failed_count, translated_ids = await _translate_items(
-        items, services, profile, plan, hit_index, protected_texts, progress, cancelled,
-        batch_size=batch_size, retries=retries,
-    )
-
-    _cancel(cancelled)
-    _progress(progress, STAGES[4], 0, 1)
-    residual, term_issues, low_confidence, low_confidence_count = _quality_findings(
-        items, translations, translated_ids, plan, hit_index
-    )
-    _progress(progress, STAGES[4], 1, 1)
-
-    _cancel(cancelled)
-    _progress(progress, STAGES[5], 0, 1)
+    _progress(progress, "生成文件", 0, 1)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     report_file.parent.mkdir(parents=True, exist_ok=True)
-    staging_path: Path | None = None
-    staging_report: Path | None = None
-    report_backup: Path | None = None
+    staging_path = staging_report = report_backup = None
     try:
-        with tempfile.NamedTemporaryFile(
-            prefix=f".{output_path.name}.", suffix=".xlsx", dir=output_path.parent, delete=False
-        ) as handle:
+        with tempfile.NamedTemporaryFile(prefix=f".{output_path.name}.", suffix=".xlsx", dir=output_path.parent, delete=False) as handle:
             staging_path = Path(handle.name)
-        with tempfile.NamedTemporaryFile(
-            prefix=f".{report_file.name}.", suffix=".json", dir=report_file.parent, delete=False
-        ) as handle:
+        with tempfile.NamedTemporaryFile(prefix=f".{report_file.name}.", suffix=".json", dir=report_file.parent, delete=False) as handle:
             staging_report = Path(handle.name)
         patch_workbook(source_path, staging_path, translations)
+        _progress(progress, "生成文件", 1, 1)
         _cancel(cancelled)
-        after = workbook_snapshot(staging_path)
-        structural_changes = _snapshot_changes(before, after)
-        if structural_changes:
-            raise ValueError("工程工作簿结构校验失败：" + ", ".join(structural_changes))
-        _cancel(cancelled)
-        _progress(progress, STAGES[5], 1, 1)
-
-        _cancel(cancelled)
-        _progress(progress, STAGES[6], 0, 1)
-        render = await async_render_smoke_check(
-            staging_path, soffice=soffice, cancelled=cancelled
-        )
-        _cancel(cancelled)
-        _progress(progress, STAGES[6], 1, 1)
-
-        memory_enabled = bool(getattr(services, "memory_enabled", True))
-        memory_write_enabled = bool(getattr(services, "memory_write_enabled", memory_enabled))
-        observations = (
-            _memory_observations(items, translations, translated_ids, plan, hit_index)
-            if memory_write_enabled else []
-        )
-        _cancel(cancelled)
-        if not memory_enabled:
-            memory_status = "disabled"
-        elif not memory_write_enabled:
-            memory_status = "readonly"
-        elif observations:
-            memory_status = "pending"
-        else:
-            memory_status = "skipped"
-
-        translated_set = set(translated_ids)
-        cell_statistics = _cell_statistics(len(items), len(translated_set), failed_count)
-        protected_count = sum(len(protect_engineering_text(item.text).tokens) for item in items)
-        preexisting_errors = sum(1 for value in before.nontext_values if value[2] == "e")
+        _progress(progress, "结构校验", 0, 1)
+        changes = _snapshot_changes(before, workbook_snapshot(staging_path))
+        if changes:
+            raise ValueError("工程工作簿结构校验失败：" + ", ".join(changes))
+        failed_count = len(failures)
         report: dict[str, Any] = {
-            "domain": _report_domain(profile, items),
-            "term_plan": {
-                "term_count": min(len(plan.terms), _MAX_TASK_TERMS),
-                "active_term_count": len(active_terms),
-                "dropped_term_count": max(0, len(plan.terms) - len(active_terms)),
-                "conflict_count": len(plan.conflicts),
-            },
-            **cell_statistics,
+            **_cell_statistics(len(items), len(translated_set), failed_count),
             "failures": failures,
-            "low_confidence_cells": low_confidence,
-            "low_confidence_cell_count": low_confidence_count,
+            "english_residual_cells": residual,
             "skipped_formula_cells": len(before.formulas),
-            "protected_token_count": protected_count,
-            "preexisting_error_cells": preexisting_errors,
+            "protected_token_count": sum(len(value.tokens) for value in protected.values()),
+            "preexisting_error_cells": sum(1 for value in before.nontext_values if value[2] == "e"),
             "drawing_parts": len(before.drawing_parts),
             "drawing_text_warning": bool(before.drawing_parts),
             "formula_changes": 0,
             "structural_changes": [],
-            "term_issues": term_issues,
-            "english_residual_cells": residual,
-            "term_memory": {"status": memory_status, "observed": len(observations)},
-            "render_check": render,
         }
         _atomic_json(staging_report, report)
         report_backup, report_existed = _prepare_report_backup(report_file)
         _cancel(cancelled)
-        # Explicit commit point: no await, model call, render, callback, or report
-        # construction follows this check. Output replacement is the final marker.
-        _publish_artifacts(
-            staging_report, report_file, staging_path, output_path,
-            report_backup, report_existed,
-        )
-        staging_report = None
-        staging_path = None
-        # The output replacement above is the commit point. From here onward a
-        # cancellation request cannot turn a successfully delivered task into a
-        # failure. Term memory is strictly best-effort and only sees committed work.
-        if observations and memory_write_enabled:
-            report["term_memory"]["status"] = await _observe_after_commit(
-                services, profile.disciplines[0], observations
-            )
-            report = _finalize_report_after_commit(report_file, report)
+        _publish_artifacts(staging_report, report_file, staging_path, output_path, report_backup, report_existed)
+        staging_report = staging_path = None
+        _progress(progress, "结构校验", 1, 1)
         return EngineeringExcelResult(output_path, report_file, report)
     finally:
         _best_effort_unlink(staging_path)
@@ -1393,6 +1360,7 @@ async def translate_engineering_excel(
 
 __all__ = [
     "DefaultEngineeringServices",
+    "DefaultEngineeringExcelServices",
     "EngineeringExcelResult",
     "EngineeringServices",
     "STAGES",

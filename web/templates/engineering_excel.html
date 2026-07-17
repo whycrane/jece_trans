@@ -16,9 +16,8 @@
     <div class="engineering-intro">
       <div>
         <h2 id="engineering-upload-title">上传英文工程工作簿</h2>
-        <p><strong>自动识别专业场景</strong>并规划本次任务术语，不需要上传术语表，也不需要预先选择专业。</p>
+        <p>系统逐单元格保留稳定 ID 与工程占位符，调用院内多模态翻译模型后原位回写；不修改您上传的原文件。</p>
       </div>
-      <span class="scene-pill" id="scene-pill">自动识别</span>
     </div>
 
     <label class="drop engineering-drop" id="engineering-drop" role="button" tabindex="0">
@@ -28,18 +27,6 @@
       <input id="engineering-file" type="file" accept=".xlsx" />
     </label>
     <div class="fname" id="engineering-filename" aria-live="polite"></div>
-
-    <details class="engineering-advanced">
-      <summary>识别有误？高级设置</summary>
-      <label for="domain-override">手动指定专业（可选）</label>
-      <select id="domain-override">
-        <option value="">保持自动识别（推荐）</option>
-        {% for choice in domain_override_choices %}
-        <option value="{{ choice.value }}">{{ choice.label }}</option>
-        {% endfor %}
-      </select>
-      <p>仅在您明确知道自动识别不适合时使用；此设置只影响本次任务。</p>
-    </details>
 
     <button type="button" class="btn" id="engineering-start" disabled>开始翻译</button>
   </section>
@@ -62,12 +49,9 @@
       </div>
       <ol class="engineering-stages" aria-label="翻译处理阶段">
         <li data-stage="解析工作簿">解析工作簿</li>
-        <li data-stage="识别专业场景">识别专业场景</li>
-        <li data-stage="规划术语">规划术语</li>
         <li data-stage="翻译">翻译</li>
-        <li data-stage="一致性复核">一致性复核</li>
         <li data-stage="生成文件">生成文件</li>
-        <li data-stage="版式检查">版式检查</li>
+        <li data-stage="结构校验">结构校验</li>
       </ol>
     </div>
 
@@ -75,12 +59,10 @@
     <div class="engineering-warning" id="engineering-warning" hidden role="status"></div>
 
     <dl class="engineering-summary" id="engineering-summary" hidden>
-      <div><dt>专业场景</dt><dd id="summary-domain">—</dd></div>
       <div><dt>已翻译单元格</dt><dd id="summary-translated">—</dd></div>
       <div><dt>公式跳过</dt><dd id="summary-formulas">—</dd></div>
       <div><dt>非译文本跳过</dt><dd id="summary-skipped">—</dd></div>
       <div><dt>保护项</dt><dd id="summary-protected">—</dd></div>
-      <div><dt>低置信项</dt><dd id="summary-low-confidence">—</dd></div>
       <div><dt>失败项</dt><dd id="summary-failed">—</dd></div>
       <div><dt>结果清理时间</dt><dd id="summary-expiry">—</dd></div>
     </dl>

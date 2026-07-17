@@ -20,7 +20,6 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from auth import current_admin, current_user
 from config import DATA_DIR, OUTPUT_DIR, TRASH_DIR, UPLOAD_DIR, settings
-from core.engineering_context import DOMAIN_OVERRIDE_PROFILES
 from core.ooxml_excel import scan_workbook
 from database import SessionLocal, get_db
 from models import AuditEvent, TaskRecord, User, new_id, utcnow
@@ -34,14 +33,6 @@ _HIDDEN = {"deleted", "expired"}
 _CHUNK = 1024 * 1024
 _ACTIVE_TOMBSTONES: set[str] = set()
 _ACTIVE_TOMBSTONES_LOCK = threading.Lock()
-
-
-def _domain_override_choices() -> tuple[dict[str, str], ...]:
-    """Build the optional UI choices from the domain layer's canonical enum."""
-    return tuple({
-        "value": value,
-        "label": profile.disciplines[0] if profile.disciplines else profile.prompt_profile,
-    } for value, profile in DOMAIN_OVERRIDE_PROFILES.items())
 
 
 def _retention_label(hours: int) -> str:
@@ -59,7 +50,6 @@ async def engineering_excel_page(request: Request, user: User = Depends(current_
         {
             "active": "engineering_excel",
             "user": user,
-            "domain_override_choices": _domain_override_choices(),
             "retention_label": _retention_label(settings.clean_retention_hours),
         },
     )
@@ -159,7 +149,6 @@ async def _stream_upload(upload: UploadFile, destination: Path) -> int:
 async def upload_engineering_excel(
     background: BackgroundTasks,
     file: UploadFile = File(...),
-    domain_override: str | None = Form(None),
     client_upload_id: str | None = Form(None),
     db: Session = Depends(get_db),
     user: User = Depends(current_user),
@@ -167,9 +156,6 @@ async def upload_engineering_excel(
     filename = _safe_filename(file.filename)
     if Path(filename).suffix.lower() != ".xlsx":
         raise HTTPException(400, "请上传 .xlsx 文件")
-    override = (domain_override or "").strip()
-    if override and override not in DOMAIN_OVERRIDE_PROFILES:
-        raise HTTPException(400, "专业覆盖值无效")
     if client_upload_id is not None and re.fullmatch(r"[0-9a-f]{32}", client_upload_id) is None:
         raise HTTPException(400, "上传标识无效")
 
@@ -186,7 +172,6 @@ async def upload_engineering_excel(
         "original_filename": filename,
         "upload_path": _relative(upload_path),
         "expires_at": expires_at.isoformat(),
-        "domain_override": override or None,
         "client_upload_id": client_upload_id,
     })
     db.add(AuditEvent(
@@ -194,12 +179,6 @@ async def upload_engineering_excel(
         action="engineering_excel_upload",
         metadata_json={"task_id": task.id, "filename": filename, "size_bytes": size},
     ))
-    if override:
-        db.add(AuditEvent(
-            actor_id=user.id,
-            action="engineering_domain_override",
-            metadata_json={"task_id": task.id, "domain_override": override},
-        ))
     # A separate worker can consume immediately, so the record must be durable first.
     try:
         db.commit()
@@ -215,7 +194,6 @@ async def upload_engineering_excel(
         set_task_result(db, task, {
             "original_filename": filename,
             "expires_at": expires_at.isoformat(),
-            "domain_override": override or None,
             "client_upload_id": client_upload_id,
         })
         db.add(AuditEvent(
@@ -386,7 +364,7 @@ def _stage_task_files(task: TaskRecord, operation_id: str) -> tuple[_Tombstone, 
     output_root = _task_output_root(task.id)
     if output_root.is_symlink():
         mismatches.append("output_root")
-    for key in ("output_path", "report_path", "render_check_path"):
+    for key in ("output_path", "report_path"):
         stored = _stored_path(result.get(key))
         if stored is None:
             continue
@@ -479,14 +457,14 @@ def _commit_task_removal(
                 persisted_result = dict(persisted.result or {}) if persisted else {}
                 paths_cleared = not any(
                     persisted_result.get(key)
-                    for key in ("upload_path", "output_path", "report_path", "render_check_path")
+                    for key in ("upload_path", "output_path", "report_path")
                 )
                 if persisted and persisted.status in _HIDDEN and paths_cleared:
                     state = "committed"
                 elif (
                     persisted and persisted.status == original_status
                     and all(persisted_result.get(key) == original_result.get(key) for key in (
-                        "upload_path", "output_path", "report_path", "render_check_path"
+                        "upload_path", "output_path", "report_path"
                     ))
                 ):
                     state = "not_committed"
@@ -523,7 +501,7 @@ def _commit_task_removal(
 
 def _cleared_result(task: TaskRecord) -> dict:
     result = dict(task.result or {})
-    for key in ("upload_path", "output_path", "report_path", "render_check_path"):
+    for key in ("upload_path", "output_path", "report_path"):
         result.pop(key, None)
     return result
 
