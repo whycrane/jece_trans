@@ -10,14 +10,13 @@
 ## 企业文档链路
 
 ```text
-PDF快速预检 ─┬─ MinerU medium：版面与阅读顺序主线（并行）
-             └─ Unlimited-OCR：整页/多页文字证据主线（并行）
-                       ↓ 证据融合与英文中间稿锁定
-疑难区域 ──→ MinerU high / PaddleOCR-VL 定点增强 / Qwen视觉裁决
-锁定英文IR ─→ Qwen专业翻译 ─→ 确定性质量门禁 ─→ 完整结果包
+PDF ──→ MinerU 结构解析 ──→ 多模态模型翻译 ──→ Word/PDF/双语网页/ZIP
+             └─失败或缺字页──→ 同一多模态模型按页读图兜底
+DOCX/TXT/MD ──→ 本地结构读取 ──→ 多模态模型翻译 ──→ 同一结果包
+Excel ────────→ 稳定单元格 ID 批量翻译 ───────────→ 中文 Excel
 ```
 
-MinerU 与 Unlimited-OCR 不是二选一：两条主线并发运行并相互校验。高置信一致内容直接锁定；PaddleOCR-VL 和 Qwen 只处理表格、图表、工程图或冲突区域。任何服务失败都会明确显示“调用失败 → 使用兜底解析”，不会静默切换。模型角色均可在 `/admin` 独立配置，不写死部署地址。
+生产流程只依赖两类院内服务：MinerU 和一个同时支持文本、图片输入的多模态翻译模型。MinerU 失败或页面缺字时由该模型按页读图；不会再调用 Unlimited-OCR、PaddleOCR-VL 或独立复核模型。
 
 ## 部署
 
@@ -66,13 +65,9 @@ uvicorn app:app --port 8000
 管理后台分别维护 `base_url/api_key/model/timeout/concurrency/enabled`：
 
 - `mineru_api`：MinerU REST 解析服务（地址不带 `/v1`）
-- `mineru_vlm`：MinerU Hybrid 使用的 GPUStack 模型
-- `paddle_ocr_vl`：PaddleOCR-VL 官方完整产线接口（不是底层 `/v1`）
-- `unlimited_ocr`：Unlimited-OCR 的 vLLM/SGLang 官方请求配方
-- `translation_model`：英译中模型
-- `vision_review_model`、`text_review_model`：可选复核模型
+- `translation_model`：多模态英译中模型，同时承担文本翻译和页面读图
 
-每个角色都有独立能力测试，不只检查 `/models`：MinerU 测健康与真实 PDF 解析，PaddleOCR-VL 测版面产线，Unlimited-OCR 测单页与多页，Qwen 分别测试翻译与视觉能力。
+后台仅测试两类能力：MinerU 健康/真实 PDF 解析，以及多模态模型的文本翻译/视觉读图。
 
 ### 上线顺序
 
