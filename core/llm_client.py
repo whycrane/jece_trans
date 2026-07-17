@@ -242,9 +242,13 @@ class LLMClient:
             return "Pump station inlet\nFlow control valve\nPressure gauge"
         from core.model_profiles import resolve_profile
         _, profile = resolve_profile("translation_model", cfg)
-        model = (profile.get("model") or "").strip()
-        if not model:
+        if not (
+            profile.get("enabled")
+            and str(profile.get("base_url") or "").strip()
+            and str(profile.get("model") or "").strip()
+        ):
             return ""
+        model = str(profile["model"]).strip()
         b64 = base64.b64encode(image_bytes).decode()
         messages = [{"role": "user", "content": [
             {"type": "text", "text": (
@@ -265,9 +269,13 @@ class LLMClient:
             return [["Tag", "Description", "Value"], ["FT-101", "Flow transmitter", "12 m3/h"]]
         from core.model_profiles import resolve_profile
         _, profile = resolve_profile("translation_model", cfg)
-        model = (profile.get("model") or "").strip()
-        if not model:
+        if not (
+            profile.get("enabled")
+            and str(profile.get("base_url") or "").strip()
+            and str(profile.get("model") or "").strip()
+        ):
             return []
+        model = str(profile["model"]).strip()
         b64 = base64.b64encode(image_bytes).decode()
         messages = [{"role": "user", "content": [
             {"type": "text", "text": (

@@ -10,6 +10,9 @@ from app import app
 from auth import current_user
 from core.model_profiles import get_profile, public_profiles, resolve_profile
 from core.service_capability_tests import CapabilityResult
+from core.versioned_translation import model_fingerprint
+from worker import _parse_fingerprint
+from config import LLM_DEFAULTS
 from database import get_db
 from models import User
 from document_api import workflow_for_request
@@ -371,8 +374,7 @@ def test_legacy_workflow_activation_is_disabled(tmp_path, monkeypatch, db_sessio
     finally:
         app.dependency_overrides.clear()
 
-    assert response.status_code == 409
-    assert response.json()["detail"] == "四模型工作流已停用"
+    assert response.status_code == 404
 
 
 def test_legacy_production_acceptance_is_disabled(
@@ -389,146 +391,33 @@ def test_legacy_production_acceptance_is_disabled(
     app.dependency_overrides[get_db] = lambda: db_session
     app.dependency_overrides[current_user] = lambda: admin
     try:
-        response = TestClient(app).post("/api/admin/production-acceptance")
+        client = TestClient(app)
+        response = client.post("/api/admin/production-acceptance")
+        rollback = client.post("/api/admin/component-rollback", json={})
     finally:
         app.dependency_overrides.clear()
 
-    assert response.status_code == 410
-    assert response.json()["detail"] == "四模型生产自动验收已停用"
+    assert response.status_code == 404
+    assert rollback.status_code == 404
 
 
-def test_connected_services_allow_admin_without_acceptance(tmp_path, monkeypatch):
+def test_retired_workflow_cannot_activate_and_does_not_affect_fingerprints(tmp_path, monkeypatch):
     _use_store(tmp_path, monkeypatch)
-    _connect_required_services()
-
-    activated = config_store.set_workflow_mode("admin")
-
-    assert activated["four_model_workflow"]["mode"] == "admin"
-    assert activated["production_acceptance"]["status"] == "unverified"
-
-
-def test_connected_services_do_not_allow_canary_without_acceptance(
-    tmp_path, monkeypatch,
-):
-    _use_store(tmp_path, monkeypatch)
-    _connect_required_services()
-
-    with pytest.raises(ValueError, match="自动验收"):
-        config_store.set_workflow_mode("canary")
-
-
-def test_failed_acceptance_keeps_ready_admin_but_disables_canary(
-    tmp_path, monkeypatch,
-):
-    _use_store(tmp_path, monkeypatch)
-    _connect_required_services()
-    config_store.set_workflow_mode("admin")
-    for status in ("running", "failed"):
-        config_store.record_acceptance({
-            "status": status,
-            "fingerprint": "",
-            "tested_at": "",
-            "checks": {},
-            "metrics": {},
-            "baseline": {},
-            "fallbacks": [],
-            "error": "",
-        })
-        assert config_store.get()["four_model_workflow"]["mode"] == "admin"
-
     cfg = config_store.get()
-    config_store.record_acceptance({
-        "status": "passed",
-        "fingerprint": config_store.workflow_fingerprint(cfg),
-        "tested_at": "2026-07-17T00:00:00+00:00",
-        "checks": {},
-        "metrics": {},
-        "baseline": {},
-        "fallbacks": [],
-        "error": "",
-    })
-    config_store.set_workflow_mode("canary")
-    config_store.record_acceptance({
-        "status": "running",
-        "fingerprint": "",
-        "tested_at": "",
-        "checks": {},
-        "metrics": {},
-        "baseline": {},
-        "fallbacks": [],
-        "error": "",
-    })
-
-    assert config_store.get()["four_model_workflow"]["mode"] == "off"
-
-
-def test_failed_required_service_test_disables_admin(tmp_path, monkeypatch):
-    _use_store(tmp_path, monkeypatch)
-    _connect_required_services()
-    config_store.set_workflow_mode("admin")
-    cfg = config_store.get()
-    profile = get_profile("translation_model", cfg)
-
-    config_store.record_service_test(
-        "translation_model", "translation", profile, {
-            "status": "failed",
-            "latency_ms": 2,
-            "tested_at": "2026-07-17T00:01:00+00:00",
-            "error": "connection failed",
-        },
-    )
-
-    assert config_store.get()["four_model_workflow"]["mode"] == "off"
-
-
-def test_profile_change_disables_admin_and_invalidates_service_result(
-    tmp_path, monkeypatch,
-):
-    _use_store(tmp_path, monkeypatch)
-    _connect_required_services()
-    config_store.set_workflow_mode("admin")
-    cfg = config_store.get()
-    profiles = cfg["model_profiles"]
-    profiles["translation_model"]["model"] = "changed-translation-model"
-
-    saved = config_store.save({"model_profiles": profiles})
-
-    assert saved["four_model_workflow"]["mode"] == "off"
-    assert config_store.service_test_view(
-        "translation_model", get_profile("translation_model", saved),
-    )["status"] == "unverified"
-
-
-def test_changed_profile_invalidates_previous_acceptance(tmp_path, monkeypatch):
-    path = _use_store(tmp_path, monkeypatch)
-    cfg = config_store.get()
-    fingerprint = config_store.workflow_fingerprint(cfg)
-    cfg["production_acceptance"] = {
-        "status": "passed", "fingerprint": fingerprint,
-        "tested_at": "2026-07-15T00:00:00+00:00",
-        "checks": {}, "metrics": {}, "baseline": {}, "error": "",
+    historical = {
+        **cfg,
+        "four_model_workflow": {"mode": "on", "render_dpi": 600, "restricted_recovery": True},
+        "production_acceptance": {"status": "passed", "fingerprint": "historical"},
     }
-    path.write_text(json.dumps(cfg), encoding="utf-8")
-    monkeypatch.setattr(config_store, "_cache", None)
-    changed = config_store.get()
-    changed["model_profiles"]["translation_model"]["model"] = "multimodal-v2"
 
-    assert config_store.acceptance_view(changed)["status"] == "stale"
-
-
-def test_passing_current_fingerprint_allows_canary_mode(tmp_path, monkeypatch):
-    _use_store(tmp_path, monkeypatch)
-    cfg = config_store.get()
-    cfg["production_acceptance"] = {
-        "status": "passed", "fingerprint": config_store.workflow_fingerprint(cfg),
-        "tested_at": "2026-07-15T00:00:00+00:00", "checks": {},
-        "metrics": {}, "baseline": {}, "fallbacks": [], "error": "",
-    }
-    config_store.record_acceptance(cfg["production_acceptance"])
-
-    activated = config_store.set_workflow_mode("canary")
-
-    assert activated["four_model_workflow"]["mode"] == "canary"
+    with pytest.raises(ValueError, match="已停用"):
+        config_store.set_workflow_mode("admin")
+    assert config_store.workflow_fingerprint(historical) == config_store.workflow_fingerprint(cfg)
+    assert model_fingerprint(historical) == model_fingerprint(cfg)
+    assert _parse_fingerprint(historical) == _parse_fingerprint(cfg)
+    assert "four_model_workflow" not in LLM_DEFAULTS
+    assert "production_acceptance" not in LLM_DEFAULTS
+    assert "four_model_workflow" not in config_store._ALLOWED
 
 
 def test_legacy_four_model_workflow_never_routes_requests():
@@ -545,49 +434,14 @@ def test_legacy_four_model_workflow_never_routes_requests():
     assert workflow_for_request(cfg, "u2", "pdf") == "unavailable"
 
 
-def test_admin_resolve_ignores_hidden_legacy_workflow_fields(tmp_path, monkeypatch):
-    _use_store(tmp_path, monkeypatch)
-
-    resolved = app_module._resolve({"four_model_workflow": {
-        "mode": "on", "canary_user_ids": ["zhangsan"],
-        "mineru_effort": "high", "restricted_recovery": True,
-        "component_history": [{"version_id": "forged", "acceptance_status": "passed"}],
-    }})
-
-    workflow = resolved["four_model_workflow"]
-    assert workflow["mode"] == "off"
-    assert workflow["canary_user_ids"] == []
-    assert workflow["mineru_effort"] == "medium"
-    assert workflow["restricted_recovery"] is False
-    assert workflow["component_history"] == []
-
-
-def test_last_passing_component_version_prefers_newest_pass():
-    history = [
-        {"version_id": "v1", "acceptance_status": "passed"},
-        {"version_id": "v2", "acceptance_status": "failed"},
-        {"version_id": "v3", "acceptance_status": "passed"},
-    ]
-
-    assert config_store.last_passing_version(history)["version_id"] == "v3"
-
-
-def test_component_rollback_disables_traffic_and_requires_acceptance(tmp_path, monkeypatch):
-    _use_store(tmp_path, monkeypatch)
-    cfg = config_store.get()
-    fingerprint = config_store.workflow_fingerprint(cfg)
-    config_store.record_acceptance({
-        "status": "passed", "fingerprint": fingerprint,
-        "tested_at": "2026-07-15T00:00:00+00:00", "checks": {},
-        "metrics": {}, "baseline": {}, "fallbacks": [], "error": "",
+def test_runtime_resolution_drops_persisted_retired_workflow_fields(tmp_path, monkeypatch):
+    path = _use_store(tmp_path, monkeypatch, {
+        "four_model_workflow": {"mode": "on", "canary_user_ids": ["zhangsan"]},
+        "production_acceptance": {"status": "passed"},
     })
-    version_id = config_store.get()["four_model_workflow"]["active_component_version"]
-    config_store.set_workflow_mode("on")
 
-    rolled_back = config_store.rollback_component(version_id)
+    resolved = app_module._resolve({"four_model_workflow": {"mode": "on"}})
 
-    assert rolled_back["four_model_workflow"]["mode"] == "off"
-    assert rolled_back["production_acceptance"]["status"] == "stale"
-    assert rolled_back["four_model_workflow"]["cache_invalidation"] == [
-        "parse", "locked_english", "translation", "export",
-    ]
+    assert "four_model_workflow" not in resolved
+    assert "production_acceptance" not in resolved
+    assert "four_model_workflow" in json.loads(path.read_text(encoding="utf-8"))

@@ -888,7 +888,7 @@ def run_engineering_excel_task(task_id: str) -> None:
 
 
 def _parse_fingerprint(cfg: dict) -> str:
-    roles = ("mineru_api", "mineru_vlm", "paddle_ocr_vl", "unlimited_ocr", "vision_review_model")
+    roles = ("mineru_api", "translation_model")
     profiles = cfg.get("model_profiles") or {}
     allowed = {"enabled", "model", "base_url", "backend", "engine", "service_kind", "timeout", "concurrency"}
     safe = {
@@ -900,17 +900,6 @@ def _parse_fingerprint(cfg: dict) -> str:
         }
         for role in roles
     }
-    workflow = cfg.get("four_model_workflow") or {}
-    safe["workflow"] = {
-        key: workflow[key]
-        for key in (
-            "mineru_effort", "unlimited_char_budget", "unlimited_max_pages",
-            "render_dpi", "paddle_enhancement", "qwen_adjudication",
-            "restricted_recovery", "active_component_version",
-        )
-        if key in workflow
-    }
-    safe["pipeline_version"] = FOUR_MODEL_PIPELINE_VERSION
     return hashlib.sha256(json.dumps(safe, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
 
 

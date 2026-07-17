@@ -7,7 +7,7 @@ import app as app_module
 from app import app
 from auth import current_user
 from core.model_profiles import get_profile, public_profiles, resolve_profile, role_limit
-from core.llm_client import _translation_cfg
+from core.llm_client import LLMClient, _translation_cfg
 from database import get_db
 from models import User
 
@@ -63,6 +63,34 @@ def test_incomplete_translation_profile_does_not_fall_back_to_legacy_connection_
     assert call_cfg["base_url"] == ""
     assert call_cfg["api_key"] == "EMPTY"
     assert call_cfg["model"] == ""
+
+
+def test_disabled_translation_profile_prevents_visual_requests_even_with_retained_values(monkeypatch):
+    client = LLMClient()
+    calls = 0
+
+    async def unexpected_call(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        raise AssertionError("disabled profile must not call the model")
+
+    monkeypatch.setattr(client, "_call", unexpected_call)
+    cfg = {
+        "use_mock": False,
+        "base_url": "http://legacy/v1",
+        "api_key": "legacy-key",
+        "model": "legacy-model",
+        "model_profiles": {"translation_model": {
+            "enabled": False,
+            "base_url": "http://retained/v1",
+            "api_key": "retained-key",
+            "model": "retained-model",
+        }},
+    }
+
+    assert asyncio.run(client.vision_extract(b"image", cfg)) == ""
+    assert asyncio.run(client.vision_table(b"image", cfg)) == []
+    assert calls == 0
 
 
 def test_text_context_roles_reuse_translation_profile_without_public_metadata():

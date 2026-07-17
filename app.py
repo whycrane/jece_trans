@@ -629,23 +629,17 @@ async def admin_save_config(body: dict):
 
 @app.post("/api/admin/production-acceptance")
 async def start_production_acceptance(admin=Depends(current_admin)):
-    raise HTTPException(410, "四模型生产自动验收已停用")
+    raise HTTPException(404, "接口不存在")
 
 
 @app.post("/api/admin/workflow-activation")
 async def activate_workflow(body: dict, admin=Depends(current_admin)):
-    mode = str(body.get("mode") or "off")
-    if mode not in {"off", "admin", "canary", "on"}:
-        raise HTTPException(400, "四模型工作流模式无效")
-    if mode != "off":
-        raise HTTPException(409, "四模型工作流已停用")
-    config_store.set_workflow_mode("off")
-    return {"workflow": {"mode": "off"}}
+    raise HTTPException(404, "接口不存在")
 
 
 @app.post("/api/admin/component-rollback")
 async def rollback_workflow_component(body: dict, admin=Depends(current_admin)):
-    raise HTTPException(410, "四模型组件回退已停用")
+    raise HTTPException(404, "接口不存在")
 
 
 @app.post(

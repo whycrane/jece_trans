@@ -75,8 +75,6 @@ def save(patch: dict) -> dict:
         old = deepcopy(current)
         for k, v in patch.items():
             if k in _ALLOWED and v is not None:
-                if k == "production_acceptance":
-                    continue
                 current[k] = v
         current = {k: current.get(k, LLM_DEFAULTS[k]) for k in _ALLOWED}
         current["temperature"] = float(current["temperature"])
@@ -93,12 +91,6 @@ def save(patch: dict) -> dict:
             current["bbox_status"] = "unverified"
             current["bbox_error"] = ""
         _normalize(current)
-        if workflow_fingerprint(old) != workflow_fingerprint(current):
-            current["four_model_workflow"]["mode"] = "off"
-        requested_mode = (current.get("four_model_workflow") or {}).get("mode", "off")
-        old_mode = (old.get("four_model_workflow") or {}).get("mode", "off")
-        if requested_mode != old_mode and requested_mode != "off":
-            _validate_workflow_activation(current, requested_mode)
         _write(current)
         _cache = current
         _cache_mtime_ns = CONFIG_PATH.stat().st_mtime_ns
@@ -185,46 +177,6 @@ def _normalize(cfg: dict) -> None:
     cfg["model_profiles"] = merged_profiles
     if not isinstance(cfg.get("service_test_results"), dict):
         cfg["service_test_results"] = {}
-    workflow = cfg.get("four_model_workflow") if isinstance(cfg.get("four_model_workflow"), dict) else {}
-    workflow = {**deepcopy(LLM_DEFAULTS["four_model_workflow"]), **workflow}
-    if workflow.get("mode") not in {"off", "admin", "canary", "on"}:
-        workflow["mode"] = "off"
-    workflow["canary_user_ids"] = [str(value)[:64] for value in workflow.get("canary_user_ids", []) if str(value)]
-    workflow["canary_document_kinds"] = [str(value)[:64] for value in workflow.get("canary_document_kinds", []) if str(value)]
-    workflow["mineru_effort"] = workflow.get("mineru_effort") if workflow.get("mineru_effort") in {"medium", "high"} else "medium"
-    workflow["unlimited_char_budget"] = max(1000, int(workflow.get("unlimited_char_budget", 12000)))
-    workflow["unlimited_max_pages"] = max(1, min(4, int(workflow.get("unlimited_max_pages", 4))))
-    workflow["render_dpi"] = max(72, min(600, int(workflow.get("render_dpi", 300))))
-    for key in ("paddle_enhancement", "qwen_adjudication", "restricted_recovery"):
-        workflow[key] = bool(workflow.get(key))
-    workflow["active_component_version"] = str(
-        workflow.get("active_component_version") or ""
-    )[:64]
-    history = workflow.get("component_history")
-    workflow["component_history"] = [
-        _safe_component_version(item)
-        for item in (history if isinstance(history, list) else [])
-        if isinstance(item, dict)
-    ][-20:]
-    invalidation = workflow.get("cache_invalidation")
-    workflow["cache_invalidation"] = [
-        value
-        for value in (invalidation if isinstance(invalidation, list) else [])
-        if value in {"parse", "locked_english", "translation", "export"}
-    ]
-    cfg["four_model_workflow"] = workflow
-    acceptance = cfg.get("production_acceptance") if isinstance(cfg.get("production_acceptance"), dict) else {}
-    acceptance = {**deepcopy(LLM_DEFAULTS["production_acceptance"]), **acceptance}
-    if acceptance.get("status") not in {"unverified", "running", "passed", "failed", "stale"}:
-        acceptance["status"] = "unverified"
-    for key in ("fingerprint", "tested_at", "error"):
-        acceptance[key] = str(acceptance.get(key) or "")[:1000]
-    for key in ("checks", "metrics", "baseline"):
-        if not isinstance(acceptance.get(key), dict):
-            acceptance[key] = {}
-    if not isinstance(acceptance.get("fallbacks"), list):
-        acceptance["fallbacks"] = []
-    cfg["production_acceptance"] = acceptance
     if cfg.get("ocr_backend") not in {"vision", "unlimited"}:
         cfg["ocr_backend"] = "vision"
     if cfg.get("bbox_backend") not in {"none", "paddleocr"}:
@@ -286,12 +238,7 @@ def service_fingerprint(profile: dict) -> str:
 
 
 def workflow_fingerprint(cfg: dict) -> str:
-    """Hash only safe labels and opaque service fingerprints; never serialize secrets."""
-    from core.document_ir import IR_SCHEMA_VERSION
-    from core.document_pipeline import FOUR_MODEL_PIPELINE_VERSION
-    from core.versioned_translation import PROMPT_VERSION
-    from pathlib import Path
-
+    """Hash only active service identities; historical workflow data is ignored."""
     profiles = cfg.get("model_profiles") if isinstance(cfg.get("model_profiles"), dict) else {}
     roles = ("mineru_api", "translation_model")
     safe_profiles = {}
@@ -305,95 +252,26 @@ def workflow_fingerprint(cfg: dict) -> str:
             "timeout": profile.get("timeout"), "concurrency": profile.get("concurrency"),
             "service_fingerprint": service_fingerprint(profile),
         }
-    workflow = cfg.get("four_model_workflow") if isinstance(cfg.get("four_model_workflow"), dict) else {}
-    parsing = {
-        key: workflow.get(key)
-        for key in (
-            "mineru_effort", "unlimited_char_budget", "unlimited_max_pages",
-            "render_dpi", "paddle_enhancement", "qwen_adjudication",
-            "restricted_recovery",
-        )
-    }
-    root = Path(__file__).resolve().parent
-    template_files = (
-        root / "core" / "production_acceptance.py",
-        root / "core" / "document_export.py",
-        root / "web" / "static" / "offline_reader.html",
-        root / "web" / "static" / "offline_reader.js",
-        root / "web" / "static" / "offline_reader.css",
-    )
-    template_hashes = {
-        path.name: hashlib.sha256(path.read_bytes()).hexdigest()
-        for path in template_files if path.is_file()
-    }
-    payload = {
-        "profiles": safe_profiles, "parsing": parsing,
-        "versions": {
-            "pipeline": FOUR_MODEL_PIPELINE_VERSION,
-            "prompt": PROMPT_VERSION, "ir_schema": IR_SCHEMA_VERSION,
-            "acceptance_seed": 20260715,
-        },
-        "templates": template_hashes,
-    }
+    payload = {"profiles": safe_profiles}
     return hashlib.sha256(json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
 def acceptance_view(cfg: dict | None = None) -> dict:
-    cfg = deepcopy(cfg) if cfg is not None else get()
-    stored = cfg.get("production_acceptance") if isinstance(cfg.get("production_acceptance"), dict) else {}
-    view = {**deepcopy(LLM_DEFAULTS["production_acceptance"]), **deepcopy(stored)}
-    current = workflow_fingerprint(cfg)
-    if view.get("status") == "passed" and view.get("fingerprint") != current:
-        view["status"] = "stale"
-    view["current_fingerprint"] = current
-    return view
+    """Expose the retired acceptance feature as inert state only."""
+    current = workflow_fingerprint(cfg if cfg is not None else get())
+    return {"status": "retired", "current_fingerprint": current}
 
 
 def record_acceptance(result: dict) -> dict:
-    global _cache, _cache_mtime_ns
-    with _lock:
-        current = _load_current()
-        safe = {
-            key: deepcopy(result.get(key, LLM_DEFAULTS["production_acceptance"].get(key)))
-            for key in LLM_DEFAULTS["production_acceptance"]
-        }
-        current["production_acceptance"] = safe
-        passed_current = (
-            safe.get("status") == "passed"
-            and safe.get("fingerprint") == workflow_fingerprint(current)
-        )
-        mode = current["four_model_workflow"]["mode"]
-        if passed_current:
-            _record_component_snapshot(current, safe)
-        elif mode in {"canary", "on"}:
-            current["four_model_workflow"]["mode"] = "off"
-        elif mode == "admin" and not required_service_tests_ready(current):
-            current["four_model_workflow"]["mode"] = "off"
-        _normalize(current)
-        _write(current)
-        _cache = current
-        _cache_mtime_ns = CONFIG_PATH.stat().st_mtime_ns
-        return deepcopy(current)
+    raise ValueError("四模型生产自动验收已停用")
 
 
 def set_workflow_mode(mode: str) -> dict:
-    global _cache
     if mode not in {"off", "admin", "canary", "on"}:
         raise ValueError("四模型工作流模式无效")
-    with _lock:
-        current = deepcopy(_cache) if _cache is not None else _load_current()
-        if mode != "off":
-            _validate_workflow_activation(current, mode)
-        current["four_model_workflow"]["mode"] = mode
-        if mode != "off":
-            active = current["four_model_workflow"].get("active_component_version")
-            for item in current["four_model_workflow"].get("component_history", []):
-                if item.get("version_id") == active:
-                    item["activated_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
-        _normalize(current)
-        _write(current)
-        _cache = current
-        return deepcopy(current)
+    if mode != "off":
+        raise ValueError("四模型工作流已停用")
+    return get()
 
 
 def last_passing_version(history: list[dict] | None) -> dict | None:
@@ -405,38 +283,7 @@ def last_passing_version(history: list[dict] | None) -> dict | None:
 
 
 def rollback_component(version_id: str) -> dict:
-    """Select a passed release and force fresh acceptance before traffic resumes."""
-    global _cache
-    requested = str(version_id or "")[:64]
-    with _lock:
-        current = deepcopy(_cache) if _cache is not None else _load_current()
-        workflow = current["four_model_workflow"]
-        selected = next((
-            item for item in workflow.get("component_history", [])
-            if item.get("version_id") == requested
-            and item.get("acceptance_status") == "passed"
-        ), None)
-        if selected is None:
-            raise ValueError("只能回退到曾通过自动验收的组件版本")
-        settings = selected.get("workflow_settings") or {}
-        for key in (
-            "mineru_effort", "unlimited_char_budget", "unlimited_max_pages",
-            "render_dpi", "paddle_enhancement", "qwen_adjudication",
-            "restricted_recovery",
-        ):
-            if key in settings:
-                workflow[key] = deepcopy(settings[key])
-        workflow["active_component_version"] = requested
-        workflow["mode"] = "off"
-        workflow["cache_invalidation"] = [
-            "parse", "locked_english", "translation", "export",
-        ]
-        current["production_acceptance"]["status"] = "stale"
-        current["production_acceptance"]["error"] = "组件已回退，必须重新运行自动验收"
-        _normalize(current)
-        _write(current)
-        _cache = current
-        return deepcopy(current)
+    raise ValueError("四模型组件回退已停用")
 
 
 def _safe_component_version(item: dict) -> dict:
@@ -544,11 +391,6 @@ def record_service_test(role: str, capability: str, profile: dict, result: dict)
         capabilities[capability] = allowed
         results[role] = {"fingerprint": fingerprint, "capabilities": capabilities}
         current["service_test_results"] = results
-        if (
-            current["four_model_workflow"]["mode"] != "off"
-            and not required_service_tests_ready(current)
-        ):
-            current["four_model_workflow"]["mode"] = "off"
         _write(current)
         _cache = current
 
