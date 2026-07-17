@@ -118,3 +118,22 @@ body.hide-en .en { display: none; }
   .rpane.left { border-right: 0; border-bottom: 1px solid var(--border); }
   .vhint { display: none; }
 }
+
+/* 雾面工作台：独立阅读页 chrome */
+.vtop { min-height: 58px; padding: 12px 24px; background: rgba(255, 255, 255, .72); box-shadow: 0 12px 30px -28px rgba(31, 41, 55, .55); }
+.vback, .vtools button, .vtools a, .vtools label { transition: color .18s ease, background-color .18s ease, border-color .18s ease, transform .18s ease; }
+.vback:hover { transform: translateX(-2px); }
+.vtools .icon-btn, .reader-image-tabs button, .reader-downloads summary { border-radius: 10px; }
+.vtools .icon-btn:active, .reader-image-tabs button:active, .reader-downloads summary:active { transform: scale(.97); }
+.vtools .icon-btn:focus-visible, .reader-image-tabs button:focus-visible, .reader-downloads summary:focus-visible, .vback:focus-visible { outline: 3px solid var(--accent-line); outline-offset: 3px; }
+.vhint { padding: 10px 24px; background: rgba(99, 102, 241, .08); }
+.vlabel { padding: 9px 18px; background: rgba(255, 255, 255, .72); }
+.rpage { border-radius: 10px; }
+.rp { padding: 14px 16px; border-radius: 13px; }
+.rp:hover, .rp.hl { box-shadow: 0 10px 26px -24px rgba(79, 70, 229, .7); }
+@media (prefers-reduced-motion: reduce) {
+  .vback:hover, .vtools .icon-btn:active, .reader-image-tabs button:active, .reader-downloads summary:active { transform: none; }
+}
+@media (prefers-reduced-transparency: reduce) {
+  .vtop, .vlabel { background: var(--surface); backdrop-filter: none; }
+}
