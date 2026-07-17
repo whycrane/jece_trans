@@ -395,12 +395,8 @@ async def run_document_task_async(task_id: str) -> None:
             shutil.copytree(parse_dir / "assets", out_dir / "assets", dirs_exist_ok=True)
         translated, stats = await translate_ir(
             ir, progress, cancel, out_dir / "raw_responses",
-            cfg=cfg, glossary=glossary_snapshot,
+            cfg=cfg, glossary=glossary_snapshot, allow_partial_delivery=True,
         )
-        if stats.get("untranslated"):
-            raise RuntimeError(
-                f"翻译模型调用失败，仍有{int(stats['untranslated'])}个内容单元未得到译文"
-            )
         fallback_events = [
             {
                 "service": event.service,
@@ -461,6 +457,7 @@ async def run_document_task_async(task_id: str) -> None:
             translated,
             required_artifacts=required_artifacts,
             model_versions=_public_model_versions(cfg),
+            allow_incomplete_translation=True,
         )
         quality.update({
             "fallback_events": fallback_events,
@@ -510,6 +507,8 @@ async def run_document_task_async(task_id: str) -> None:
         layout_record = next(item for item in manifest_data["artifacts"] if item["role"] == "layout_pdf")
         fixed_pdf_path = manifest_path.parent / layout_record["path"]
         notices = [f"{len(fallback_events)}次调用失败，已使用兜底解析"] if fallback_events else []
+        if stats.get("untranslated"):
+            notices.append(f"{int(stats['untranslated'])}个单元未译，已保留原文待复核")
         stage = f"完成（{'；'.join(notices)}）" if notices else "完成"
         _finish_document_success_resilient(
             task_id, version_id, stage=stage,

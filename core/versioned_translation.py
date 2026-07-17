@@ -139,7 +139,8 @@ def _units(ir: DocumentIR) -> tuple[dict[str, str], dict[str, tuple]]:
 
 async def translate_ir(ir: DocumentIR, progress=None, cancelled=lambda: False,
                        raw_dir: Path | None = None, *, cfg: dict | None = None,
-                       glossary: dict | None = None) -> tuple[DocumentIR, dict]:
+                       glossary: dict | None = None,
+                       allow_partial_delivery: bool = False) -> tuple[DocumentIR, dict]:
     cfg = deepcopy(cfg) if cfg is not None else config_store.get()
     glossary = deepcopy(glossary) if glossary is not None else load_glossary()
     output = deepcopy(ir)
@@ -234,7 +235,8 @@ async def translate_ir(ir: DocumentIR, progress=None, cancelled=lambda: False,
                     translated, issues = reviewed, review_issues
         if not is_real_chinese(source, translated) and "translation_failed" not in issues:
             issues.append("translation_failed")
-            untranslated.append(key)
+            if key not in untranslated:
+                untranslated.append(key)
         if missing and key not in untranslated:
             untranslated.append(key)
         if any(issue in {"numbers_changed", "tags_changed", "length_ratio", "english_residue"} for issue in issues) and key not in untranslated:
@@ -250,6 +252,13 @@ async def translate_ir(ir: DocumentIR, progress=None, cancelled=lambda: False,
                     for issue in issues
                     if issue in {"numbers_changed", "tags_changed", "length_ratio", "english_residue"}
                 ] or ["quality_gate_failed"]
+            # Fast-path delivery must never publish a fabricated translation.
+            # Keep the locked source text for units that received no valid
+            # model output, and make the exception visible in every export.
+            if missing_model_translation or "translation_failed" in issues or missing:
+                translated, _ = restore(protected[key].text, protected[key].tokens)
+                if "翻译失败，已保留原文" not in issues:
+                    issues.append("翻译失败，已保留原文")
         _assign(slots[key], translated, issues)
         if issues:
             failed.append({"id": key, "issues": issues})
@@ -258,10 +267,15 @@ async def translate_ir(ir: DocumentIR, progress=None, cancelled=lambda: False,
             if hasattr(value, "__await__"):
                 await value
     if untranslated:
-        raise TranslationIncomplete(untranslated, failure_rules)
+        if not allow_partial_delivery:
+            raise TranslationIncomplete(untranslated, failure_rules)
+        output.warnings.append(
+            f"{len(untranslated)}个内容单元未得到可靠译文，已保留原文并标记需复核"
+        )
     return output, {
         "total": len(units), "failed": len(failed), "failed_units": failed,
         "untranslated": len(untranslated), "untranslated_units": untranslated,
+        "partial_delivery": bool(untranslated),
         "test_only": bool(cfg.get("use_mock")),
         **context_stats,
     }

@@ -53,6 +53,7 @@ def evaluate_release(
     required_artifacts: dict[str, Path],
     stage_timings_ms: dict | None = None,
     model_versions: dict | None = None,
+    allow_incomplete_translation: bool = False,
 ) -> dict:
     units = list(_translated_units(ir))
     missing_chinese: list[str] = []
@@ -70,7 +71,7 @@ def evaluate_release(
             token_mismatches.append(unit_id)
     if unlocked:
         raise PublicationBlocked(f"英文中间稿尚未锁定：{','.join(unlocked[:10])}")
-    if missing_chinese:
+    if missing_chinese and not allow_incomplete_translation:
         raise PublicationBlocked(
             f"仍有内容未得到真实中文译文：{','.join(missing_chinese[:10])}"
         )
@@ -97,7 +98,9 @@ def evaluate_release(
         if block.id == conflict.block_id
     }
     risk_pages = sorted(fallback_pages | low_pages | open_conflict_pages)
-    if open_conflict_pages:
+    if missing_chinese:
+        quality_level = "可用，需复核未译内容"
+    elif open_conflict_pages:
         quality_level = "存在风险"
     elif risk_pages or ir.fallback_events:
         quality_level = "可用，建议抽查"
@@ -109,6 +112,8 @@ def evaluate_release(
         "quality_level": quality_level,
         "translated_blocks": translated_count,
         "translation_coverage": translated_count / total if total else 1.0,
+        "untranslated_blocks": missing_chinese,
+        "partial_delivery": bool(missing_chinese),
         "protected_token_retention": 1.0,
         "fallback_count": len(ir.fallback_events),
         "conflict_count": len(ir.conflicts),

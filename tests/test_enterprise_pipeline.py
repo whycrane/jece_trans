@@ -222,6 +222,26 @@ def test_translation_failure_is_counted_instead_of_succeeding_silently(monkeypat
     assert error.value.failure_rules == {"p0-b0": ("translation_failed",)}
 
 
+def test_fast_path_keeps_source_and_delivers_when_model_translation_fails(monkeypatch):
+    ir = DocumentIR("mineru", "1", "hash", 1, [PageIR(0, 100, 100)], [
+        BlockIR("p0-b0", "paragraph", 0, 0, [0, 0, 100, 20], source_content="control valve")
+    ])
+
+    async def fail(*args, **kwargs):
+        raise RuntimeError("model unavailable")
+
+    monkeypatch.setattr(versioned_translation.llm, "translate_batch", fail)
+    monkeypatch.setattr(versioned_translation.llm, "translate_text", fail)
+    translated, stats = asyncio.run(versioned_translation.translate_ir(
+        ir, cfg=_translation_cfg(), glossary={}, allow_partial_delivery=True,
+    ))
+
+    assert stats["partial_delivery"] is True
+    assert stats["untranslated"] == 1
+    assert translated.blocks[0].translation == "control valve"
+    assert "翻译失败，已保留原文" in translated.blocks[0].warnings
+
+
 def test_invalid_batch_placeholders_trigger_single_item_recovery(monkeypatch):
     ir = DocumentIR("mineru", "1", "hash", 1, [PageIR(0, 100, 100)], [
         BlockIR(
