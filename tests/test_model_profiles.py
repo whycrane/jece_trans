@@ -19,7 +19,7 @@ def test_profile_secret_is_masked():
     assert public_profiles(cfg)["translation_model"]["api_key"] == "********"
 
 
-def test_context_fallback_resolves_to_translation_role_without_public_metadata():
+def test_text_context_roles_reuse_translation_profile_without_public_metadata():
     translation = {
         "enabled": True, "base_url": "http://local/v1", "api_key": "secret",
         "model": "local-model", "concurrency": 1,
@@ -37,7 +37,7 @@ def test_context_fallback_resolves_to_translation_role_without_public_metadata()
         assert all(not key.startswith("_") for item in public_profiles(cfg).values() for key in item)
 
 
-def test_context_fallback_shares_translation_semaphore_but_explicit_profile_is_independent():
+def test_text_context_role_shares_translation_semaphore():
     async def peak_concurrency(cfg):
         active = 0
         peak = 0
@@ -63,18 +63,7 @@ def test_context_fallback_shares_translation_semaphore_but_explicit_profile_is_i
     }}
     assert asyncio.run(peak_concurrency(fallback_cfg)) == 1
 
-    explicit_cfg = {"model_profiles": {
-        "translation_model": translation,
-        "engineering_context_model": {
-            "enabled": True, "base_url": "http://context/v1", "api_key": "ctx",
-            "model": "context", "concurrency": 1,
-        },
-    }}
-    assert resolve_profile("engineering_context_model", explicit_cfg)[0] == "engineering_context_model"
-    assert asyncio.run(peak_concurrency(explicit_cfg)) == 2
-
-
-def test_four_gpu_services_do_not_share_one_global_semaphore():
+def test_active_mineru_and_multimodal_services_do_not_share_one_global_semaphore():
     async def peak_independent_roles(cfg, roles):
         active = 0
         peak = 0
@@ -97,14 +86,12 @@ def test_four_gpu_services_do_not_share_one_global_semaphore():
 
     cfg = {"model_profiles": {
         "mineru_api": {"enabled": True, "concurrency": 1},
-        "unlimited_ocr": {"enabled": True, "concurrency": 1},
-        "paddle_ocr_vl": {"enabled": True, "concurrency": 1},
         "translation_model": {"enabled": True, "concurrency": 1},
     }}
 
     assert asyncio.run(peak_independent_roles(cfg, [
-        "mineru_api", "unlimited_ocr", "paddle_ocr_vl", "translation_model",
-    ])) == 4
+        "mineru_api", "translation_model",
+    ])) == 2
 
 
 class _CapabilityLLM:
@@ -138,6 +125,12 @@ class _CapabilityLLM:
             ("cap-009", "设计压力 ⟦KEEP_0000⟧"),
         ]
 
+    async def vision_extract(self, image, cfg=None):
+        return "Pump station inlet"
+
+    async def vision_table(self, image, cfg=None):
+        return [["Tag", "Service"], ["FV-101", "Flow valve"]]
+
 
 def _profile_client(db_session, fake):
     admin = db_session.query(User).filter_by(username="profile.admin").one_or_none()
@@ -158,7 +151,17 @@ def _profile_body():
     }}}
 
 
-def test_full_mineru_profile_test_uses_parse_only():
+def test_multimodal_profile_test_checks_text_and_vision_capabilities():
+    cfg = {"model_profiles": {"translation_model": {
+        "enabled": True, "base_url": "http://intranet/v1", "api_key": "secret", "model": "multimodal",
+    }}}
+
+    assert app_module._profile_test_pairs("translation_model", cfg) == [
+        ("openai", "translation"), ("openai", "vision"),
+    ]
+
+
+def test_mineru_profile_test_uses_health_and_parse():
     cfg = {"model_profiles": {"mineru_api": {
         "enabled": True,
         "base_url": "http://mineru-full:8000",
@@ -166,6 +169,7 @@ def test_full_mineru_profile_test_uses_parse_only():
     }}}
 
     assert app_module._profile_test_pairs("mineru_api", cfg) == [
+        ("mineru", "health"),
         ("mineru", "parse"),
     ]
 

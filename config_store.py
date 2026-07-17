@@ -19,27 +19,18 @@ _ALLOWED = set(LLM_DEFAULTS.keys())
 _lock = threading.Lock()
 _cache: dict | None = None
 _cache_mtime_ns: int | None = None
-_MINERU_BACKENDS = {"service-default", "hybrid-http-client", "vlm-http-client"}
-
 _TEST_FIELDS = (
     "enabled", "service_kind", "engine", "backend", "base_url", "api_key", "model", "timeout",
 )
 _REQUIRED_CAPABILITIES = {
-    "translation_model": ("translation",),
-    "general_vision_model": ("vision",),
     "mineru_api": ("health", "parse"),
-    "paddle_ocr_vl": ("layout",),
-    "unlimited_ocr": ("single", "multi"),
+    "translation_model": ("translation", "vision"),
 }
 
 
 def required_capabilities(role: str, profile: dict) -> tuple[str, ...]:
     """Return the tests required for readiness under the active service mode."""
-    supported = _REQUIRED_CAPABILITIES.get(role, ())
-    backend = str(profile.get("backend") or "service-default").strip()
-    if role == "mineru_api" and backend == "service-default":
-        return ("parse",)
-    return supported
+    return _REQUIRED_CAPABILITIES.get(role, ())
 
 
 def _read_file() -> dict:
@@ -186,20 +177,11 @@ def _normalize(cfg: dict) -> None:
     merged_profiles = {}
     for role, default in LLM_DEFAULTS.get("model_profiles", {}).items():
         raw = profiles.get(role) if isinstance(profiles.get(role), dict) else {}
-        item = {**default, **raw}
+        item = {key: raw.get(key, value) for key, value in default.items()}
         item["enabled"] = bool(item.get("enabled"))
         item["timeout"] = float(item.get("timeout", 600 if "ocr" in role else 60))
         item["concurrency"] = max(1, int(item.get("concurrency", 1)))
-        if role == "paddle_ocr_vl" and item.get("service_kind") not in {
-            "full_pipeline", "needs_confirmation",
-        }:
-            item["service_kind"] = "full_pipeline"
-        if role == "unlimited_ocr" and item.get("engine") not in {"vllm", "sglang"}:
-            item["engine"] = "vllm"
         merged_profiles[role] = item
-    mineru = merged_profiles.get("mineru_api", {})
-    if mineru.get("backend") not in _MINERU_BACKENDS:
-        mineru["backend"] = "service-default"
     cfg["model_profiles"] = merged_profiles
     if not isinstance(cfg.get("service_test_results"), dict):
         cfg["service_test_results"] = {}
@@ -300,48 +282,16 @@ def _migrate_legacy(cfg: dict, raw: dict) -> None:
             "api_key": raw.get("api_key", cfg.get("api_key", "")),
             "model": raw.get("model", cfg.get("model", "")),
         }
-    if "general_vision_model" not in profiles:
-        vision_model = raw.get("vision_model", cfg.get("vision_model", ""))
-        profiles["general_vision_model"] = {
-            "enabled": bool(vision_model),
-            "base_url": raw.get("base_url", cfg.get("base_url", "")),
-            "api_key": raw.get("api_key", cfg.get("api_key", "")),
-            "model": vision_model,
-        }
-    if "unlimited_ocr" not in profiles:
-        profiles["unlimited_ocr"] = {
-            "enabled": raw.get("ocr_backend") == "unlimited",
-            "engine": "vllm",
-            "base_url": raw.get("ocr_base_url", cfg.get("ocr_base_url", "")),
-            "api_key": raw.get("ocr_api_key", cfg.get("ocr_api_key", "")),
-            "model": raw.get("ocr_model", cfg.get("ocr_model", "Unlimited-OCR")),
-        }
-    else:
-        profiles["unlimited_ocr"].setdefault("engine", "vllm")
-
-    paddle = profiles.get("paddle_ocr_vl")
-    if paddle is not None:
-        base_url = str(paddle.get("base_url") or "").rstrip("/")
-        paddle.setdefault(
-            "service_kind", "needs_confirmation" if base_url.endswith("/v1") else "full_pipeline"
-        )
     cfg["model_profiles"] = profiles
 
 
 def _sync_legacy_aliases(cfg: dict) -> None:
     profiles = cfg.get("model_profiles") or {}
     translation = profiles.get("translation_model") or {}
-    vision = profiles.get("general_vision_model") or {}
-    unlimited = profiles.get("unlimited_ocr") or {}
     cfg.update(
         base_url=translation.get("base_url", ""),
         api_key=translation.get("api_key", ""),
         model=translation.get("model", ""),
-        vision_model=vision.get("model", "") if vision.get("enabled") else "",
-        ocr_backend="unlimited" if unlimited.get("enabled") else "vision",
-        ocr_base_url=unlimited.get("base_url", ""),
-        ocr_api_key=unlimited.get("api_key", ""),
-        ocr_model=unlimited.get("model", ""),
     )
 
 
@@ -359,11 +309,7 @@ def workflow_fingerprint(cfg: dict) -> str:
     from pathlib import Path
 
     profiles = cfg.get("model_profiles") if isinstance(cfg.get("model_profiles"), dict) else {}
-    roles = (
-        "mineru_api", "mineru_vlm", "paddle_ocr_vl", "unlimited_ocr", "general_vision_model",
-        "vision_review_model", "translation_model", "engineering_context_model",
-        "text_review_model",
-    )
+    roles = ("mineru_api", "translation_model")
     safe_profiles = {}
     for role in roles:
         profile = profiles.get(role) if isinstance(profiles.get(role), dict) else {}

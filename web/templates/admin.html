@@ -8,65 +8,31 @@
 <div class="wrap">
   <section class="card form service-console" id="model-service-console">
     <div class="service-console-head">
-      <div><h2>模型与解析服务</h2><p class="note">这些服务会混合工作，但调用协议不同。每张卡只显示该服务真正需要的参数。</p></div>
+      <div><h2>模型与解析服务</h2><p class="note">仅保留 PDF 解析服务和一个同时处理文本与图像的院内多模态模型。</p></div>
       <button type="button" class="btn ghost" id="btn-test-all">依次测试全部已启用服务</button>
     </div>
     <div class="service-overview" id="service-overview" aria-live="polite"></div>
 
     <section class="service-card" data-service-card="openai">
-      <div class="service-card-head"><div><span class="service-kind">OpenAI 兼容</span><h3>翻译模型与通用视觉模型</h3><p>Qwen 3.6 等模型直接通过院内 OpenAI 兼容网关调用。</p></div><span class="service-state" data-status-role="translation_model">未验证</span></div>
+      <div class="service-card-head"><div><span class="service-kind">OpenAI 兼容</span><h3>多模态翻译模型（文本+视觉）</h3><p>同一院内模型端点用于文本翻译、读图和表格网格识别。</p></div><span class="service-state" data-status-role="translation_model">未验证</span></div>
       <div class="service-fields two-col"><label>网关地址<input id="openai-url" placeholder="http://gpustack/v1"></label><label>API Key<input type="password" id="openai-key" placeholder="留空不修改"></label></div>
-      <div class="service-fields two-col"><label>翻译模型<select id="translation-model"><option value="">请选择</option></select></label><label>通用视觉模型<select id="general-vision-model"><option value="">不启用</option></select></label></div>
+      <div class="service-fields"><label>模型<select id="translation-model"><option value="">请选择</option></select></label></div>
       <div class="service-actions"><button type="button" class="btn ghost" id="btn-models">拉取模型列表</button><button type="button" class="btn ghost capability-test" data-service="openai" data-capability="translation">测试翻译能力</button><button type="button" class="btn ghost capability-test" data-service="openai" data-capability="vision">测试读图与表格</button></div>
       <div class="capability-results"><span data-capability-result="openai/translation">翻译：未测试</span><span data-capability-result="openai/vision">视觉：未测试</span></div>
-      <details class="service-advanced"><summary>高级设置</summary><div class="service-fields three-col"><label>温度<input type="number" step="0.1" id="temperature" value="0.2"></label><label class="check-line"><input type="checkbox" id="json-mode"> JSON 模式</label><label class="check-line"><input type="checkbox" id="use-mock"> MOCK 模式</label></div><p class="note">专业识别和文本复核默认复用翻译模型；视觉复核默认复用通用视觉模型。</p></details>
+      <details class="service-advanced"><summary>高级设置</summary><div class="service-fields three-col"><label>温度<input type="number" step="0.1" id="temperature" value="0.2"></label><label class="check-line"><input type="checkbox" id="json-mode"> JSON 模式</label><label class="check-line"><input type="checkbox" id="use-mock"> MOCK 模式</label></div></details>
     </section>
 
     <section class="service-card" data-service-card="mineru">
-      <div class="service-card-head"><div><span class="service-kind">官方 REST 解析服务</span><h3>MinerU</h3><p>负责 PDF 文档结构解析，可直连完整 MinerU 服务，也可由 MinerU API 转发到外部 VLM。</p></div><span class="service-state" data-status-role="mineru_api">未验证</span></div>
+      <div class="service-card-head"><div><span class="service-kind">官方 REST 解析服务</span><h3>MinerU</h3><p>负责 PDF 文档结构解析。</p></div><span class="service-state" data-status-role="mineru_api">未验证</span></div>
       <label class="service-switch"><input type="checkbox" id="mineru-enabled"> 启用 MinerU</label>
-      <div class="service-fields two-col"><label>MinerU 接入方式<select id="mineru-backend"><option value="service-default">完整 MinerU 服务（内置/自管 VLM）</option><option value="vlm-http-client">VLM HTTP Client（外部模型服务）</option><option value="hybrid-http-client">Hybrid HTTP Client（旧配置兼容）</option></select></label><label><span id="mineru-url-label">完整 MinerU 服务根地址</span><input id="mineru-url" placeholder="http://mineru:8000"></label></div>
-      <div class="service-fields two-col"><label>访问令牌<input type="password" id="mineru-key" placeholder="无鉴权可留空"></label><label id="mineru-server-url-field" hidden>外部 VLM 服务地址（server_url）<input id="mineru-server-url" placeholder="http://gpustack/v1"></label></div>
-      <p class="note" id="mineru-mode-note">完整服务模式没有 /health；应用只调用 /file_parse，并通过真实 PDF 解析验证服务可用性。</p>
+      <div class="service-fields two-col"><label>MinerU 服务根地址<input id="mineru-url" placeholder="http://mineru:8000"></label><label>访问令牌<input type="password" id="mineru-key" placeholder="无鉴权可留空"></label></div>
       <div class="service-actions"><button type="button" class="btn ghost capability-test" id="mineru-health-test" data-service="mineru" data-capability="health">测试服务健康</button><button type="button" class="btn ghost capability-test" data-service="mineru" data-capability="parse">测试真实 PDF 解析</button></div>
       <div class="capability-results"><span id="mineru-health-result" data-capability-result="mineru/health">健康检查：未测试</span><span data-capability-result="mineru/parse">PDF 解析：未测试</span></div>
       <details class="service-advanced"><summary>高级设置</summary><div class="service-fields two-col"><label>超时（秒）<input type="number" min="1" id="mineru-timeout"></label><label>并发数<input type="number" min="1" id="mineru-concurrency"></label></div></details>
     </section>
 
-    <section class="service-card" data-service-card="paddleocr-vl">
-      <div class="service-card-head"><div><span class="service-kind">官方完整产线</span><h3>PaddleOCR-VL</h3><p>负责复杂版面区域解析。这里必须填写完整产线地址，不能填写底层 /v1 推理地址。</p></div><span class="service-state" data-status-role="paddle_ocr_vl">未验证</span></div>
-      <label class="service-switch"><input type="checkbox" id="paddle-enabled"> 启用 PaddleOCR-VL</label>
-      <div class="service-fields two-col"><label>完整产线服务根地址<input id="paddle-url" placeholder="http://paddle-pipeline:8080"></label><label>访问令牌<input type="password" id="paddle-key" placeholder="无鉴权可留空"></label></div>
-      <div class="protocol-warning" id="paddle-url-warning" hidden>这看起来是底层 /v1 地址，无法调用 /layout-parsing。请改为完整产线服务根地址。</div>
-      <div class="service-actions"><button type="button" class="btn ghost capability-test" data-service="paddleocr-vl" data-capability="layout">测试版面解析</button></div>
-      <div class="capability-results"><span data-capability-result="paddleocr-vl/layout">版面解析：未测试</span></div>
-      <details class="service-advanced"><summary>高级设置</summary><div class="service-fields two-col"><label>超时（秒）<input type="number" min="1" id="paddle-timeout"></label><label>并发数<input type="number" min="1" id="paddle-concurrency"></label></div></details>
-    </section>
-
-    <section class="service-card" data-service-card="unlimited-ocr">
-      <div class="service-card-head"><div><span class="service-kind">官方专用请求配方</span><h3>Unlimited-OCR</h3><p>使用 vLLM 或 SGLang 部署，系统会自动带上官方提示词、解码参数和流式解析方式。</p></div><span class="service-state" data-status-role="unlimited_ocr">未验证</span></div>
-      <label class="service-switch"><input type="checkbox" id="unlimited-enabled"> 启用 Unlimited-OCR</label>
-      <div class="service-fields two-col"><label>部署引擎<select id="unlimited-engine"><option value="vllm">vLLM</option><option value="sglang">SGLang</option></select></label><label>服务地址<input id="unlimited-url" placeholder="http://unlimited-ocr:8000/v1"></label><label>API Key<input type="password" id="unlimited-key" placeholder="无鉴权可留空"></label><label>模型名<input id="unlimited-model" placeholder="Unlimited-OCR"></label></div>
-      <div class="service-actions"><button type="button" class="btn ghost capability-test" data-service="unlimited-ocr" data-capability="single">测试单页解析</button><button type="button" class="btn ghost capability-test" data-service="unlimited-ocr" data-capability="multi">测试多页解析</button></div>
-      <div class="capability-results"><span data-capability-result="unlimited-ocr/single">单页：未测试</span><span data-capability-result="unlimited-ocr/multi">多页：未测试</span></div>
-      <details class="service-advanced"><summary>高级设置</summary><div class="service-fields two-col"><label>超时（秒）<input type="number" min="1" id="unlimited-timeout"></label><label>并发数<input type="number" min="1" id="unlimited-concurrency"></label></div></details>
-    </section>
-
-    <details class="legacy-bbox"><summary>位置检测（旧版可选能力）</summary><label>文本位置检测<select id="bbox-backend"><option value="none">关闭（估算位置）</option><option value="paddleocr">本机 PaddleOCR 检测 bbox</option></select></label><button type="button" class="btn ghost" id="btn-test-bbox">测试位置检测</button><span class="note" id="bbox-status">位置检测状态：加载中…</span></details>
     <div class="actions"><button type="button" class="btn" id="btn-save">保存并启用配置</button></div>
     <div class="msg" id="msg" aria-live="polite"></div>
-  </section>
-  <section class="card form acceptance-console" id="production-acceptance-console" style="margin-top:18px">
-    <div class="form-section" style="margin-top:0;padding-top:0;border:0">
-      <div class="acceptance-head"><div><h2>四模型生产自动验收</h2><p class="note">上线服务器会用固定机器真值语料验证识别、表格、位号和完整结果包。服务能力测试全部通过后可先仅管理员试用；灰度和全部启用仍须自动验收通过。</p></div><span id="acceptance-status" class="acceptance-state">未验证</span></div>
-      <div class="acceptance-meta"><span id="acceptance-tested-at">尚未运行</span><span id="workflow-mode">当前模式：关闭</span></div>
-      <div class="actions"><button type="button" class="btn" id="btn-production-acceptance">运行自动验收</button><button type="button" class="btn ghost workflow-mode" data-workflow-mode="off">关闭</button><button type="button" class="btn ghost workflow-mode" data-workflow-mode="admin">仅管理员</button><button type="button" class="btn ghost workflow-mode" data-workflow-mode="canary">灰度</button><button type="button" class="btn ghost workflow-mode" data-workflow-mode="on">全部启用</button></div>
-      <details class="service-advanced"><summary>处理策略与灰度范围</summary><div class="service-fields two-col"><label>灰度员工（用户名或系统ID，逗号分隔）<input id="workflow-canary-users" placeholder="zhangsan,lisi"></label><label class="check-line"><input type="checkbox" id="workflow-canary-all-pdf"> 灰度模式对所有 PDF 开放</label><label>疑难页解析强度<select id="workflow-mineru-effort"><option value="medium">均衡（推荐）</option><option value="high">高精度</option></select></label><label>Unlimited-OCR 单任务文字预算<input type="number" min="1000" id="workflow-unlimited-budget"></label><label>Unlimited-OCR 最多处理页数<input type="number" min="1" max="4" id="workflow-unlimited-pages"></label><label>页面识别清晰度（DPI）<input type="number" min="72" max="600" id="workflow-render-dpi"></label><label class="check-line"><input type="checkbox" id="workflow-paddle"> 对复杂区域启用 PaddleOCR-VL</label><label class="check-line"><input type="checkbox" id="workflow-qwen-review"> 对冲突区域启用 Qwen 视觉裁决</label><label class="check-line"><input type="checkbox" id="workflow-restricted-recovery"> 服务故障时允许单一来源受限恢复（低置信度并强制记录）</label></div><p class="note">保存这些设置会自动关闭生产流量并使旧验收过期。请重新自动验收后再开放。</p></details>
-      <div class="acceptance-progress" id="acceptance-progress" aria-live="polite"></div>
-      <div class="acceptance-grid"><div><h3>硬指标</h3><div id="acceptance-checks" class="admin-data compact-data">尚无结果</div></div><div><h3>性能基线</h3><div id="acceptance-baseline" class="admin-data compact-data">首次通过后自动建立</div></div></div>
-      <h3>兜底记录</h3><div id="acceptance-fallbacks" class="admin-data compact-data">暂无兜底</div>
-      <h3>已验收组件版本</h3><p class="note">回退会立即关闭生产流量并使缓存失效；重新运行自动验收通过后才能再次开放。</p><div id="component-history" class="admin-data compact-data">暂无已验收版本</div>
-    </div>
   </section>
   <section class="card form admin-tool-card" style="margin-top:18px">
     <div class="form-section" style="margin-top:0;padding-top:0;border:0">

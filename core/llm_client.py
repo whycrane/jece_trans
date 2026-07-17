@@ -236,13 +236,12 @@ class LLMClient:
         raise RuntimeError(f"模型调用失败（已尝试 {total_attempts} 次）: {last_err}")
 
     async def vision_extract(self, image_bytes: bytes, cfg: dict | None = None) -> str:
-        """用视觉模型（qwen-vl 类）读出图片中的英文，原样返回（不翻译）。
-        未配置 vision_model 时返回空串（优雅跳过）；mock 返回占位文本便于无模型时验证管线。"""
+        """用多模态翻译模型读出图片中的英文，原样返回（不翻译）。"""
         cfg = cfg or config_store.get()
         if cfg["use_mock"]:
             return "Pump station inlet\nFlow control valve\nPressure gauge"
         from core.model_profiles import resolve_profile
-        _, profile = resolve_profile("general_vision_model", cfg)
+        _, profile = resolve_profile("translation_model", cfg)
         model = (profile.get("model") or "").strip()
         if not model:
             return ""
@@ -260,13 +259,12 @@ class LLMClient:
         return (await self._call(messages, model, call_cfg)).strip()
 
     async def vision_table(self, image_bytes: bytes, cfg: dict | None = None) -> list[list[str]]:
-        """用视觉模型把表格图读成结构化网格（只取英文原文，不翻译——翻译交文本模型走术语库）。
-        返回二维数组（行×列）；未配 vision_model 返回 []（降级到 find_tables）。"""
+        """用多模态翻译模型把表格图读成结构化英文网格。"""
         cfg = cfg or config_store.get()
         if cfg["use_mock"]:
             return [["Tag", "Description", "Value"], ["FT-101", "Flow transmitter", "12 m3/h"]]
         from core.model_profiles import resolve_profile
-        _, profile = resolve_profile("general_vision_model", cfg)
+        _, profile = resolve_profile("translation_model", cfg)
         model = (profile.get("model") or "").strip()
         if not model:
             return []

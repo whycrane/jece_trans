@@ -44,8 +44,6 @@ from legacy_cleanup import cleanup_legacy_jobs
 from upload_limit import UploadBodyLimitMiddleware
 
 MASK = "********"
-_MINERU_HTTP_BACKENDS = {"hybrid-http-client", "vlm-http-client"}
-
 @asynccontextmanager
 async def _lifespan(_app: FastAPI):
     await asyncio.to_thread(init_db)
@@ -450,21 +448,19 @@ def _require_legacy_job(job_id: str, user):
 # ===================== 管理员：配置 =====================
 def _masked(cfg: dict) -> dict:
     out = dict(cfg)
-    out["api_key"] = MASK if cfg.get("api_key") else ""
-    out["ocr_api_key"] = MASK if cfg.get("ocr_api_key") else ""
-    out["model_status"] = _model_status(cfg)
-    out["ocr_status_view"] = _ocr_status(cfg)
-    out["bbox_status_view"] = _bbox_status(cfg)
+    for key in (
+        "base_url", "api_key", "model", "vision_model", "ocr_backend", "ocr_base_url",
+        "ocr_api_key", "ocr_model", "ocr_status", "ocr_error", "bbox_backend",
+        "bbox_status", "bbox_error", "connection_status", "connection_error", "connected_at",
+        "four_model_workflow", "production_acceptance",
+    ):
+        out.pop(key, None)
     out["model_profiles"] = public_profiles(cfg)
     out["service_statuses"] = {
         role: config_store.service_test_view(role, get_profile(role, cfg))
-        for role in (
-            "translation_model", "general_vision_model", "mineru_api",
-            "paddle_ocr_vl", "unlimited_ocr",
-        )
+        for role in ("translation_model", "mineru_api")
     }
     out.pop("service_test_results", None)
-    out["production_acceptance"] = config_store.acceptance_view(cfg)
     return out
 
 
@@ -472,20 +468,10 @@ def _resolve(body: dict) -> dict:
     """用表单值覆盖已存配置；api_key 为空/掩码则沿用已存值。"""
     cfg = config_store.get()
     for k in (
-        "base_url", "model", "vision_model", "temperature", "json_mode", "use_mock",
-        "enable_document_context",
-        "ocr_backend", "ocr_base_url", "ocr_model", "bbox_backend",
+        "temperature", "json_mode", "use_mock", "enable_document_context",
     ):
         if k in body and body[k] is not None:
             cfg[k] = body[k]
-    cfg["base_url"] = _normalize_base_url(cfg.get("base_url", ""))
-    cfg["ocr_base_url"] = _normalize_base_url(cfg.get("ocr_base_url", ""))
-    ak = body.get("api_key")
-    if ak and ak != MASK:
-        cfg["api_key"] = ak
-    ocr_ak = body.get("ocr_api_key")
-    if ocr_ak and ocr_ak != MASK:
-        cfg["ocr_api_key"] = ocr_ak
     incoming_profiles = body.get("model_profiles")
     if isinstance(incoming_profiles, dict):
         current_profiles = cfg.get("model_profiles") or {}
@@ -499,34 +485,13 @@ def _resolve(body: dict) -> dict:
                 item["base_url"] = _normalize_profile_url(role, item["base_url"])
             merged[role] = item
         cfg["model_profiles"] = merged
-    incoming_workflow = body.get("four_model_workflow")
-    if isinstance(incoming_workflow, dict):
-        workflow = dict(cfg.get("four_model_workflow") or {})
-        for key in (
-            "canary_user_ids", "canary_document_kinds", "mineru_effort",
-            "unlimited_char_budget", "unlimited_max_pages", "render_dpi",
-            "paddle_enhancement", "qwen_adjudication", "restricted_recovery",
-        ):
-            if key in incoming_workflow:
-                workflow[key] = incoming_workflow[key]
-        cfg["four_model_workflow"] = workflow
     resolved = config_store.normalize_runtime(cfg)
-    _validate_mineru_runtime_config(resolved)
     return resolved
-
-
-def _validate_mineru_runtime_config(cfg: dict) -> None:
-    profiles = cfg.get("model_profiles") or {}
-    mineru = profiles.get("mineru_api") or {}
-    vlm = profiles.get("mineru_vlm") or {}
-    backend = mineru.get("backend", "service-default")
-    if backend in _MINERU_HTTP_BACKENDS and not str(vlm.get("base_url") or "").strip():
-        raise ValueError("MinerU 选择 HTTP 客户端后端时必须填写模型服务地址（server_url）")
 
 
 def _normalize_profile_url(role: str, base_url: str) -> str:
     value = (base_url or "").strip().rstrip("/")
-    if role in {"mineru_api", "paddle_ocr_vl"}:
+    if role == "mineru_api":
         return value
     return _normalize_base_url(value)
 
@@ -768,10 +733,7 @@ async def admin_test(body: dict):
 
 @app.post("/api/admin/test-ocr", dependencies=[Depends(current_admin)])
 async def admin_test_ocr(body: dict):
-    cfg = _resolve(body)
-    unlimited = get_profile("unlimited_ocr", cfg)
-    pair = ("unlimited-ocr", "single") if unlimited.get("enabled") else ("openai", "vision")
-    result = await _service_test_response(pair[0], pair[1], body)
+    result = await _service_test_response("openai", "vision", body)
     return _compat_test_response(result)
 
 
@@ -806,15 +768,8 @@ async def admin_test_bbox(body: dict):
 
 
 _PROFILE_TEST_MAPPING = {
-    "translation_model": [("openai", "translation")],
-    "engineering_context_model": [("openai", "translation")],
-    "text_review_model": [("openai", "translation")],
-    "general_vision_model": [("openai", "vision")],
-    "vision_review_model": [("openai", "vision")],
+    "translation_model": [("openai", "translation"), ("openai", "vision")],
     "mineru_api": [("mineru", "health"), ("mineru", "parse")],
-    "mineru_vlm": [("mineru", "health"), ("mineru", "parse")],
-    "paddle_ocr_vl": [("paddleocr-vl", "layout")],
-    "unlimited_ocr": [("unlimited-ocr", "single"), ("unlimited-ocr", "multi")],
 }
 
 
@@ -822,12 +777,6 @@ def _profile_test_pairs(role: str, cfg: dict) -> list[tuple[str, str]]:
     pairs = _PROFILE_TEST_MAPPING.get(role)
     if pairs is None:
         return []
-    if role in {"mineru_api", "mineru_vlm"}:
-        backend = str(
-            get_profile("mineru_api", cfg).get("backend") or "service-default"
-        ).strip()
-        if backend == "service-default":
-            return [("mineru", "parse")]
     return list(pairs)
 
 

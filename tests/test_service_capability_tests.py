@@ -10,11 +10,7 @@ def _cfg():
         "use_mock": False,
         "model_profiles": {
             "translation_model": {**base, "base_url": "http://llm/v1"},
-            "general_vision_model": {**base, "base_url": "http://llm/v1"},
             "mineru_api": {**base, "model": ""},
-            "mineru_vlm": {"enabled": False, "base_url": "", "model": ""},
-            "paddle_ocr_vl": {**base, "model": "", "service_kind": "full_pipeline"},
-            "unlimited_ocr": {**base, "engine": "vllm"},
         },
     }
 
@@ -84,10 +80,8 @@ def test_capability_result_public_shape():
 
 def test_profile_role_allowlist():
     assert profile_role("openai", "translation") == "translation_model"
-    assert profile_role("openai", "vision") == "general_vision_model"
+    assert profile_role("openai", "vision") == "translation_model"
     assert profile_role("mineru", "health") == "mineru_api"
-    assert profile_role("paddleocr-vl", "layout") == "paddle_ocr_vl"
-    assert profile_role("unlimited-ocr", "multi") == "unlimited_ocr"
 
 
 def test_translation_capability_prompt_requires_exact_domain_schema():
@@ -154,25 +148,6 @@ def test_mineru_health_dispatches_official_client(monkeypatch):
     assert result.status == "connected"
     assert "协议" in result.summary
     assert observed["base_url"] == "http://service"
-
-
-def test_paddle_and_unlimited_dispatchers(monkeypatch):
-    async def fake_paddle(image, profile):
-        return {"markdown": "Pump", "blocks": [{"label": "text", "content": "Pump"}], "pages": 1}
-
-    async def fake_unlimited(images, profile):
-        return {"text": "Pump", "pages": len(images), "mode": "base" if len(images) > 1 else "gundam"}
-
-    monkeypatch.setattr(capability_module, "parse_paddle_image", fake_paddle)
-    monkeypatch.setattr(capability_module, "parse_unlimited_pages", fake_unlimited)
-
-    paddle = asyncio.run(run_capability("paddleocr-vl", "layout", _cfg()))
-    single = asyncio.run(run_capability("unlimited-ocr", "single", _cfg()))
-    multi = asyncio.run(run_capability("unlimited-ocr", "multi", _cfg()))
-
-    assert paddle.ok is True
-    assert single.ok is True and "gundam" in single.summary
-    assert multi.ok is True and "base" in multi.summary
 
 
 def test_capability_failure_is_safe_and_bounded(monkeypatch):

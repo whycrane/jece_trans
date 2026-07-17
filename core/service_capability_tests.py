@@ -16,19 +16,14 @@ from core.llm_client import llm
 from core.mineru_client import health_check as mineru_health
 from core.mineru_client import parse_document as parse_mineru_document
 from core.model_profiles import get_profile
-from core.paddleocr_vl_client import parse_image as parse_paddle_image
 from core.text_protection import placeholder_sequence
-from core.unlimited_ocr_client import parse_pages as parse_unlimited_pages
 
 
 _ROLE_BY_CAPABILITY = {
     ("openai", "translation"): "translation_model",
-    ("openai", "vision"): "general_vision_model",
+    ("openai", "vision"): "translation_model",
     ("mineru", "health"): "mineru_api",
     ("mineru", "parse"): "mineru_api",
-    ("paddleocr-vl", "layout"): "paddle_ocr_vl",
-    ("unlimited-ocr", "single"): "unlimited_ocr",
-    ("unlimited-ocr", "multi"): "unlimited_ocr",
 }
 
 
@@ -160,10 +155,10 @@ async def _vision_test(cfg: dict, client) -> str:
     image = _sample_image()
     text = (await client.vision_extract(image, cfg)).strip()
     if "Pump" not in text:
-        raise RuntimeError("通用视觉模型未识别出测试图片中的Pump")
+        raise RuntimeError("多模态翻译模型未识别出测试图片中的Pump")
     rows = await client.vision_table(image, cfg)
     if not rows or not any(any(str(cell).strip() for cell in row) for row in rows):
-        raise RuntimeError("通用视觉模型未返回有效表格网格")
+        raise RuntimeError("多模态翻译模型未返回有效表格网格")
     return f"读图与表格网格均通过，共{len(rows)}行"
 
 
@@ -192,13 +187,6 @@ async def _run(service: str, capability: str, cfg: dict, client) -> str:
         if not ir.blocks or "paragraph" not in kinds or "table" not in kinds:
             raise RuntimeError("MinerU真实解析未同时返回段落和表格结构")
         return f"真实解析成功：{ir.page_count}页、{len(ir.blocks)}块"
-    if service == "paddleocr-vl":
-        result = await parse_paddle_image(_sample_image(), profile)
-        return f"版面解析成功：{result['pages']}页、{len(result['blocks'])}块"
-    if service == "unlimited-ocr":
-        images = [_sample_image()] * (2 if capability == "multi" else 1)
-        result = await parse_unlimited_pages(images, profile)
-        return f"{result['mode']}模式解析成功，共{result['pages']}页"
     raise ValueError("未知模型服务测试能力")
 
 
