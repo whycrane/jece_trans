@@ -918,10 +918,7 @@ def _parse_fingerprint(cfg: dict) -> str:
 
 def _public_model_versions(cfg: dict) -> dict[str, str]:
     profiles = cfg.get("model_profiles") if isinstance(cfg.get("model_profiles"), dict) else {}
-    roles = (
-        "mineru_api", "unlimited_ocr", "paddle_ocr_vl", "vision_review_model",
-        "translation_model", "engineering_context_model", "text_review_model",
-    )
+    roles = ("mineru_api", "translation_model")
     result = {}
     for role in roles:
         profile = profiles.get(role) if isinstance(profiles.get(role), dict) else {}

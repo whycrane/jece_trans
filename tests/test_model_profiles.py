@@ -93,6 +93,44 @@ def test_disabled_translation_profile_prevents_visual_requests_even_with_retaine
     assert calls == 0
 
 
+def test_visual_calls_use_only_the_canonical_translation_profile(monkeypatch):
+    client = LLMClient()
+    calls = []
+
+    async def fake_call(messages, model, call_cfg, **_kwargs):
+        calls.append((messages, model, call_cfg))
+        return "Pump station" if len(calls) == 1 else '[["FT-101", "Flow transmitter"]]'
+
+    monkeypatch.setattr(client, "_call", fake_call)
+    cfg = {
+        "use_mock": False,
+        "base_url": "http://legacy/v1",
+        "model": "legacy-model",
+        "model_profiles": {
+            "translation_model": {
+                "enabled": True,
+                "base_url": "http://translation/v1",
+                "api_key": "translation-key",
+                "model": "translation-vl",
+            },
+            "general_vision_model": {
+                "enabled": True,
+                "base_url": "http://retired-vision/v1",
+                "api_key": "retired-key",
+                "model": "retired-vl",
+            },
+        },
+    }
+
+    assert asyncio.run(client.vision_extract(b"image", cfg)) == "Pump station"
+    assert asyncio.run(client.vision_table(b"image", cfg)) == [["FT-101", "Flow transmitter"]]
+    assert len(calls) == 2
+    for _messages, model, call_cfg in calls:
+        assert model == "translation-vl"
+        assert call_cfg["base_url"] == "http://translation/v1"
+        assert call_cfg["model"] == "translation-vl"
+
+
 def test_text_context_roles_reuse_translation_profile_without_public_metadata():
     translation = {
         "enabled": True, "base_url": "http://local/v1", "api_key": "secret",

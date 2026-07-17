@@ -615,8 +615,7 @@ async def admin_test(body: dict):
 
 @app.post("/api/admin/test-ocr", dependencies=[Depends(current_admin)])
 async def admin_test_ocr(body: dict):
-    result = await _service_test_response("openai", "vision", body)
-    return _compat_test_response(result)
+    raise HTTPException(404, "接口不存在")
 
 
 @app.post("/api/admin/test-bbox", dependencies=[Depends(current_admin)])

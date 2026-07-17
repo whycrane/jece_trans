@@ -11,7 +11,7 @@ from auth import current_user
 from core.model_profiles import get_profile, public_profiles, resolve_profile
 from core.service_capability_tests import CapabilityResult
 from core.versioned_translation import model_fingerprint
-from worker import _engineering_config_fingerprint, _parse_fingerprint
+from worker import _engineering_config_fingerprint, _parse_fingerprint, _public_model_versions
 from config import LLM_DEFAULTS
 from database import get_db
 from models import User
@@ -400,12 +400,14 @@ def test_legacy_production_acceptance_is_disabled(
         client = TestClient(app)
         response = client.post("/api/admin/production-acceptance")
         rollback = client.post("/api/admin/component-rollback", json={})
+        ocr = client.post("/api/admin/test-ocr", json={})
         bbox = client.post("/api/admin/test-bbox", json={"bbox_backend": "paddleocr"})
     finally:
         app.dependency_overrides.clear()
 
     assert response.status_code == 404
     assert rollback.status_code == 404
+    assert ocr.status_code == 404
     assert bbox.status_code == 404
 
 
@@ -503,3 +505,20 @@ def test_engineering_fingerprint_ignores_retired_ocr_and_bbox_settings():
     }
 
     assert _engineering_config_fingerprint(legacy) == _engineering_config_fingerprint(active)
+
+
+def test_public_model_versions_only_expose_two_active_services():
+    cfg = {"model_profiles": {
+        "mineru_api": {"engine": "mineru"},
+        "translation_model": {"model": "translation-vl"},
+        "unlimited_ocr": {"model": "unlimited"},
+        "paddle_ocr_vl": {"model": "paddle"},
+        "vision_review_model": {"model": "review"},
+        "engineering_context_model": {"model": "context"},
+        "text_review_model": {"model": "review-text"},
+    }}
+
+    assert _public_model_versions(cfg) == {
+        "mineru_api": "mineru",
+        "translation_model": "translation-vl",
+    }
