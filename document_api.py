@@ -61,19 +61,7 @@ def workflow_for_request(
     cfg: dict, user_id: str = "", document_kind: str = "pdf", *,
     is_admin: bool = False, username: str = "",
 ) -> str:
-    """Resolve traffic without silently falling back to the retired workflow."""
-    workflow = cfg.get("four_model_workflow")
-    if not isinstance(workflow, dict):
-        return "four_model"  # Compatibility for old partial test/runtime config.
-    mode = workflow.get("mode", "off")
-    if mode == "on" or (mode == "admin" and is_admin):
-        return "four_model"
-    if mode == "canary" and (
-        str(user_id) in workflow.get("canary_user_ids", [])
-        or str(username) in workflow.get("canary_user_ids", [])
-        or str(document_kind) in workflow.get("canary_document_kinds", [])
-    ):
-        return "four_model"
+    """Keep retained four-model workflow settings from routing live requests."""
     return "unavailable"
 
 

@@ -22,12 +22,21 @@ from core.bbox_client import detect_text_boxes
 from core.glossary import build_glossary_prompt, load_glossary
 from core.llm_client import global_sem, llm
 from core.layout_docx_translator import translate_layout_docx
+from core.model_profiles import get_profile
 from core.pdf_classify import mark_repeated_artifacts
 from core.pdf_extract import extract_pdf_structure
 from core.pdf_group import group_body_paragraphs
 
 ProgressCb = Callable[[str, int, int], Awaitable[None] | None]  # (阶段文案, done, total)
 SUPPORTED = {".docx", ".pdf", ".txt", ".md"}
+
+
+def _multimodal_visual_enabled(cfg: dict) -> bool:
+    """Whether the single active multimodal translation profile can read images."""
+    if cfg.get("use_mock"):
+        return True
+    profile = get_profile("translation_model", cfg)
+    return bool(profile.get("enabled") and profile.get("base_url") and profile.get("model"))
 
 
 # ---------------- 分段翻译（按 index 对齐） ----------------
@@ -406,7 +415,7 @@ async def _translate_items(items: list[dict], progress) -> None:
     cfg = config_store.get()
     figures = [it for it in items if it["type"] == "figure" and it.get("png")]
     for idx, it in enumerate(figures):
-        if cfg.get("ocr_backend") == "unlimited" or cfg.get("vision_model") or cfg.get("use_mock"):
+        if _multimodal_visual_enabled(cfg):
             async with global_sem():
                 try:
                     it["text"] = (await llm.ocr_extract(it["png"], cfg)).strip()
@@ -1086,11 +1095,11 @@ def _extract_pdf_paras(src: Path) -> tuple[list[dict], list[dict], list[dict]]:
 
 async def _ocr_into_items(items: list[dict], ocr_targets: list[dict], progress) -> None:
     """对图像区域用 OCR 后端读出英文，作为文本 item 并入，再按阅读顺序重排。
-    未配置 OCR/视觉模型时跳过，不报错。"""
+    未配置多模态翻译模型时跳过，不报错。"""
     if not ocr_targets:
         return
     cfg = config_store.get()
-    if not (cfg.get("ocr_backend") == "unlimited" or cfg.get("vision_model") or cfg.get("use_mock")):
+    if not _multimodal_visual_enabled(cfg):
         return
     n = len(ocr_targets)
     for k, t in enumerate(ocr_targets):
@@ -1109,12 +1118,12 @@ async def _ocr_into_items(items: list[dict], ocr_targets: list[dict], progress) 
 
 async def _vlm_read_tables(items: list[dict], progress) -> None:
     """表格区域交视觉模型读成准确网格（替换 find_tables 的兜底网格）。
-    未配 vision_model（vision_table 返回 []）则保留兜底网格，不报错。读完删除裁剪图。"""
+    未配多模态翻译模型（vision_table 返回 []）则保留兜底网格，不报错。读完删除裁剪图。"""
     tbls = [it for it in items if it["type"] == "table"]
     if not tbls:
         return
     cfg = config_store.get()
-    use_vlm = bool(cfg.get("vision_model") or cfg.get("use_mock"))
+    use_vlm = _multimodal_visual_enabled(cfg)
     n = len(tbls)
     for k, it in enumerate(tbls):
         png = it.pop("png", None)

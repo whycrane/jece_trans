@@ -1,4 +1,7 @@
+import asyncio
 from pathlib import Path
+
+import core.doc_translator as doc_translator
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -34,3 +37,36 @@ def test_library_offers_all_verified_result_formats():
 
     for role in ("layout-pdf", "reader-pdf", "word", "images", "quality-html", "package"):
         assert f"/${{v.id}}/{role}" in script
+
+
+def test_pdf_visual_reading_uses_the_translation_model_without_legacy_vision_model(monkeypatch):
+    cfg = {
+        "use_mock": False,
+        "vision_model": "",
+        "ocr_backend": "vision",
+        "model_profiles": {"translation_model": {
+            "enabled": True,
+            "base_url": "http://intranet/v1",
+            "api_key": "secret",
+            "model": "multimodal",
+        }},
+    }
+
+    class FakeLLM:
+        async def ocr_extract(self, _png, _cfg):
+            return "Pump station"
+
+        async def vision_table(self, _png, _cfg):
+            return [["Tag", "Service"], ["FV-101", "Flow valve"]]
+
+    monkeypatch.setattr(doc_translator.config_store, "get", lambda: cfg)
+    monkeypatch.setattr(doc_translator, "llm", FakeLLM())
+    items = []
+    asyncio.run(doc_translator._ocr_into_items(
+        items, [{"page": 0, "rect": {"page": 0, "x": 0, "y": 0, "w": 100, "h": 100}, "png": b"image"}], None,
+    ))
+    table_items = [{"type": "table", "rows": [["fallback"]], "png": b"table"}]
+    asyncio.run(doc_translator._vlm_read_tables(table_items, None))
+
+    assert items[0]["text"] == "Pump station"
+    assert table_items[0]["rows"] == [["Tag", "Service"], ["FV-101", "Flow valve"]]

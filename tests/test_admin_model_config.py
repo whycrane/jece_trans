@@ -353,7 +353,7 @@ def test_admin_script_tests_two_mineru_capabilities_and_two_multimodal_capabilit
     assert "unlimited-ocr" not in test_all
 
 
-def test_workflow_cannot_activate_before_acceptance(tmp_path, monkeypatch, db_session):
+def test_legacy_workflow_activation_is_disabled(tmp_path, monkeypatch, db_session):
     _use_store(tmp_path, monkeypatch)
     admin = db_session.query(User).filter_by(username="accept.admin").one_or_none()
     if admin is None:
@@ -369,10 +369,10 @@ def test_workflow_cannot_activate_before_acceptance(tmp_path, monkeypatch, db_se
         app.dependency_overrides.clear()
 
     assert response.status_code == 409
-    assert response.json()["detail"] == "四模型自动验收尚未通过，不能开放生产流量"
+    assert response.json()["detail"] == "四模型工作流已停用"
 
 
-def test_admin_mode_requires_current_service_results(
+def test_legacy_production_acceptance_is_disabled(
     tmp_path, monkeypatch, db_session,
 ):
     _use_store(tmp_path, monkeypatch)
@@ -386,16 +386,12 @@ def test_admin_mode_requires_current_service_results(
     app.dependency_overrides[get_db] = lambda: db_session
     app.dependency_overrides[current_user] = lambda: admin
     try:
-        response = TestClient(app).post(
-            "/api/admin/workflow-activation", json={"mode": "admin"},
-        )
+        response = TestClient(app).post("/api/admin/production-acceptance")
     finally:
         app.dependency_overrides.clear()
 
-    assert response.status_code == 409
-    assert response.json()["detail"] == (
-        "必需模型服务能力测试尚未全部通过，不能启用仅管理员模式"
-    )
+    assert response.status_code == 410
+    assert response.json()["detail"] == "四模型生产自动验收已停用"
 
 
 def test_connected_services_allow_admin_without_acceptance(tmp_path, monkeypatch):
@@ -532,17 +528,17 @@ def test_passing_current_fingerprint_allows_canary_mode(tmp_path, monkeypatch):
     assert activated["four_model_workflow"]["mode"] == "canary"
 
 
-def test_workflow_for_request_routes_only_allowed_traffic():
+def test_legacy_four_model_workflow_never_routes_requests():
     cfg = {"four_model_workflow": {
         "mode": "canary", "canary_user_ids": ["u1"],
         "canary_document_kinds": [],
     }}
 
-    assert workflow_for_request(cfg, "u1", "pdf") == "four_model"
-    assert workflow_for_request(cfg, "u9", "pdf", username="u1") == "four_model"
+    assert workflow_for_request(cfg, "u1", "pdf") == "unavailable"
+    assert workflow_for_request(cfg, "u9", "pdf", username="u1") == "unavailable"
     assert workflow_for_request(cfg, "u2", "pdf") == "unavailable"
     cfg["four_model_workflow"]["mode"] = "admin"
-    assert workflow_for_request(cfg, "u2", "pdf", is_admin=True) == "four_model"
+    assert workflow_for_request(cfg, "u2", "pdf", is_admin=True) == "unavailable"
     assert workflow_for_request(cfg, "u2", "pdf") == "unavailable"
 
 
