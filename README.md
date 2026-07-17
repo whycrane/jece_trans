@@ -41,7 +41,7 @@ JCEC 翻译中心采用四服务 Compose 离线包（Web、RQ worker、PostgreSQ
 DOCKPILOT_BIN=/path/to/dockpilot scripts/build_dockpilot_bundle.sh
 ```
 
-最终产物将是 `dist/dockpilot/jcec-protrans-1.1.0.dpcompose.tar.gz`，上传到 DockPilot 的“Upload Compose”。当前仓库尚未生成该最终包；完整说明见 [docs/DOCKPILOT_DEPLOYMENT.md](docs/DOCKPILOT_DEPLOYMENT.md)。
+最终产物将是 `dist/dockpilot/jcec-protrans-1.2.0.dpcompose.tar.gz`，上传到 DockPilot 的“Upload Compose”。当前仓库尚未生成该最终包；完整说明见 [docs/DOCKPILOT_DEPLOYMENT.md](docs/DOCKPILOT_DEPLOYMENT.md)。
 
 Compose 会启动 Web、RQ worker、PostgreSQL 和 Redis。业务文件、数据库和队列分别使用 `app-data`、`postgres-data` 和 `redis-data` 命名卷，不依赖项目目录的 bind mount。反向代理启用 HTTPS 后将 `SESSION_HTTPS_ONLY=true`。
 
