@@ -170,6 +170,26 @@ def _translated_units(ir: DocumentIR):
                             block,
                         )
         elif block.type in {"figure", "chart", "drawing"}:
+            captions = block.structured_content.get("caption") or []
+            translated_captions = block.structured_content.get("translated_caption") or []
+            for index, source in enumerate(captions):
+                if str(source).strip():
+                    yield (
+                        f"{block.id}:caption:{index}",
+                        str(source),
+                        _at(translated_captions, index),
+                        block,
+                    )
+            footnotes = block.structured_content.get("footnote") or []
+            translated_footnotes = block.structured_content.get("translated_footnote") or []
+            for index, source in enumerate(footnotes):
+                if str(source).strip():
+                    yield (
+                        f"{block.id}:footnote:{index}",
+                        str(source),
+                        _at(translated_footnotes, index),
+                        block,
+                    )
             labels = block.structured_content.get("labels") or []
             translated = block.structured_content.get("translated_labels") or []
             for index, label in enumerate(labels):

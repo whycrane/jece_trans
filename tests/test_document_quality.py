@@ -80,3 +80,21 @@ def test_release_rejects_missing_required_artifact(tmp_path):
 
     with pytest.raises(PublicationBlocked, match="结果文件"):
         evaluate_release(ir, required_artifacts={"reader_pdf": tmp_path / "missing.pdf"})
+
+
+def test_release_checks_figure_caption_and_footnote_translation():
+    block = BlockIR(
+        "fig", "figure", 0, 0, [0, 0, 1, 1], locked=True,
+        structured_content={
+            "caption": ["Figure caption"],
+            "translated_caption": ["图题"],
+            "footnote": ["Figure footnote"],
+            "translated_footnote": ["图注"],
+        },
+    )
+    ir = DocumentIR("mineru", "1", "hash", 1, blocks=[block])
+
+    result = evaluate_release(ir, required_artifacts={})
+
+    assert result["translated_blocks"] == 2
+    assert result["translation_coverage"] == 1.0

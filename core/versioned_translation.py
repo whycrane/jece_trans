@@ -122,7 +122,7 @@ def version_signature(ir: DocumentIR, cfg: dict | None = None, glossary: dict | 
     return hashlib.sha256(payload.encode()).hexdigest()
 
 
-def _units(ir: DocumentIR) -> tuple[dict[str, str], dict[str, tuple]]:
+def translation_units(ir: DocumentIR) -> tuple[dict[str, str], dict[str, tuple]]:
     texts, slots = {}, {}
     for block in ir.blocks:
         if block.type in {"title", "paragraph", "equation"} and block.source_content.strip():
@@ -148,6 +148,10 @@ def _units(ir: DocumentIR) -> tuple[dict[str, str], dict[str, tuple]]:
                 if str(value).strip():
                     key = f"{block.id}:caption:{idx}"
                     texts[key], slots[key] = str(value), (block, "caption", idx)
+            for idx, value in enumerate(block.structured_content.get("footnote") or []):
+                if str(value).strip():
+                    key = f"{block.id}:footnote:{idx}"
+                    texts[key], slots[key] = str(value), (block, "footnote", idx)
             for idx, label in enumerate(block.structured_content.get("labels") or []):
                 value = label.get("text") if isinstance(label, dict) else str(label)
                 if value:
@@ -167,7 +171,7 @@ async def translate_ir(ir: DocumentIR, progress=None, cancelled=lambda: False,
     cfg = deepcopy(cfg) if cfg is not None else config_store.get()
     glossary = deepcopy(glossary) if glossary is not None else load_glossary()
     output = deepcopy(ir)
-    units, slots = _units(output)
+    units, slots = translation_units(output)
     if output.parser_name == "four-model-fusion":
         unlocked = [key for key, slot in slots.items() if not slot[0].locked]
         if unlocked:
@@ -300,7 +304,7 @@ async def translate_ir(ir: DocumentIR, progress=None, cancelled=lambda: False,
             [issue for issue in issues if issue != "english_residue"]
             if allow_partial_delivery else issues
         )
-        _assign(slots[key], translated, visible_issues)
+        assign_translation(slots[key], translated, visible_issues)
         if issues:
             failed.append({"id": key, "issues": issues})
         if progress:
@@ -427,7 +431,7 @@ async def _review_flagged(source: str, draft: str, issues: list[str], cfg: dict)
     return (response.choices[0].message.content or "").strip()
 
 
-def _assign(slot: tuple, value: str, issues: list[str]) -> None:
+def assign_translation(slot: tuple, value: str, issues: list[str]) -> None:
     block, kind, *indexes = slot
     block.translation_status = "warning" if issues else "done"
     if issues:
@@ -450,4 +454,8 @@ def _assign(slot: tuple, value: str, issues: list[str]) -> None:
     elif kind == "caption":
         source = block.structured_content.get("caption") or []
         target = block.structured_content.setdefault("translated_caption", [""] * len(source))
+        target[indexes[0]] = value
+    elif kind == "footnote":
+        source = block.structured_content.get("footnote") or []
+        target = block.structured_content.setdefault("translated_footnote", [""] * len(source))
         target[indexes[0]] = value
