@@ -78,6 +78,43 @@ def export_image_pairs(ir: DocumentIR, out_dir: Path, *, base_dir: Path) -> Imag
     return ImagePairResult(out_dir, image_map, exported, failed)
 
 
+def export_original_images(ir: DocumentIR, out_dir: Path, *, base_dir: Path) -> ImagePairResult:
+    """Copy trusted source visuals without generating translated overlays."""
+    original_dir = out_dir / "original"
+    original_dir.mkdir(parents=True, exist_ok=True)
+    records: list[dict] = []
+    exported: list[str] = []
+    failed: list[str] = []
+    used_names: set[str] = set()
+
+    for block in ir.blocks:
+        if block.type not in VISUAL_TYPES or not block.asset_ref:
+            continue
+        record = {
+            "block_id": block.id,
+            "original": "",
+            "translated": "",
+            "status": "failed",
+        }
+        try:
+            asset = _resolve_asset(base_dir, block.asset_ref)
+            name = _unique_name(asset.name or f"{block.id}.png", used_names, block.id)
+            shutil.copy2(asset, original_dir / name)
+            record.update(original=f"original/{name}", status="ok")
+            exported.append(block.id)
+        except (OSError, ValueError):
+            record["error"] = "图片资源不可用或不在受信目录内"
+            failed.append(block.id)
+        records.append(record)
+
+    image_map = out_dir / "image-map.json"
+    image_map.write_text(
+        json.dumps({"schema_version": 2, "images": records}, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    return ImagePairResult(out_dir, image_map, exported, failed)
+
+
 def _resolve_asset(base_dir: Path, asset_ref: str) -> Path:
     candidate = Path(asset_ref)
     if candidate.is_absolute() or any(part == ".." for part in candidate.parts):
@@ -106,7 +143,14 @@ def _unique_name(name: str, used: set[str], block_id: str) -> str:
     safe = Path(name).name or f"{block_id}.png"
     if safe in used:
         path = Path(safe)
-        safe = f"{path.stem}-{block_id}{path.suffix or '.png'}"
+        digest = hashlib.sha256(str(block_id).encode("utf-8")).hexdigest()[:10]
+        suffix = path.suffix or ".png"
+        candidate = f"{path.stem}-{digest}{suffix}"
+        counter = 2
+        while candidate in used:
+            candidate = f"{path.stem}-{digest}-{counter}{suffix}"
+            counter += 1
+        safe = candidate
     used.add(safe)
     return safe
 

@@ -14,10 +14,13 @@ from docx import Document
 from jinja2 import Environment, FileSystemLoader, select_autoescape
 
 
-INPUT_ROLES = {
+REQUIRED_INPUT_ROLES = {
     "source", "layout_pdf", "reader_pdf", "editable_docx", "bilingual_web", "images",
 }
-REQUIRED_ROLES = INPUT_ROLES | {"quality_html", "quality_json"}
+OPTIONAL_INPUT_ROLES = {"translated_markdown"}
+INPUT_ROLES = REQUIRED_INPUT_ROLES | OPTIONAL_INPUT_ROLES
+REQUIRED_ROLES = REQUIRED_INPUT_ROLES | {"quality_html", "quality_json"}
+ALLOWED_ROLES = REQUIRED_ROLES | OPTIONAL_INPUT_ROLES
 _SENSITIVE_KEY = re.compile(
     r"(?:api.?key|access.?key|token|secret|password|credential|base.?url|endpoint|server|host|address|uri)$",
     re.IGNORECASE,
@@ -50,7 +53,7 @@ class ManifestVerification:
 
 
 def build_package(value: PackageInput, output_root: Path) -> PackageResult:
-    missing = sorted(INPUT_ROLES - set(value.artifacts))
+    missing = sorted(REQUIRED_INPUT_ROLES - set(value.artifacts))
     unexpected = sorted(set(value.artifacts) - INPUT_ROLES)
     if missing or unexpected:
         raise ValueError(f"结果文件角色不完整：缺少={missing}，未知={unexpected}")
@@ -71,7 +74,7 @@ def build_package(value: PackageInput, output_root: Path) -> PackageResult:
 
     for role, path in targets.items():
         _validate_artifact(role, path)
-    records = [artifact_record(role, targets[role], output_root) for role in sorted(REQUIRED_ROLES)]
+    records = [artifact_record(role, targets[role], output_root) for role in sorted(targets)]
     manifest_data = {
         "schema_version": 1,
         "source_name": Path(value.source_name).name,
@@ -126,8 +129,10 @@ def verify_manifest(manifest_path: Path) -> ManifestVerification:
     if not isinstance(records, list):
         return ManifestVerification(False, ("清单缺少 artifacts",))
     roles = {str(record.get("role")) for record in records if isinstance(record, dict)}
-    if roles != REQUIRED_ROLES:
+    if not REQUIRED_ROLES.issubset(roles):
         errors.append("清单角色不完整")
+    if roles - ALLOWED_ROLES:
+        errors.append("清单包含未知角色")
     for record in records:
         if not isinstance(record, dict):
             errors.append("清单包含非法记录")
@@ -211,6 +216,11 @@ def _copy_inputs(value: PackageInput, root: Path) -> dict[str, Path]:
     shutil.copytree(Path(value.artifacts["bilingual_web"]).parent, targets["bilingual_web"])
     shutil.copytree(Path(value.artifacts["images"]).parent, targets["images"])
     _write_deterministic_zip(targets["images"], targets["images"] / "图片对照.zip")
+    if "translated_markdown" in value.artifacts:
+        target = root / "outputs" / "中文译文.md"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(value.artifacts["translated_markdown"], target)
+        targets["translated_markdown"] = target
     return targets
 
 
@@ -263,6 +273,11 @@ def _validate_artifact(role: str, path: Path) -> None:
     elif role == "quality_html":
         if "<html" not in path.read_text(encoding="utf-8").lower():
             raise ValueError("质量报告 HTML 无效")
+    elif role == "translated_markdown":
+        try:
+            path.read_text(encoding="utf-8")
+        except UnicodeDecodeError as exc:
+            raise ValueError("中文译文 Markdown 不是 UTF-8") from exc
 
 
 def _validate_source_document(path: Path) -> None:

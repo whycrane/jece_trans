@@ -1,0 +1,86 @@
+from pathlib import Path
+
+from core.document_ir import BlockIR, DocumentIR, PageIR
+from core.pdf_markdown import export_translated_markdown
+
+
+def _ir(*blocks: BlockIR, pages: list[PageIR] | None = None) -> DocumentIR:
+    pages = pages or [PageIR(0, 100, 100)]
+    return DocumentIR("mineru", "1", "hash", len(pages), pages, list(blocks))
+
+
+def test_markdown_is_page_scoped_sorted_and_includes_empty_pages(tmp_path: Path):
+    ir = _ir(
+        BlockIR("late", "paragraph", 1, 2, [0, 0, 1, 1], source_content="late"),
+        BlockIR("title", "title", 0, 0, [0, 0, 1, 1], source_content="Title",
+                translation="标题", structured_content={"level": 9}),
+        BlockIR("early", "paragraph", 1, 1, [0, 0, 1, 1], source_content="early",
+                translation="较早"),
+        pages=[PageIR(2, 100, 100), PageIR(0, 100, 100), PageIR(1, 100, 100)],
+    )
+
+    path = export_translated_markdown(ir, tmp_path / "中文译文.md")
+
+    content = path.read_text(encoding="utf-8")
+    assert content.startswith("<!-- page:1 -->\n\n## 第 1 页\n\n###### 标题")
+    assert content.index("<!-- page:1 -->") < content.index("<!-- page:2 -->") < content.index("<!-- page:3 -->")
+    assert content.index("较早") < content.index("late")
+    assert content.endswith("\n")
+
+
+def test_markdown_renders_images_failed_page_warnings_and_footnotes(tmp_path: Path):
+    block = BlockIR(
+        "fallback", "figure", 0, 0, [0, 0, 1000, 1000],
+        asset_ref="assets/page preview 1.png",
+        warnings=["第1页未提取到有效内容"],
+        structured_content={
+            "unparsed_page": True,
+            "caption": ["Original caption"],
+            "translated_caption": ["原始图注"],
+            "footnote": ["Original note"],
+            "translated_footnote": ["中文脚注"],
+        },
+    )
+
+    content = export_translated_markdown(
+        _ir(block, pages=[PageIR(0, 100, 100, "failed", ["请查看原始页面"])]),
+        tmp_path / "out.md",
+    ).read_text(encoding="utf-8")
+
+    assert content.index("> ⚠ 第1页未提取到有效内容") < content.index("![原始图片]")
+    assert "> ⚠ 请查看原始页面" in content
+    assert "![原始图片](assets/page%20preview%201.png)" in content
+    assert "原始图注" in content
+    assert "中文脚注" in content
+
+
+def test_markdown_table_is_rectangular_and_escapes_pipe_and_newline(tmp_path: Path):
+    table = BlockIR(
+        "table", "table", 0, 0, [0, 0, 1, 1],
+        structured_content={"translated_rows": [["A|B", "line 1\nline 2"], ["only"]]},
+    )
+
+    content = export_translated_markdown(_ir(table), tmp_path / "out.md").read_text(encoding="utf-8")
+
+    assert "| A\\|B | line 1<br>line 2 |" in content
+    assert "| --- | --- |" in content
+    assert "| only |  |" in content
+
+
+def test_markdown_rejects_unsafe_image_reference_and_unknown_blocks_emit_only_warning(tmp_path: Path):
+    unsafe = BlockIR(
+        "unsafe", "figure", 0, 0, [0, 0, 1, 1],
+        asset_ref="../secret.png", warnings=["图片路径不可用"],
+        structured_content={"caption": ["保留图注"]},
+    )
+    unknown = BlockIR("unknown", "paragraph", 0, 1, [0, 0, 1, 1], source_content="unknown source must not render")
+    unknown.type = "custom"
+    unknown.warnings = ["未知内容块"]
+
+    content = export_translated_markdown(_ir(unsafe, unknown), tmp_path / "out.md").read_text(encoding="utf-8")
+
+    assert "secret.png" not in content
+    assert "保留图注" in content
+    assert "unknown source must not render" not in content
+    assert "> ⚠ 图片路径不可用" in content
+    assert "> ⚠ 未知内容块" in content

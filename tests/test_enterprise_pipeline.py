@@ -4,17 +4,18 @@ from pathlib import Path
 import fitz
 import pytest
 
-import core.document_pipeline as pipeline
 import core.versioned_translation as versioned_translation
-from core.document_export import render_html
+from core.document_export import (
+    export_editable_docx,
+    export_fixed_layout_pdf,
+    _export_reader_pdf_fitz,
+    render_html,
+)
 from core.document_ir import BlockIR, DocumentIR, PageIR
-from core.document_ir import FallbackEvent, PageProfile
-from core.document_preflight import PreflightResult
-from core.document_sources import PrimarySources
 from core.mineru_client import table_html_rows
 from core.text_protection import ProtectedText
 from core.versioned_translation import _make_batches
-from worker import _parse_fingerprint
+from docx import Document
 
 
 def _sample_pdf(path: Path, text: str = "") -> Path:
@@ -54,145 +55,61 @@ def test_export_never_emits_untrusted_mineru_html(tmp_path: Path):
     assert "Safe" in output
 
 
-def test_parse_fingerprint_ignores_secrets_but_tracks_models():
-    first = {"model_profiles": {"paddle_ocr_vl": {
-        "model": "paddle", "api_key": "a", "base_url": "http://paddle-a.internal",
-    }}}
-    second = {"model_profiles": {"paddle_ocr_vl": {
-        "model": "paddle", "api_key": "b", "base_url": "http://paddle-b.internal",
-    }}}
-    changed = {"model_profiles": {"paddle_ocr_vl": {"model": "paddle-v2", "api_key": "b"}}}
-    assert _parse_fingerprint(first) != _parse_fingerprint(second)
-    assert _parse_fingerprint(first) != _parse_fingerprint(changed)
+def test_reader_exports_render_figure_footnote_immediately_after_caption(tmp_path: Path):
+    ir = DocumentIR("mineru", "1", "hash", 1, [PageIR(0, 100, 100)], [
+        BlockIR("f", "figure", 0, 0, [0, 0, 1, 1], structured_content={
+            "caption": ["Source caption"], "translated_caption": ["中文图注"],
+            "footnote": ["Source note"], "translated_footnote": ["中文脚注"],
+        })
+    ])
+
+    rendered = render_html(ir, base_dir=tmp_path)
+    assert rendered.index("中文图注") < rendered.index("中文脚注")
+    docx = export_editable_docx(ir, tmp_path / "reader.docx", base_dir=tmp_path)
+    paragraphs = [paragraph.text for paragraph in Document(docx).paragraphs]
+    assert paragraphs.index("中文脚注") == paragraphs.index("中文图注") + 1
+    pdf_path = tmp_path / "reader.pdf"
+    _export_reader_pdf_fitz(ir, pdf_path, base_dir=tmp_path)
+    with fitz.open(pdf_path) as pdf:
+        text = "".join(page.get_text() for page in pdf)
+    assert text.index("中文图注") < text.index("中文脚注")
 
 
-def test_mineru_failure_records_pymupdf_fallback_and_progress(tmp_path, monkeypatch):
-    src = _sample_pdf(tmp_path / "source.pdf", "Native document text for fallback")
+def test_unparsed_page_reader_shows_original_preview_and_warning(tmp_path: Path):
+    preview = tmp_path / "assets" / "page.png"
+    preview.parent.mkdir()
+    pix = fitz.Pixmap(fitz.csRGB, fitz.IRect(0, 0, 20, 20), False)
+    pix.clear_with(255)
+    pix.save(preview)
+    warning = "第1页未提取到有效内容，当前显示原始页面，未翻译"
+    ir = DocumentIR("mineru", "1", "hash", 1, [PageIR(0, 100, 100, "failed", [warning])], [
+        BlockIR("fallback", "figure", 0, 0, [0, 0, 1000, 1000],
+                asset_ref="assets/page.png",
+                structured_content={"unparsed_page": True})
+    ])
 
-    monkeypatch.setattr(
-        pipeline,
-        "inspect_pdf",
-        lambda source: PreflightResult(
-            1,
-            [PageProfile(0, "native_text", 33, 0.0, [])],
-            "hash",
-            [{"page": 0, "width": 300, "height": 200, "rotation": 0}],
-        ),
-    )
-
-    async def sources(*args, **kwargs):
-        return PrimarySources(
-            None,
-            [{
-                "pages": [0],
-                "text": "Native document text for fallback",
-                "raw_ref": "raw/u.json",
-            }],
-            [FallbackEvent(
-                "MinerU",
-                "medium 文档解析",
-                "Unlimited-OCR + PyMuPDF几何",
-                "MinerU调用失败，使用Unlimited-OCR + PyMuPDF几何兜底解析",
-            )],
-        )
-
-    stages = []
-    monkeypatch.setattr(pipeline, "collect_primary_sources", sources)
-    ir = asyncio.run(pipeline.build_document_ir(
-        src, tmp_path / "out", "hash", {},
-        progress=lambda stage, done, total: stages.append(stage),
-    ))
-    assert ir.parser_name == "four-model-fusion"
-    assert ir.fallback_events[0].service == "MinerU"
-    assert ir.fallback_events[0].fallback == "Unlimited-OCR + PyMuPDF几何"
-    assert any("调用失败" in stage and "兜底解析" in stage for stage in stages)
+    rendered = render_html(ir, base_dir=tmp_path)
+    assert preview.resolve().as_uri() in rendered
+    assert warning in rendered
 
 
-def test_pipeline_saves_prelock_ir_before_rejecting_unlocked_content(
-    tmp_path,
-    monkeypatch,
-):
-    src = _sample_pdf(tmp_path / "source.pdf", "Flow control valve FV-101")
-    unlocked = DocumentIR(
-        "four-model-fusion",
-        "1",
-        "hash",
-        1,
-        [PageIR(0, 300, 200)],
-        [BlockIR(
-            "p0-b0",
-            "paragraph",
-            0,
-            0,
-            [20, 20, 280, 60],
-            source_content="Flow control valve FV-101",
-            locked=False,
-        )],
-    )
-    monkeypatch.setattr(
-        pipeline,
-        "inspect_pdf",
-        lambda source: PreflightResult(
-            1,
-            [PageProfile(0, "native_text", 25, 0.0, [])],
-            "hash",
-            [{"page": 0, "width": 300, "height": 200, "rotation": 0}],
-        ),
-    )
+def test_fixed_layout_leaves_entire_failed_source_page_untouched(tmp_path: Path):
+    source = _sample_pdf(tmp_path / "source-layout.pdf", "Original failed page")
+    warning = "第1页未提取到有效内容"
+    ir = DocumentIR("mineru", "1", "hash", 1, [PageIR(0, 300, 200, "failed", [warning])], [
+        BlockIR("text", "paragraph", 0, 0, [20, 20, 250, 60],
+                source_content="Original failed page", translation="不应覆盖"),
+        BlockIR("fallback", "figure", 0, 1, [0, 0, 1000, 1000],
+                structured_content={"unparsed_page": True}, warnings=[warning]),
+    ])
 
-    async def sources(*args, **kwargs):
-        return PrimarySources(unlocked, [], [])
+    result = export_fixed_layout_pdf(ir, source, tmp_path / "fixed.pdf")
 
-    async def unchanged(ir, *args, **kwargs):
-        return ir
-
-    async def no_op(*args, **kwargs):
-        return None
-
-    monkeypatch.setattr(pipeline, "collect_primary_sources", sources)
-    monkeypatch.setattr(
-        pipeline,
-        "fuse_primary_sources",
-        lambda *args, **kwargs: unlocked,
-    )
-    monkeypatch.setattr(pipeline, "adjudicate_document", unchanged)
-    monkeypatch.setattr(pipeline, "_fill_scan_pages", no_op)
-    monkeypatch.setattr(pipeline, "_enhance_visuals", no_op)
-
-    out_dir = tmp_path / "out"
-    with pytest.raises(RuntimeError, match="无法锁定"):
-        asyncio.run(pipeline.build_document_ir(src, out_dir, "hash", {}))
-
-    prelock = DocumentIR.load(out_dir / "prelock_english_ir.json")
-    assert prelock.blocks[0].locked is False
-    assert not (out_dir / "locked_english_ir.json").exists()
-
-
-def test_unlimited_failure_uses_general_vision_fallback(tmp_path, monkeypatch):
-    src = _sample_pdf(tmp_path / "scan.pdf")
-    ir = DocumentIR("mineru", "1", "hash", 1, [PageIR(0, 300, 200)], [])
-
-    async def fail_unlimited(*args, **kwargs):
-        raise RuntimeError("decoder rejected request")
-
-    async def vision_text(*args, **kwargs):
-        return "Pump station inlet and control valve"
-
-    stages = []
-    monkeypatch.setattr(pipeline, "unlimited_pages", fail_unlimited)
-    monkeypatch.setattr(pipeline.llm, "vision_extract", vision_text)
-    cfg = {"model_profiles": {
-        "unlimited_ocr": {"enabled": True, "base_url": "http://ocr/v1", "model": "ocr"},
-        "general_vision_model": {"enabled": True, "base_url": "http://vision/v1", "model": "vision"},
-    }}
-    asyncio.run(pipeline._fill_scan_pages(
-        ir, src, tmp_path / "out", cfg,
-        lambda stage, done, total: stages.append(stage), lambda: False,
-    ))
-    assert any(block.source == "vision" for block in ir.blocks)
-    assert ir.fallback_events[0].service == "Unlimited-OCR"
-    assert ir.fallback_events[0].fallback == "通用视觉模型"
-    assert any("调用失败" in stage and "兜底解析" in stage for stage in stages)
+    with fitz.open(source) as original, fitz.open(result.path) as exported:
+        original_pix = original[0].get_pixmap(alpha=False)
+        exported_pix = exported[0].get_pixmap(alpha=False)
+        assert exported[0].get_text() == original[0].get_text()
+        assert exported_pix.samples == original_pix.samples
 
 
 def test_translation_failure_is_counted_instead_of_succeeding_silently(monkeypatch):

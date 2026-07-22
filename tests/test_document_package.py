@@ -3,6 +3,7 @@ from pathlib import Path
 import zipfile
 
 import fitz
+import pytest
 from docx import Document
 
 from core.document_export import (
@@ -192,6 +193,56 @@ def test_package_accepts_utf8_text_as_source_artifact(tmp_path):
 
     assert verify_manifest(result.manifest).ok is True
     assert (result.root / "source/source.md").read_text(encoding="utf-8") == "Flow meter"
+
+
+def test_package_accepts_optional_translated_markdown(tmp_path):
+    package = _package_input(tmp_path)
+    markdown = tmp_path / "translated.md"
+    markdown.write_text("<!-- page:1 -->\n\n## 第 1 页\n\n中文\n", encoding="utf-8")
+    package.artifacts["translated_markdown"] = markdown
+
+    result = build_package(package, tmp_path / "publish")
+    manifest = json.loads(result.manifest.read_text(encoding="utf-8"))
+
+    assert (result.root / "outputs/中文译文.md").read_text(encoding="utf-8") == markdown.read_text(encoding="utf-8")
+    assert "translated_markdown" in {item["role"] for item in manifest["artifacts"]}
+    assert verify_manifest(result.manifest).ok is True
+
+
+def test_package_still_rejects_missing_required_and_unknown_roles(tmp_path):
+    (tmp_path / "missing").mkdir()
+    missing = _package_input(tmp_path / "missing")
+    missing.artifacts.pop("images")
+    with pytest.raises(ValueError, match="缺少"):
+        build_package(missing, tmp_path / "missing-publish")
+
+    (tmp_path / "unknown").mkdir()
+    unknown = _package_input(tmp_path / "unknown")
+    extra = unknown.source_root / "extra.txt"
+    extra.write_text("extra", encoding="utf-8")
+    unknown.artifacts["unexpected"] = extra
+    with pytest.raises(ValueError, match="未知"):
+        build_package(unknown, tmp_path / "unknown-publish")
+
+
+def test_manifest_verifier_rejects_missing_required_and_unknown_roles(tmp_path):
+    missing = build_package(_package_input(tmp_path), tmp_path / "publish-missing")
+    data = json.loads(missing.manifest.read_text(encoding="utf-8"))
+    data["artifacts"] = [record for record in data["artifacts"] if record["role"] != "images"]
+    missing.manifest.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    assert verify_manifest(missing.manifest).ok is False
+
+    unknown_root = tmp_path / "unknown-case"
+    unknown_root.mkdir()
+    unknown = build_package(_package_input(unknown_root), tmp_path / "publish-unknown")
+    data = json.loads(unknown.manifest.read_text(encoding="utf-8"))
+    extra = dict(data["artifacts"][0])
+    extra["role"] = "unexpected"
+    data["artifacts"].append(extra)
+    unknown.manifest.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    verification = verify_manifest(unknown.manifest)
+    assert verification.ok is False
+    assert any("未知角色" in error for error in verification.errors)
 
 
 def test_manifest_and_report_never_contain_credentials_or_internal_urls(tmp_path):

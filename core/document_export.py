@@ -58,10 +58,18 @@ def render_html(ir: DocumentIR, *, base_dir: Path) -> str:
             parts.append("<figure>")
             if asset and asset.exists():
                 parts.append(f"<img src='{asset.resolve().as_uri()}'>")
-            captions = block.structured_content.get("translated_caption") or block.structured_content.get("caption") or []
+            unparsed_page = bool(block.structured_content.get("unparsed_page"))
+            captions = [] if unparsed_page else _structured_values(
+                block, "translated_caption", "caption"
+            )
             if captions:
                 parts.append("".join(f"<figcaption>{html.escape(str(x))}</figcaption>" for x in captions))
-            labels = block.structured_content.get("translated_labels") or []
+            footnotes = [] if unparsed_page else _structured_values(
+                block, "translated_footnote", "footnote"
+            )
+            if footnotes:
+                parts.append("".join(f"<figcaption class='footnote'>{html.escape(str(x))}</figcaption>" for x in footnotes))
+            labels = [] if unparsed_page else block.structured_content.get("translated_labels") or []
             originals = block.structured_content.get("labels") or []
             if labels:
                 parts.append("<table><tr><th>原文标注</th><th>中文</th></tr>")
@@ -69,12 +77,13 @@ def render_html(ir: DocumentIR, *, base_dir: Path) -> str:
                     original = originals[idx].get("text", "") if idx < len(originals) and isinstance(originals[idx], dict) else ""
                     parts.append(f"<tr><td>{html.escape(str(original))}</td><td>{html.escape(str(value))}</td></tr>")
                 parts.append("</table>")
-            analysis = block.structured_content.get("translated_analysis") or block.structured_content.get("analysis")
+            analysis = None if unparsed_page else block.structured_content.get("translated_analysis") or block.structured_content.get("analysis")
             if analysis:
                 parts.append(f"<figcaption>{html.escape(str(analysis))}</figcaption>")
             parts.append("</figure>")
-        if block.warnings:
-            parts.append(f"<div class='warning'>需复核：{html.escape('；'.join(block.warnings))}</div>")
+        messages = _export_warnings(ir, block)
+        if messages:
+            parts.append(f"<div class='warning'>需复核：{html.escape('；'.join(messages))}</div>")
     parts.append("</body></html>")
     return "".join(parts)
 
@@ -104,7 +113,7 @@ def export_editable_docx(ir: DocumentIR, dst: Path, *, base_dir: Path) -> Path:
     document = Document()
     for block in sorted(ir.blocks, key=lambda item: (item.page, item.order)):
         anchor = _append_docx_block(document, block, base_dir)
-        messages = list(block.warnings)
+        messages = _export_warnings(ir, block)
         if block.translation_status not in {"pending", "translated", "not_required"}:
             messages.append(f"翻译状态：{block.translation_status}")
         if messages and anchor is not None:
@@ -158,10 +167,14 @@ def _append_docx_block(document: Document, block, base_dir: Path):
             anchor = run
         else:
             anchor = paragraph.add_run("[原图资源不可用]")
-        captions = block.structured_content.get("translated_caption") or block.structured_content.get("caption") or []
+        unparsed_page = bool(block.structured_content.get("unparsed_page"))
+        captions = [] if unparsed_page else _structured_values(block, "translated_caption", "caption")
         if captions:
             document.add_paragraph(" ".join(str(value) for value in captions), style="Caption")
-        labels = block.structured_content.get("translated_labels") or []
+        footnotes = [] if unparsed_page else _structured_values(block, "translated_footnote", "footnote")
+        for footnote in footnotes:
+            document.add_paragraph(str(footnote), style="Caption")
+        labels = [] if unparsed_page else block.structured_content.get("translated_labels") or []
         originals = block.structured_content.get("labels") or []
         if labels:
             table = document.add_table(rows=len(labels) + 1, cols=2)
@@ -223,7 +236,14 @@ def _copy_web_assets(ir: DocumentIR, dst_dir: Path, base_dir: Path) -> None:
 def export_fixed_layout_pdf(ir: DocumentIR, source: Path, dst: Path) -> FixedLayoutResult:
     from core.doc_translator import export_ir_layout_pdf
 
-    path, shortened = export_ir_layout_pdf(ir, source, dst)
+    failed_pages = {
+        block.page for block in ir.blocks
+        if block.type in {"figure", "chart", "drawing"}
+        and block.structured_content.get("unparsed_page")
+    }
+    render_ir = DocumentIR.from_dict(ir.to_dict())
+    render_ir.blocks = [block for block in render_ir.blocks if block.page not in failed_pages]
+    path, shortened = export_ir_layout_pdf(render_ir, source, dst)
     return FixedLayoutResult(path, shortened)
 
 
@@ -279,9 +299,10 @@ def _export_reader_pdf_fitz(ir: DocumentIR, dst: Path, *, base_dir: Path) -> Non
             elif block.type == "equation":
                 add_text(block.translation or block.structured_content.get("latex") or block.source_content, 11, 10)
             elif block.type in {"figure", "chart", "drawing"}:
-                asset = Path(block.asset_ref or "")
-                if asset and not asset.is_absolute():
-                    asset = base_dir / asset
+                try:
+                    asset = _resolve_asset(base_dir, block.asset_ref) if block.asset_ref else Path("")
+                except (ValueError, OSError):
+                    asset = Path("")
                 if asset.is_file():
                     pix = fitz.Pixmap(str(asset))
                     draw_width = min(width - 2 * margin, float(pix.width))
@@ -292,17 +313,22 @@ def _export_reader_pdf_fitz(ir: DocumentIR, dst: Path, *, base_dir: Path) -> Non
                     ensure_page(draw_height + 12)
                     page.insert_image(fitz.Rect(margin, y, margin + draw_width, y + draw_height), pixmap=pix)
                     y += draw_height + 8
-                captions = block.structured_content.get("translated_caption") or block.structured_content.get("caption") or []
+                unparsed_page = bool(block.structured_content.get("unparsed_page"))
+                captions = [] if unparsed_page else _structured_values(block, "translated_caption", "caption")
                 for caption in captions:
                     add_text(caption, 9, 3, color=(0.25, 0.31, 0.4))
-                labels = block.structured_content.get("translated_labels") or []
+                footnotes = [] if unparsed_page else _structured_values(block, "translated_footnote", "footnote")
+                for footnote in footnotes:
+                    add_text(footnote, 8.5, 3, color=(0.35, 0.39, 0.45))
+                labels = [] if unparsed_page else block.structured_content.get("translated_labels") or []
                 originals = block.structured_content.get("labels") or []
                 for index, value in enumerate(labels):
                     raw = originals[index] if index < len(originals) else ""
                     source = raw.get("text", "") if isinstance(raw, dict) else raw
                     add_text(f"{source}  →  {value}", 8.5, 2)
-            if block.warnings:
-                add_text("需复核：" + "；".join(block.warnings), 8, 6, color=(0.62, 0.32, 0))
+            messages = _export_warnings(ir, block)
+            if messages:
+                add_text("需复核：" + "；".join(messages), 8, 6, color=(0.62, 0.32, 0))
         if pdf.page_count == 0:
             ensure_page()
         pdf.save(dst, garbage=3, deflate=True)
@@ -328,3 +354,16 @@ def _wrap_pdf_text(text: str, width: float, size: float) -> list[str]:
     if current or not lines:
         lines.append(current)
     return lines
+
+
+def _structured_values(block, translated_key: str, source_key: str) -> list:
+    values = block.structured_content.get(translated_key) or block.structured_content.get(source_key) or []
+    return list(values) if isinstance(values, (list, tuple)) else [values]
+
+
+def _export_warnings(ir: DocumentIR, block) -> list[str]:
+    values = list(block.warnings)
+    if block.structured_content.get("unparsed_page"):
+        page = next((page for page in ir.pages if page.index == block.page), None)
+        values = [*((page.warnings if page else []) or []), *values]
+    return list(dict.fromkeys(str(value) for value in values if str(value)))
