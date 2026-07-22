@@ -1,5 +1,7 @@
 import json
 from pathlib import Path
+import re
+from urllib.parse import unquote
 import zipfile
 
 import fitz
@@ -13,8 +15,10 @@ from core.document_export import (
     export_reader_pdf,
 )
 from core.document_images import export_image_pairs
+from core.document_images import export_original_images
 from core.document_ir import BlockIR, DocumentIR, PageIR
 from core.document_package import PackageInput, build_package, verify_manifest
+from core.pdf_markdown import export_translated_markdown
 
 
 def _ir(*blocks: BlockIR, pages=None) -> DocumentIR:
@@ -135,6 +139,24 @@ def test_reader_pdf_and_offline_web_contain_full_translation(tmp_path):
     assert (tmp_path / "offline/formula_renderer.js").is_file()
 
 
+def test_offline_reader_does_not_double_prefix_normalized_asset_paths(tmp_path):
+    asset = tmp_path / "assets" / "preview.png"
+    asset.parent.mkdir()
+    asset.write_bytes(b"preview")
+    ir = _ir(BlockIR(
+        "preview", "figure", 0, 0, [0, 0, 1, 1], asset_ref="assets/preview.png",
+    ))
+
+    export_bilingual_web(ir, tmp_path / "offline", base_dir=tmp_path)
+    script = (tmp_path / "offline/offline_reader.js").read_text(encoding="utf-8")
+
+    assert (tmp_path / "offline/assets/preview.png").is_file()
+    assert "normalizeAssetUrl" in script
+    assert 'img.src = "assets/" +' not in script
+    assert 'parts[0] === "assets"' in script
+    assert "img.src = source" in script
+
+
 def _package_input(tmp_path, injected=None, source_suffix=".pdf"):
     artifacts = {
         "source": tmp_path / f"source{source_suffix}",
@@ -207,6 +229,64 @@ def test_package_accepts_optional_translated_markdown(tmp_path):
     assert (result.root / "outputs/中文译文.md").read_text(encoding="utf-8") == markdown.read_text(encoding="utf-8")
     assert "translated_markdown" in {item["role"] for item in manifest["artifacts"]}
     assert verify_manifest(result.manifest).ok is True
+
+
+def test_packaged_markdown_image_links_resolve_for_spaces_duplicates_and_failed_page(tmp_path):
+    assets = tmp_path / "assets"
+    nested = tmp_path / "nested"
+    assets.mkdir()
+    nested.mkdir()
+    (assets / "same name.png").write_bytes(b"first")
+    (nested / "same name.png").write_bytes(b"second")
+    preview = assets / "failed page.png"
+    preview.write_bytes(b"preview")
+    warning = "第2页未提取到有效内容，当前显示原始页面，未翻译"
+    ir = _ir(
+        BlockIR("first", "figure", 0, 0, [0, 0, 1, 1], asset_ref="assets/same name.png"),
+        BlockIR("second", "chart", 0, 1, [0, 0, 1, 1], asset_ref="nested/same name.png"),
+        BlockIR("failed", "figure", 1, 0, [0, 0, 1000, 1000],
+                asset_ref="assets/failed page.png", warnings=[warning],
+                structured_content={"unparsed_page": True}),
+        pages=[PageIR(0, 100, 100), PageIR(1, 100, 100, "failed", [warning])],
+    )
+    images = export_original_images(ir, tmp_path / "generated-images", base_dir=tmp_path)
+    markdown = export_translated_markdown(ir, tmp_path / "generated.md")
+    package = _package_input(tmp_path)
+    package.artifacts["images"] = images.image_map
+    package.artifacts["translated_markdown"] = markdown
+
+    result = build_package(package, tmp_path / "publish")
+    packaged_markdown = result.root / "outputs/中文译文.md"
+    content = packaged_markdown.read_text(encoding="utf-8")
+    links = re.findall(r"!\[[^]]*]\(([^)]+)\)", content)
+
+    assert len(links) == 3
+    assert len(set(links)) == 3
+    assert any("%20" in link for link in links)
+    assert all((packaged_markdown.parent / unquote(link)).resolve().is_file() for link in links)
+    assert warning in content
+
+
+def test_packaged_markdown_does_not_reassign_missing_image_to_next_block(tmp_path):
+    asset = tmp_path / "assets" / "available.png"
+    asset.parent.mkdir()
+    asset.write_bytes(b"available")
+    ir = _ir(
+        BlockIR("missing", "figure", 0, 0, [0, 0, 1, 1], asset_ref="assets/missing.png"),
+        BlockIR("available", "figure", 0, 1, [0, 0, 1, 1], asset_ref="assets/available.png"),
+    )
+    images = export_original_images(ir, tmp_path / "generated-images", base_dir=tmp_path)
+    markdown = export_translated_markdown(ir, tmp_path / "generated.md")
+    package = _package_input(tmp_path)
+    package.artifacts.update(images=images.image_map, translated_markdown=markdown)
+
+    result = build_package(package, tmp_path / "publish")
+    content = (result.root / "outputs/中文译文.md").read_text(encoding="utf-8")
+
+    assert content.count("![原始图片]") == 1
+    assert "available.png" in content
+    assert "missing.png" not in content
+    assert "原始图片资源不可用" in content
 
 
 def test_package_still_rejects_missing_required_and_unknown_roles(tmp_path):

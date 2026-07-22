@@ -4,6 +4,7 @@ from __future__ import annotations
 from pathlib import Path
 from urllib.parse import quote
 
+from core.document_images import original_image_name_map
 from core.document_ir import DocumentIR
 
 
@@ -15,6 +16,7 @@ def export_translated_markdown(ir: DocumentIR, destination: Path) -> Path:
     """Write translated Markdown while retaining stable PDF page boundaries."""
     destination.parent.mkdir(parents=True, exist_ok=True)
     blocks_by_page: dict[int, list] = {}
+    image_names = original_image_name_map(ir)
     for block in sorted(ir.blocks, key=lambda value: (value.page, value.order, value.id)):
         blocks_by_page.setdefault(block.page, []).append(block)
 
@@ -23,7 +25,7 @@ def export_translated_markdown(ir: DocumentIR, destination: Path) -> Path:
         number = page.index + 1
         lines.extend([f"<!-- page:{number} -->", "", f"## 第 {number} 页", ""])
         for block in blocks_by_page.get(page.index, []):
-            lines.extend(_render_block(block, page.warnings))
+            lines.extend(_render_block(block, page.warnings, image_names.get(block.id, "")))
         while lines and lines[-1] == "":
             lines.pop()
         lines.extend(["", ""])
@@ -37,7 +39,7 @@ def _write_lines(destination: Path, lines: list[str]) -> Path:
     return destination
 
 
-def _render_block(block, page_warnings=None) -> list[str]:
+def _render_block(block, page_warnings=None, image_name: str = "") -> list[str]:
     raw_warnings = list(block.warnings)
     if block.structured_content.get("unparsed_page"):
         raw_warnings = list(dict.fromkeys([*(page_warnings or []), *raw_warnings]))
@@ -48,11 +50,12 @@ def _render_block(block, page_warnings=None) -> list[str]:
     if block.type in _VISUAL_TYPES:
         asset_ref = _safe_asset_ref(block.asset_ref)
         content: list[str] = []
-        if not asset_ref:
+        if not asset_ref or not image_name:
             if not warnings:
                 warnings = ["> ⚠ 图片路径不可用"]
         else:
-            content.extend([f"![原始图片]({quote(asset_ref, safe='/')})", ""])
+            packaged_ref = f"../images/original/{image_name}"
+            content.extend([f"![原始图片]({quote(packaged_ref, safe='/')})", ""])
         content.extend(_text_lines(
             block.structured_content.get("translated_caption")
             or block.structured_content.get("caption")
@@ -126,7 +129,7 @@ def _markdown_table(raw_rows) -> list[str]:
     padded = [row + [""] * (width - len(row)) for row in rows]
 
     def row(values) -> str:
-        cells = [str(value or "").replace("|", r"\|").replace("\r\n", "<br>").replace("\r", "<br>").replace("\n", "<br>") for value in values]
+        cells = [str(value or "").replace("|", "&#124;").replace("\r\n", "<br>").replace("\r", "<br>").replace("\n", "<br>") for value in values]
         return "| " + " | ".join(cells) + " |"
 
     return [row(padded[0]), row(["---"] * width), *(row(values) for values in padded[1:]), ""]

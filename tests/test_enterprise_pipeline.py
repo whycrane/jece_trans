@@ -91,6 +91,16 @@ def test_unparsed_page_reader_shows_original_preview_and_warning(tmp_path: Path)
     rendered = render_html(ir, base_dir=tmp_path)
     assert preview.resolve().as_uri() in rendered
     assert warning in rendered
+    assert rendered.index(warning) < rendered.index(preview.resolve().as_uri())
+    assert rendered.count(warning) == 1
+
+    pdf_path = tmp_path / "failed-reader.pdf"
+    _export_reader_pdf_fitz(ir, pdf_path, base_dir=tmp_path)
+    with fitz.open(pdf_path) as pdf:
+        assert pdf.page_count == 1
+        page = pdf[0]
+        assert warning in page.get_text()
+        assert page.get_images(full=True)
 
 
 def test_fixed_layout_leaves_entire_failed_source_page_untouched(tmp_path: Path):

@@ -55,10 +55,13 @@ def render_html(ir: DocumentIR, *, base_dir: Path) -> str:
                 asset = _resolve_asset(base_dir, block.asset_ref) if block.asset_ref else None
             except (ValueError, OSError):
                 asset = None
+            unparsed_page = bool(block.structured_content.get("unparsed_page"))
+            messages = _export_warnings(ir, block) if unparsed_page else []
+            if messages:
+                parts.append(f"<div class='warning'>需复核：{html.escape('；'.join(messages))}</div>")
             parts.append("<figure>")
             if asset and asset.exists():
                 parts.append(f"<img src='{asset.resolve().as_uri()}'>")
-            unparsed_page = bool(block.structured_content.get("unparsed_page"))
             captions = [] if unparsed_page else _structured_values(
                 block, "translated_caption", "caption"
             )
@@ -81,7 +84,7 @@ def render_html(ir: DocumentIR, *, base_dir: Path) -> str:
             if analysis:
                 parts.append(f"<figcaption>{html.escape(str(analysis))}</figcaption>")
             parts.append("</figure>")
-        messages = _export_warnings(ir, block)
+        messages = [] if block.structured_content.get("unparsed_page") else _export_warnings(ir, block)
         if messages:
             parts.append(f"<div class='warning'>需复核：{html.escape('；'.join(messages))}</div>")
     parts.append("</body></html>")
@@ -299,6 +302,13 @@ def _export_reader_pdf_fitz(ir: DocumentIR, dst: Path, *, base_dir: Path) -> Non
             elif block.type == "equation":
                 add_text(block.translation or block.structured_content.get("latex") or block.source_content, 11, 10)
             elif block.type in {"figure", "chart", "drawing"}:
+                unparsed_page = bool(block.structured_content.get("unparsed_page"))
+                if unparsed_page:
+                    page, y = None, 0.0
+                    ensure_page()
+                    messages = _export_warnings(ir, block)
+                    if messages:
+                        add_text("需复核：" + "；".join(messages), 8, 6, color=(0.62, 0.32, 0))
                 try:
                     asset = _resolve_asset(base_dir, block.asset_ref) if block.asset_ref else Path("")
                 except (ValueError, OSError):
@@ -307,13 +317,13 @@ def _export_reader_pdf_fitz(ir: DocumentIR, dst: Path, *, base_dir: Path) -> Non
                     pix = fitz.Pixmap(str(asset))
                     draw_width = min(width - 2 * margin, float(pix.width))
                     draw_height = draw_width * pix.height / max(1, pix.width)
-                    if draw_height > height - 2 * margin:
-                        draw_height = height - 2 * margin
+                    height_limit = (height - margin - y) if unparsed_page else (height - 2 * margin)
+                    if draw_height > height_limit:
+                        draw_height = height_limit
                         draw_width = draw_height * pix.width / max(1, pix.height)
                     ensure_page(draw_height + 12)
                     page.insert_image(fitz.Rect(margin, y, margin + draw_width, y + draw_height), pixmap=pix)
                     y += draw_height + 8
-                unparsed_page = bool(block.structured_content.get("unparsed_page"))
                 captions = [] if unparsed_page else _structured_values(block, "translated_caption", "caption")
                 for caption in captions:
                     add_text(caption, 9, 3, color=(0.25, 0.31, 0.4))
@@ -326,7 +336,7 @@ def _export_reader_pdf_fitz(ir: DocumentIR, dst: Path, *, base_dir: Path) -> Non
                     raw = originals[index] if index < len(originals) else ""
                     source = raw.get("text", "") if isinstance(raw, dict) else raw
                     add_text(f"{source}  →  {value}", 8.5, 2)
-            messages = _export_warnings(ir, block)
+            messages = [] if block.structured_content.get("unparsed_page") else _export_warnings(ir, block)
             if messages:
                 add_text("需复核：" + "；".join(messages), 8, 6, color=(0.62, 0.32, 0))
         if pdf.page_count == 0:

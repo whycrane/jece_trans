@@ -15,6 +15,14 @@
     return String(block.translation || "");
   };
   const risky = block => (block.warnings || []).length > 0 || ["low", "failed"].includes(block.confidence_level);
+  const normalizeAssetUrl = value => {
+    const normalized = String(value || "").replaceAll("\\", "/").replace(/^\.\/+/, "");
+    if (!normalized || normalized.startsWith("/") || /^[a-z][a-z0-9+.-]*:/i.test(normalized)) return "";
+    const parts = normalized.split("/").filter(Boolean);
+    if (!parts.length || parts.includes("..")) return "";
+    if (parts.length === 2 && parts[0] === "assets") return normalized;
+    return `assets/${parts.at(-1)}`;
+  };
 
   function textNode(tag, className, value, inlineFormula = false) {
     const element = document.createElement(tag);
@@ -41,11 +49,14 @@
     const figure = document.createElement("figure");
     const asset = String(block.asset_ref || "");
     if (asset && imageMode.value !== "labels") {
-      const img = document.createElement("img");
       const translated = block.structured_content.translated_asset_ref;
-      img.src = "assets/" + (imageMode.value === "translated" && translated ? translated : asset);
-      img.alt = sourceText(block) || block.type;
-      figure.append(img);
+      const source = normalizeAssetUrl(imageMode.value === "translated" && translated ? translated : asset);
+      if (source) {
+        const img = document.createElement("img");
+        img.src = source;
+        img.alt = sourceText(block) || block.type;
+        figure.append(img);
+      }
     }
     const originals = block.structured_content.labels || [];
     const translations = block.structured_content.translated_labels || [];

@@ -49,7 +49,7 @@ def test_markdown_renders_images_failed_page_warnings_and_footnotes(tmp_path: Pa
 
     assert content.index("> ⚠ 第1页未提取到有效内容") < content.index("![原始图片]")
     assert "> ⚠ 请查看原始页面" in content
-    assert "![原始图片](assets/page%20preview%201.png)" in content
+    assert "![原始图片](../images/original/page%20preview%201.png)" in content
     assert "原始图注" in content
     assert "中文脚注" in content
 
@@ -62,9 +62,22 @@ def test_markdown_table_is_rectangular_and_escapes_pipe_and_newline(tmp_path: Pa
 
     content = export_translated_markdown(_ir(table), tmp_path / "out.md").read_text(encoding="utf-8")
 
-    assert "| A\\|B | line 1<br>line 2 |" in content
+    assert "| A&#124;B | line 1<br>line 2 |" in content
     assert "| --- | --- |" in content
     assert "| only |  |" in content
+
+
+def test_markdown_table_preserves_technical_backslash_pipe_without_new_column(tmp_path: Path):
+    table = BlockIR(
+        "table", "table", 0, 0, [0, 0, 1, 1],
+        structured_content={"rows": [[r"pattern \| branch", "value"], ["left", "right"]]},
+    )
+
+    content = export_translated_markdown(_ir(table), tmp_path / "out.md").read_text(encoding="utf-8")
+    table_lines = [line for line in content.splitlines() if line.startswith("|")]
+
+    assert r"pattern \&#124; branch" in table_lines[0]
+    assert all(line.count(" |") == 2 for line in table_lines)
 
 
 def test_markdown_equations_and_lists_use_translation_then_source_fallback(tmp_path: Path):

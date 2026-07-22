@@ -85,9 +85,9 @@ def export_original_images(ir: DocumentIR, out_dir: Path, *, base_dir: Path) -> 
     records: list[dict] = []
     exported: list[str] = []
     failed: list[str] = []
-    used_names: set[str] = set()
+    names = original_image_name_map(ir)
 
-    for block in ir.blocks:
+    for block in sorted(ir.blocks, key=lambda value: (value.page, value.order, value.id)):
         if block.type not in VISUAL_TYPES or not block.asset_ref:
             continue
         record = {
@@ -98,7 +98,7 @@ def export_original_images(ir: DocumentIR, out_dir: Path, *, base_dir: Path) -> 
         }
         try:
             asset = _resolve_asset(base_dir, block.asset_ref)
-            name = _unique_name(asset.name or f"{block.id}.png", used_names, block.id)
+            name = names[block.id]
             shutil.copy2(asset, original_dir / name)
             record.update(original=f"original/{name}", status="ok")
             exported.append(block.id)
@@ -113,6 +113,21 @@ def export_original_images(ir: DocumentIR, out_dir: Path, *, base_dir: Path) -> 
         encoding="utf-8",
     )
     return ImagePairResult(out_dir, image_map, exported, failed)
+
+
+def original_image_name_map(ir: DocumentIR) -> dict[str, str]:
+    """Return the one deterministic source-image filename mapping used by exports."""
+    result: dict[str, str] = {}
+    used_names: set[str] = set()
+    for block in sorted(ir.blocks, key=lambda value: (value.page, value.order, value.id)):
+        if block.type not in VISUAL_TYPES or not block.asset_ref:
+            continue
+        result[block.id] = _unique_name(
+            Path(block.asset_ref).name or f"{block.id}.png",
+            used_names,
+            block.id,
+        )
+    return result
 
 
 def _resolve_asset(base_dir: Path, asset_ref: str) -> Path:

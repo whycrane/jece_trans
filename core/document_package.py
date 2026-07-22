@@ -8,6 +8,7 @@ import shutil
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import quote, unquote
 
 import fitz
 from docx import Document
@@ -219,7 +220,7 @@ def _copy_inputs(value: PackageInput, root: Path) -> dict[str, Path]:
     if "translated_markdown" in value.artifacts:
         target = root / "outputs" / "中文译文.md"
         target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(value.artifacts["translated_markdown"], target)
+        _copy_translated_markdown(value.artifacts["translated_markdown"], target, targets["images"], root)
         targets["translated_markdown"] = target
     return targets
 
@@ -278,6 +279,7 @@ def _validate_artifact(role: str, path: Path) -> None:
             path.read_text(encoding="utf-8")
         except UnicodeDecodeError as exc:
             raise ValueError("中文译文 Markdown 不是 UTF-8") from exc
+        _validate_markdown_images(path)
 
 
 def _validate_source_document(path: Path) -> None:
@@ -315,6 +317,60 @@ def _validate_offline_web(directory: Path) -> None:
             raise ValueError(f"离线网页引用了非本地资源：{target}")
         if not (index.parent / relative).is_file():
             raise ValueError(f"离线网页资源缺失：{target}")
+
+
+_MARKDOWN_IMAGE = re.compile(r"!\[([^]]*)]\(([^)]+)\)")
+
+
+def _copy_translated_markdown(source: Path, target: Path, images: Path, root: Path) -> None:
+    content = Path(source).read_text(encoding="utf-8")
+    try:
+        image_map = json.loads((images / "image-map.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        image_map = {"images": []}
+    available = [
+        str(record.get("original") or "")
+        for record in image_map.get("images") or []
+        if isinstance(record, dict) and record.get("status") == "ok" and record.get("original")
+    ]
+    legacy_index = 0
+
+    def rewrite(match: re.Match) -> str:
+        nonlocal legacy_index
+        alt, raw_url = match.group(1), unquote(match.group(2).strip())
+        canonical = raw_url.startswith("../images/original/")
+        candidate = (target.parent / raw_url).resolve()
+        try:
+            candidate.relative_to(root.resolve())
+        except ValueError:
+            candidate = Path("")
+        if not candidate.is_file() and not canonical:
+            candidate = Path("")
+            if legacy_index < len(available):
+                candidate = images / available[legacy_index]
+                legacy_index += 1
+        if not candidate.is_file():
+            return "> ⚠ 原始图片资源不可用"
+        relative = Path("..") / candidate.relative_to(root.resolve())
+        return f"![{alt}]({quote(relative.as_posix(), safe='/')})"
+
+    target.write_text(_MARKDOWN_IMAGE.sub(rewrite, content), encoding="utf-8")
+
+
+def _validate_markdown_images(path: Path) -> None:
+    content = path.read_text(encoding="utf-8")
+    root = path.parent.parent.resolve()
+    for _alt, raw_url in _MARKDOWN_IMAGE.findall(content):
+        relative = Path(unquote(raw_url.strip()))
+        if relative.is_absolute() or ".." not in relative.parts:
+            raise ValueError("中文译文 Markdown 图片路径无效")
+        candidate = (path.parent / relative).resolve()
+        try:
+            candidate.relative_to(root)
+        except ValueError as exc:
+            raise ValueError("中文译文 Markdown 图片路径越界") from exc
+        if not candidate.is_file():
+            raise ValueError("中文译文 Markdown 图片缺失")
 
 
 def _render_quality_html(quality: dict, versions: dict, destination: Path) -> None:
