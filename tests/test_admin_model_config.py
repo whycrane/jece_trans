@@ -264,6 +264,7 @@ def test_translation_service_results_are_invalidated_by_all_capability_inputs(
     cfg = {
         "temperature": 0.2,
         "json_mode": False,
+        "use_mock": False,
         "model_profiles": {"translation_model": {
             "enabled": True,
             "base_url": "http://llm/v1",
@@ -293,6 +294,7 @@ def test_translation_service_results_are_invalidated_by_all_capability_inputs(
         {**profile, "api_key": "secret-b"},
         {**profile, "temperature": 0.3},
         {**profile, "json_mode": True},
+        {**profile, "use_mock": True},
         {**profile, "concurrency": 3},
     ]
     assert all(
@@ -310,6 +312,7 @@ def test_required_services_use_same_enriched_fingerprint_as_admin_status(
     cfg = config_store.get()
     cfg["temperature"] = 0.2
     cfg["json_mode"] = False
+    cfg["use_mock"] = False
     cfg["model_profiles"]["translation_model"].update(
         enabled=True,
         base_url="http://llm/v1",
@@ -340,6 +343,7 @@ def test_required_services_use_same_enriched_fingerprint_as_admin_status(
     assert config_store.required_service_tests_ready(current) is True
     assert config_store.required_service_tests_ready({**current, "temperature": 0.3}) is False
     assert config_store.required_service_tests_ready({**current, "json_mode": True}) is False
+    assert config_store.required_service_tests_ready({**current, "use_mock": True}) is False
     changed_profiles = json.loads(json.dumps(current["model_profiles"]))
     changed_profiles["translation_model"]["concurrency"] = 3
     assert config_store.required_service_tests_ready({
@@ -511,10 +515,12 @@ const config = {
   },
   service_statuses:{translation_model:{status:"connected"},mineru_api:{status:"connected"}},
 };
-let resolveCapability;
+let resolveCapability, rejectCapability;
 global.fetch = (url, options={}) => {
   if (!options.method) return Promise.resolve({ok:true,json:async()=>config});
-  if (url.includes("/service-test/")) return new Promise(resolve => { resolveCapability = resolve; });
+  if (url.includes("/service-test/")) return new Promise((resolve, reject) => {
+    resolveCapability = resolve; rejectCapability = reject;
+  });
   throw new Error(`unexpected fetch ${url}`);
 };
 
@@ -539,6 +545,15 @@ global.fetch = (url, options={}) => {
   })});
   await pending;
   assert.equal(results["openai/connectivity"].textContent, "模型连接：未验证");
+  assert.equal(roleNodes.translation_model.dataset.state, "unverified");
+
+  const rejected = buttons[1].dispatch("click");
+  await new Promise(resolve => setImmediate(resolve));
+  elements["temperature"].value = "0.3";
+  await elements["temperature"].dispatch("input");
+  rejectCapability(new Error("old request failed"));
+  await rejected;
+  assert.equal(results["openai/translation"].textContent, "英译中：未验证");
   assert.equal(roleNodes.translation_model.dataset.state, "unverified");
 
   elements["mineru-timeout"].value = "7000";

@@ -21,7 +21,7 @@ _cache: dict | None = None
 _cache_mtime_ns: int | None = None
 _TEST_FIELDS = (
     "enabled", "service_kind", "engine", "backend", "base_url", "api_key", "model",
-    "timeout", "concurrency", "temperature", "json_mode",
+    "timeout", "concurrency", "temperature", "json_mode", "use_mock",
 )
 _REQUIRED_CAPABILITIES = {
     "mineru_api": ("health", "parse"),

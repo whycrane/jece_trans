@@ -25,10 +25,16 @@ def capability_fingerprint_profile(role: str, cfg: dict | None = None) -> dict:
         return profile
     raw_temperature = current.get("temperature", 0.2)
     raw_json_mode = current.get("json_mode", False)
+    raw_use_mock = current.get("use_mock", False)
     json_mode = (
         raw_json_mode.strip().lower() in {"1", "true", "yes", "on"}
         if isinstance(raw_json_mode, str)
         else bool(raw_json_mode)
+    )
+    use_mock = (
+        raw_use_mock.strip().lower() in {"1", "true", "yes", "on"}
+        if isinstance(raw_use_mock, str)
+        else bool(raw_use_mock)
     )
     return {
         **profile,
@@ -36,6 +42,7 @@ def capability_fingerprint_profile(role: str, cfg: dict | None = None) -> dict:
             0.2 if raw_temperature in {None, ""} else raw_temperature
         ),
         "json_mode": json_mode,
+        "use_mock": use_mock,
     }
 
 

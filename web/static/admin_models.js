@@ -203,6 +203,10 @@
       renderStatuses(activeConfig);
       return result.ok;
     } catch (error) {
+      if (capabilityFingerprint(service, collectConfig()) !== requestFingerprint) {
+        invalidateService(service);
+        return false;
+      }
       resultNode.textContent = `${capabilityLabels[key]}：失败 · ${error.message}`;
       resultNode.dataset.state = "failed";
       return false;
