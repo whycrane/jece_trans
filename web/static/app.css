@@ -428,7 +428,8 @@ input[type=file] { display: none; }
 @media (max-width: 1050px) { .reader-source { display:none; } }
 .ir-block { border-radius:7px; transition:.15s; }
 .ir-block.linked { outline:2px solid var(--g2); background:var(--accent-soft); }
-.ir-block:focus-visible { outline:3px solid var(--accent-line); outline-offset:3px; }
+.reader-source-link { display:block; margin:8px 0 0 auto; padding:5px 9px; border:1px solid var(--border); border-radius:7px; color:var(--accent-ink); background:var(--surface-2); cursor:pointer; }
+.reader-source-link:focus-visible { outline:3px solid var(--accent-line); outline-offset:3px; }
 .quality-level,.package-ready { display:inline-block; margin:6px 6px 0 0; padding:3px 7px; border-radius:999px; font-size:11px; }
 .quality-level { background:var(--accent-soft); color:var(--g1); }
 .package-ready { background:rgba(22,101,52,.09); color:#166534; }

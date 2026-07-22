@@ -209,6 +209,7 @@ def test_reader_data_exposes_only_safe_delivery_summary(db_session, library_env)
     }]
     embedded["stage_versions"] = {"private_model": "private-model-version"}
     embedded["pages"][0]["warnings"] = ["private page exception /private/page/path"]
+    embedded["blocks"][0]["confidence_level"] = "private-confidence-diagnostic"
     translated_ir.write_text(json.dumps(embedded), encoding="utf-8")
     version = TranslationVersion(
         asset_id=document.asset_id, created_by_id=library_env.alice.id,
@@ -256,6 +257,7 @@ def test_reader_data_exposes_only_safe_delivery_summary(db_session, library_env)
         "private-service", "private candidate reply", "/private/raw/reply.json",
         "private document exception", "private-fallback", "/private/fallback/path",
         "private exception detail", "private-model-version", "/private/page/path",
+        "private-confidence-diagnostic",
     ):
         assert private_value not in serialized
     payload = response.json()
@@ -264,8 +266,9 @@ def test_reader_data_exposes_only_safe_delivery_summary(db_session, library_env)
     assert payload["pages"][0]["warnings"] == ["本页包含需复核内容"]
     assert set(payload["blocks"][0]) == {
         "id", "type", "page", "order", "bbox", "source_content", "translation",
-        "translation_status", "warnings", "asset_ref", "structured_content",
+        "translation_status", "confidence_level", "warnings", "asset_ref", "structured_content",
     }
+    assert payload["blocks"][0]["confidence_level"] == "low"
     assert payload["blocks"][0]["warnings"] == ["该内容可能不完整，请复核"]
     assert payload["blocks"][0]["asset_ref"] == ""
     assert payload["blocks"][0]["structured_content"] == {"level": 2}

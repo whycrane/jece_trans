@@ -83,8 +83,8 @@ def test_reader_javascript_behavior_with_fake_dom():
 const assert = require("assert");
 const reader = require(process.argv[1]);
 const blocks = [
-  {id:"late",type:"paragraph",page:0,order:9,source_content:"Late",structured_content:{}},
-  {id:"early",type:"paragraph",page:0,order:1,source_content:"Early",structured_content:{}},
+  {id:"late",type:"table",page:0,order:9,source_content:"Late",structured_content:{rows:[["Late"]]}},
+  {id:"early",type:"title",page:0,order:1,source_content:"Early",structured_content:{}},
   {id:"fallback",type:"figure",page:2,order:0,asset_ref:"assets/page.png",
    warnings:["本页未提取到有效内容，当前显示原始页面，未翻译"],
    structured_content:{unparsed_page:true}},
@@ -103,12 +103,25 @@ assert.strictEqual((html.match(/class="reader-page"/g)||[]).length, 3);
 assert(html.includes('aria-labelledby="reader-page-heading-1"'));
 assert(html.includes('<h2 id="reader-page-heading-1" class="reader-page-heading">第 2 页</h2>'));
 assert(html.indexOf('id="early"') < html.indexOf('id="late"'));
+assert(html.includes('<h2><span class="zh">Early</span>'));
+assert(html.includes('<table><tr><td>'));
+assert(html.indexOf('</h2>') < html.indexOf('class="reader-source-link"',html.indexOf('id="early"')));
+assert(html.indexOf('</table>') < html.indexOf('class="reader-source-link"',html.indexOf('id="late"')));
 const warning = "本页未提取到有效内容，当前显示原始页面，未翻译";
 assert.strictEqual(html.split(warning).length - 1, 1);
 assert(html.indexOf(warning) < html.indexOf('/assets/version/assets/page.png'));
 assert(html.includes('loading="lazy" decoding="async"'));
-assert(html.includes('role="button" tabindex="0"'));
+assert.strictEqual((html.match(/class="reader-source-link"/g)||[]).length,3);
+assert(html.includes('<button type="button" class="reader-source-link"'));
+assert(html.includes('aria-label="查看第 1 页原文"'));
+assert(!html.includes('role="button"'));
+assert(!html.includes('tabindex='));
 assert(!html.includes("translated_image_url"));
+
+const fallbackPages=new Set();
+assert.strictEqual(reader.shouldHideBlock({confidence_level:"low"},"",true,fallbackPages),false);
+assert.strictEqual(reader.shouldHideBlock({confidence_level:"failed"},"",true,fallbackPages),false);
+assert.strictEqual(reader.shouldHideBlock({confidence_level:"high"},"",true,fallbackPages),true);
 
 assert(reader.banner({no_effective_translation:true,page_summary:{failed:[1]},untranslated:2}).includes("本次未生成有效译文"));
 assert(reader.banner({page_summary:{failed:[1]},untranslated:2}).includes("部分页面未完整解析"));
@@ -144,22 +157,21 @@ assert.strictEqual(iframe.src,"/api/documents/doc/source#page=1");
 timers.at(-1).fn();
 assert.strictEqual(iframe.src,"/api/documents/doc/source#page=2");
 
-const handlers={};
-const block={dataset:{page:"2"},classList:{add(value){this.value=value;}},addEventListener(type,handler){handlers[type]=handler;}};
+const handlers={},buttonHandlers={};
+const sourceButton={addEventListener(type,handler){buttonHandlers[type]=handler;}};
+const block={dataset:{page:"2"},classList:{add(value){this.value=value;}},querySelector(selector){assert.strictEqual(selector,".reader-source-link");return sourceButton;},addEventListener(type,handler){handlers[type]=handler;}};
 const clickFlow={querySelectorAll(selector){return selector===".ir-block"?[block]:[];}};
 reader.bindBlockClicks(clickFlow,sync.showPdfPage);
-handlers.click();
+handlers.click({target:{closest(){return null;}}});
 assert.strictEqual(iframe.src,"/api/documents/doc/source#page=3");
 assert.strictEqual(block.classList.value,"linked");
-let prevented=false;
-handlers.keydown({key:"Enter",preventDefault(){prevented=true;}});
-assert(prevented);
+assert.strictEqual(handlers.keydown,undefined);
 iframeSrc="/api/documents/doc/source#page=1";
 const keyboardSync=reader.createPdfSynchronizer(iframe,"doc",timerApi);
 reader.bindBlockClicks(clickFlow,keyboardSync.showPdfPage);
-prevented=false;
-handlers.keydown({key:" ",preventDefault(){prevented=true;}});
-assert(prevented);
+let stopped=false;
+buttonHandlers.click({stopPropagation(){stopped=true;}});
+assert(stopped);
 assert.strictEqual(iframe.src,"/api/documents/doc/source#page=3");
 
 let blankSrc="",blankAssignments=0;

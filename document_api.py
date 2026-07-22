@@ -446,6 +446,11 @@ def _public_reader_payload(ir: DocumentIR) -> dict:
             if block.translation_status in _READER_TRANSLATION_STATUSES
             else "warning"
         )
+        confidence_level = (
+            block.confidence_level
+            if block.confidence_level in {"high", "medium", "low", "failed"}
+            else "low"
+        )
         if structured_content.get("unparsed_page"):
             warnings = ["本页未提取到有效内容，当前显示原始页面，未翻译"]
         elif status in {"warning", "source_fallback", "failed"}:
@@ -465,6 +470,7 @@ def _public_reader_payload(ir: DocumentIR) -> dict:
             "source_content": _reader_text(block.source_content),
             "translation": _reader_text(block.translation),
             "translation_status": status,
+            "confidence_level": confidence_level,
             "warnings": warnings,
             "asset_ref": _public_reader_asset_ref(block.asset_ref),
             "structured_content": structured_content,
