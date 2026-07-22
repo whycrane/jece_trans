@@ -1,56 +1,8 @@
 (() => {
-  const body=document.body,doc=body.dataset.document,version=body.dataset.version;
-  const flow=document.getElementById("reader-flow"),outline=document.getElementById("reader-outline"),sourcePdf=document.getElementById("source-pdf");
   const esc=s=>String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
-  const fmt=s=>window.JcecFormula?.html(s)??esc(s);
-  let blocks=[],bookmarks=[],fallbackPages=new Set(),blockById=new Map();
-  let currentPdfPage=null,pendingPdfPage=null,pdfTimer=null;
-  const isRisk=b=>(b.warnings?.length||["low","failed"].includes(b.confidence_level)||fallbackPages.has(Number(b.page)));
-  const klass=b=>`ir-block ${esc(b.translation_status||"")}${isRisk(b)?" risk":""}${b.structured_content?.unparsed_page?" unparsed-page":""}`;
   const structured=b=>(b.structured_content&&typeof b.structured_content==="object")?b.structured_content:{};
-  const warnings=b=>!structured(b).unparsed_page&&b.warnings?.length?`<small class="ir-warning">需复核：${esc(b.warnings.join("；"))}</small>`:"";
 
-  function safeAssetRef(value){
-    const raw=String(value||"").trim().replaceAll("\\","/");
-    const parts=raw.split("/");
-    if(!raw||raw.startsWith("/")||!['assets','images'].includes(parts[0])||parts.some(x=>!x||x==="."||x===".."))return "";
-    return parts.map(encodeURIComponent).join("/");
-  }
-  function safeOriginalImageUrl(value){
-    const raw=String(value||"").trim();
-    const prefix=`/api/documents/${encodeURIComponent(doc)}/package-assets/${encodeURIComponent(version)}/`;
-    if(!raw.startsWith(prefix)||raw.includes("\\")||raw.split("/").includes(".."))return "";
-    return raw;
-  }
-  function originalImage(b){
-    const data=structured(b),packaged=safeOriginalImageUrl(data.original_image_url);
-    if(packaged)return packaged;
-    const asset=safeAssetRef(b.asset_ref);
-    return asset?`/api/documents/${encodeURIComponent(doc)}/assets/${encodeURIComponent(version)}/${asset}`:"";
-  }
-  function textBlock(b,tag="p"){return `<${tag} id="${esc(b.id)}" data-block-id="${esc(b.id)}" data-page="${Number(b.page)||0}" class="${klass(b)}"><span class="zh">${fmt(b.translation||b.source_content)}</span><span class="en">${fmt(b.source_content)}</span>${warnings(b)}</${tag}>`;}
-  function renderBlock(b){
-    const data=structured(b);
-    if(b.type==="title")return textBlock(b,"h2");
-    if(["paragraph","equation"].includes(b.type))return textBlock(b);
-    if(b.type==="list"){
-      const z=data.translated_items||data.items||[],e=data.items||[];
-      return `<section id="${esc(b.id)}" data-block-id="${esc(b.id)}" data-page="${Number(b.page)||0}" class="${klass(b)}"><ul>${z.map((x,i)=>`<li><span class="zh">${fmt(x)}</span><span class="en">${fmt(e[i])}</span></li>`).join("")}</ul>${warnings(b)}</section>`;
-    }
-    if(b.type==="table"){
-      const z=data.translated_rows||data.rows||[],e=data.rows||[],cap=data.translated_caption||data.caption||[];
-      return `<section id="${esc(b.id)}" data-block-id="${esc(b.id)}" data-page="${Number(b.page)||0}" class="${klass(b)} ir-table">${cap.map(x=>`<h3>${fmt(x)}</h3>`).join("")}<table>${z.map((r,ri)=>`<tr>${r.map((c,ci)=>`<td><span class="zh">${fmt(c)}</span><span class="en">${fmt(e[ri]?.[ci])}</span></td>`).join("")}</tr>`).join("")}</table>${warnings(b)}</section>`;
-    }
-    const original=originalImage(b),labels=data.labels||[],z=data.translated_labels||[];
-    const captions=data.translated_caption||data.caption||[],footnotes=data.translated_footnote||data.footnote||[];
-    return `<figure id="${esc(b.id)}" data-block-id="${esc(b.id)}" data-page="${Number(b.page)||0}" class="${klass(b)}">${original?`<img src="${esc(original)}" alt="${esc(b.source_content||b.type||"原页图片")}">`:""}<figcaption class="image-labels">${captions.map(x=>`<strong>${fmt(x)}</strong>`).join("")}${z.map((x,i)=>`<div><span class="zh">${fmt(x)}</span><span class="en">${fmt(labels[i]?.text||"")}</span></div>`).join("")}${footnotes.map(x=>`<small>${fmt(x)}</small>`).join("")}</figcaption>${warnings(b)}</figure>`;
-  }
-  function applyMode(mode){body.dataset.mode=mode;document.querySelectorAll("[data-mode]").forEach(b=>b.classList.toggle("active",b.dataset.mode===mode));}
-  function applyFilters(){
-    const q=document.getElementById("reader-search").value.toLowerCase(),only=document.getElementById("reader-risk-only").checked;
-    flow.querySelectorAll(".ir-block").forEach(el=>{const block=blockById.get(el.dataset.blockId);el.hidden=!block||(!!q&&!JSON.stringify(block).toLowerCase().includes(q))||(only&&!isRisk(block));});
-  }
-  function banner(summary){
+  function banner(summary={}){
     const pages=summary.page_summary&&typeof summary.page_summary==="object"?summary.page_summary:{};
     const incomplete=[...(Array.isArray(pages.failed)?pages.failed:[]),...(Array.isArray(pages.partial)?pages.partial:[])];
     let message="";
@@ -59,34 +11,83 @@
     else if(Number(summary.untranslated)>0)message="部分内容翻译失败，已保留原文";
     return message?`<section class="reader-fallback-alert"><strong>${message}</strong></section>`:"";
   }
-  function pageWarning(page,pageBlocks){
-    if(page.parse_status==="failed"||pageBlocks.some(b=>structured(b).unparsed_page))return "本页未提取到有效内容，当前显示原始页面，未翻译";
-    if(page.parse_status==="partial")return "本页未完整解析，部分内容已保留原文";
-    return "";
+
+  function createRenderer({doc="",version="",format=esc,isRisk=()=>false}={}){
+    const fmt=value=>format(value);
+    const klass=b=>`ir-block ${esc(b.translation_status||"")}${isRisk(b)?" risk":""}${structured(b).unparsed_page?" unparsed-page":""}`;
+    const warnings=b=>!structured(b).unparsed_page&&b.warnings?.length?`<small class="ir-warning">需复核：${esc(b.warnings.join("；"))}</small>`:"";
+    function safeAssetRef(value){
+      const raw=String(value||"").trim().replaceAll("\\","/");
+      const parts=raw.split("/");
+      if(!raw||raw.startsWith("/")||!['assets','images'].includes(parts[0])||parts.some(x=>!x||x==="."||x===".."))return "";
+      return parts.map(encodeURIComponent).join("/");
+    }
+    function safeOriginalImageUrl(value){
+      const raw=String(value||"").trim();
+      const prefix=`/api/documents/${encodeURIComponent(doc)}/package-assets/${encodeURIComponent(version)}/`;
+      if(!raw.startsWith(prefix)||raw.includes("\\")||raw.split("/").includes(".."))return "";
+      return raw;
+    }
+    function originalImage(b){
+      const data=structured(b),packaged=safeOriginalImageUrl(data.original_image_url);
+      if(packaged)return packaged;
+      const asset=safeAssetRef(b.asset_ref);
+      return asset?`/api/documents/${encodeURIComponent(doc)}/assets/${encodeURIComponent(version)}/${asset}`:"";
+    }
+    function textBlock(b,tag="p"){return `<${tag} id="${esc(b.id)}" data-block-id="${esc(b.id)}" data-page="${Number(b.page)||0}" class="${klass(b)}"><span class="zh">${fmt(b.translation||b.source_content)}</span><span class="en">${fmt(b.source_content)}</span>${warnings(b)}</${tag}>`;}
+    function renderBlock(b){
+      const data=structured(b);
+      if(b.type==="title")return textBlock(b,"h2");
+      if(["paragraph","equation"].includes(b.type))return textBlock(b);
+      if(b.type==="list"){
+        const z=data.translated_items||data.items||[],e=data.items||[];
+        return `<section id="${esc(b.id)}" data-block-id="${esc(b.id)}" data-page="${Number(b.page)||0}" class="${klass(b)}"><ul>${z.map((x,i)=>`<li><span class="zh">${fmt(x)}</span><span class="en">${fmt(e[i])}</span></li>`).join("")}</ul>${warnings(b)}</section>`;
+      }
+      if(b.type==="table"){
+        const z=data.translated_rows||data.rows||[],e=data.rows||[],cap=data.translated_caption||data.caption||[];
+        return `<section id="${esc(b.id)}" data-block-id="${esc(b.id)}" data-page="${Number(b.page)||0}" class="${klass(b)} ir-table">${cap.map(x=>`<h3>${fmt(x)}</h3>`).join("")}<table>${z.map((r,ri)=>`<tr>${r.map((c,ci)=>`<td><span class="zh">${fmt(c)}</span><span class="en">${fmt(e[ri]?.[ci])}</span></td>`).join("")}</tr>`).join("")}</table>${warnings(b)}</section>`;
+      }
+      const original=originalImage(b),labels=data.labels||[],z=data.translated_labels||[];
+      const captions=data.translated_caption||data.caption||[],footnotes=data.translated_footnote||data.footnote||[];
+      return `<figure id="${esc(b.id)}" data-block-id="${esc(b.id)}" data-page="${Number(b.page)||0}" class="${klass(b)}">${original?`<img src="${esc(original)}" alt="${esc(b.source_content||b.type||"原页图片")}">`:""}<figcaption class="image-labels">${captions.map(x=>`<strong>${fmt(x)}</strong>`).join("")}${z.map((x,i)=>`<div><span class="zh">${fmt(x)}</span><span class="en">${fmt(labels[i]?.text||"")}</span></div>`).join("")}${footnotes.map(x=>`<small>${fmt(x)}</small>`).join("")}</figcaption>${warnings(b)}</figure>`;
+    }
+    function pageWarning(page,pageBlocks){
+      if(page.parse_status==="failed"||pageBlocks.some(b=>structured(b).unparsed_page))return "本页未提取到有效内容，当前显示原始页面，未翻译";
+      if(page.parse_status==="partial")return "本页未完整解析，部分内容已保留原文";
+      return "";
+    }
+    function renderPages(data,blocks=Array.isArray(data.blocks)?data.blocks:[]){
+      const byPage=new Map();
+      blocks.forEach(block=>{const page=Number(block.page);if(!Number.isInteger(page)||page<0)return;if(!byPage.has(page))byPage.set(page,[]);byPage.get(page).push(block);});
+      byPage.forEach(items=>items.sort((a,b)=>(Number(a.order)||0)-(Number(b.order)||0)||String(a.id||"").localeCompare(String(b.id||""))));
+      const pages=(Array.isArray(data.pages)?data.pages:[]).map(page=>({...page,index:Number(page.index)})).filter(page=>Number.isInteger(page.index)&&page.index>=0).sort((a,b)=>a.index-b.index);
+      return pages.map(page=>{
+        const pageBlocks=byPage.get(page.index)||[],warning=pageWarning(page,pageBlocks);
+        return `<section class="reader-page" data-page="${page.index}"><header>第 ${page.index+1} 页</header>${warning?`<div class="reader-page-warning">${warning}</div>`:""}${pageBlocks.map(b=>renderBlock(b)).join("")}</section>`;
+      }).join("");
+    }
+    return {renderBlock,renderPages,safeAssetRef};
   }
-  function renderPages(data){
-    const byPage=new Map();
-    blocks.forEach(block=>{const page=Number(block.page);if(!Number.isInteger(page)||page<0)return;if(!byPage.has(page))byPage.set(page,[]);byPage.get(page).push(block);});
-    byPage.forEach(items=>items.sort((a,b)=>(Number(a.order)||0)-(Number(b.order)||0)||String(a.id||"").localeCompare(String(b.id||""))));
-    const pages=(Array.isArray(data.pages)?data.pages:[]).map(page=>({...page,index:Number(page.index)})).filter(page=>Number.isInteger(page.index)&&page.index>=0).sort((a,b)=>a.index-b.index);
-    return pages.map(page=>{
-      const pageBlocks=byPage.get(page.index)||[],warning=pageWarning(page,pageBlocks);
-      return `<section class="reader-page" data-page="${page.index}"><header>第 ${page.index+1} 页</header>${warning?`<div class="reader-page-warning">${warning}</div>`:""}${pageBlocks.map(b=>renderBlock(b)).join("")}</section>`;
-    }).join("");
+
+  function createPdfSynchronizer(sourcePdf,doc,timerApi=globalThis){
+    let currentPdfPage=null,pendingPdfPage=null,pdfTimer=null;
+    function showPdfPage(page,immediate=false){
+      page=Number(page);if(!sourcePdf||!Number.isInteger(page)||page<0)return;
+      const load=()=>{pdfTimer=null;pendingPdfPage=null;if(currentPdfPage===page)return;sourcePdf.src=`/api/documents/${doc}/source#page=${page+1}`;currentPdfPage=page;};
+      if(immediate){timerApi.clearTimeout(pdfTimer);pdfTimer=null;pendingPdfPage=null;load();return;}
+      if(currentPdfPage===page||pendingPdfPage===page)return;
+      timerApi.clearTimeout(pdfTimer);pendingPdfPage=page;
+      pdfTimer=timerApi.setTimeout(load,200);
+    }
+    return {showPdfPage};
   }
-  function showPdfPage(page,immediate=false){
-    page=Number(page);if(!sourcePdf||!Number.isInteger(page)||page<0)return;
-    const load=()=>{pdfTimer=null;pendingPdfPage=null;if(currentPdfPage===page)return;sourcePdf.src=`/api/documents/${doc}/source#page=${page+1}`;currentPdfPage=page;};
-    if(immediate){clearTimeout(pdfTimer);pdfTimer=null;pendingPdfPage=null;load();return;}
-    if(currentPdfPage===page||pendingPdfPage===page)return;
-    clearTimeout(pdfTimer);pendingPdfPage=page;
-    pdfTimer=setTimeout(load,200);
-  }
-  function connectPageSync(){
+
+  function connectPageSync(flow,showPdfPage,IntersectionObserverClass){
     const ratios=new Map(),sections=[...flow.querySelectorAll(".reader-page")];
-    if(!sections.length)return;
-    if("IntersectionObserver" in window){
-      const observer=new IntersectionObserver(entries=>{
+    if(!sections.length)return null;
+    let observer=null;
+    if(IntersectionObserverClass){
+      observer=new IntersectionObserverClass(entries=>{
         entries.forEach(entry=>ratios.set(entry.target,entry.isIntersecting?entry.intersectionRatio:0));
         const visible=[...ratios.entries()].filter(([,ratio])=>ratio>0).sort((a,b)=>b[1]-a[1]||Number(a[0].dataset.page)-Number(b[0].dataset.page));
         if(visible.length)showPdfPage(Number(visible[0][0].dataset.page));
@@ -94,19 +95,42 @@
       sections.forEach(section=>{ratios.set(section,0);observer.observe(section);});
     }
     showPdfPage(Number(sections[0].dataset.page),true);
+    return observer;
   }
+
+  function bindBlockClicks(flow,showPdfPage){
+    flow.querySelectorAll(".ir-block").forEach(el=>el.addEventListener("click",()=>{
+      showPdfPage(Number(el.dataset.page||0),true);
+      flow.querySelectorAll(".ir-block.linked").forEach(x=>x.classList.remove("linked"));el.classList.add("linked");
+    }));
+  }
+
+  if(typeof module!=="undefined"&&module.exports){
+    module.exports={banner,createRenderer,createPdfSynchronizer,connectPageSync,bindBlockClicks};
+    return;
+  }
+
+  const body=document.body,doc=body.dataset.document,version=body.dataset.version;
+  const flow=document.getElementById("reader-flow"),outline=document.getElementById("reader-outline"),sourcePdf=document.getElementById("source-pdf");
+  let blocks=[],bookmarks=[],fallbackPages=new Set(),blockById=new Map();
+  const isRisk=b=>(b.warnings?.length||["low","failed"].includes(b.confidence_level)||fallbackPages.has(Number(b.page)));
+  const applyMode=mode=>{body.dataset.mode=mode;document.querySelectorAll("[data-mode]").forEach(b=>b.classList.toggle("active",b.dataset.mode===mode));};
+  function applyFilters(){
+    const q=document.getElementById("reader-search").value.toLowerCase(),only=document.getElementById("reader-risk-only").checked;
+    flow.querySelectorAll(".ir-block").forEach(el=>{const block=blockById.get(el.dataset.blockId);el.hidden=!block||(!!q&&!JSON.stringify(block).toLowerCase().includes(q))||(only&&!isRisk(block));});
+  }
+  const pdfSync=createPdfSynchronizer(sourcePdf,doc,window);
   fetch(`/api/documents/${doc}/read/${version}`).then(r=>{if(!r.ok)throw new Error("阅读数据加载失败");return r.json();}).then(data=>{
     blocks=Array.isArray(data.blocks)?data.blocks:[];blockById=new Map(blocks.map(block=>[String(block.id),block]));
     const summary=data.delivery_summary&&typeof data.delivery_summary==="object"?data.delivery_summary:{};
     const pages=summary.page_summary&&typeof summary.page_summary==="object"?summary.page_summary:{};
     fallbackPages=new Set([...(Array.isArray(pages.failed)?pages.failed:[]),...(Array.isArray(pages.partial)?pages.partial:[])].map(x=>Number(x)-1).filter(Number.isInteger));
-    flow.innerHTML=banner(summary)+renderPages(data);
+    const renderer=createRenderer({doc,version,format:s=>window.JcecFormula?.html(s)??esc(s),isRisk});
+    flow.innerHTML=banner(summary)+renderer.renderPages(data,blocks);
     outline.innerHTML=blocks.filter(b=>b.type==="title").map(b=>`<a href="#${esc(b.id)}">${esc(b.translation||b.source_content)}</a>`).join("");
-    flow.querySelectorAll(".ir-block").forEach(el=>el.addEventListener("click",()=>{
-      showPdfPage(Number(el.dataset.page||0),true);
-      flow.querySelectorAll(".ir-block.linked").forEach(x=>x.classList.remove("linked"));el.classList.add("linked");
-    }));
-    connectPageSync();restore();
+    bindBlockClicks(flow,pdfSync.showPdfPage);
+    connectPageSync(flow,pdfSync.showPdfPage,window.IntersectionObserver);
+    restore();
   }).catch(e=>flow.textContent=e.message);
   document.querySelectorAll("[data-mode]").forEach(b=>b.onclick=()=>applyMode(b.dataset.mode));
   document.getElementById("reader-search").oninput=applyFilters;

@@ -192,7 +192,15 @@ def test_reader_data_exposes_only_safe_delivery_summary(db_session, library_env)
         asset_id=document.asset_id, created_by_id=library_env.alice.id,
         signature="b" * 64, status="done", translated_ir_path=str(translated_ir),
         stats={
-            "page_summary": {"total": 2, "parsed": [1], "partial": [], "failed": [2]},
+            "page_summary": {
+                "total": "2", "parsed": [1, "2", 0, -1, True, "bad"],
+                "partial": "not-a-list", "failed": [2, 2.5, None],
+                "private": {
+                    "raw_reply": "nested secret reply",
+                    "path": "/nested/private/path",
+                    "error": "nested private error",
+                },
+            },
             "mineru_total_failure": False,
             "no_effective_translation": True,
             "untranslated": 3,
@@ -211,7 +219,7 @@ def test_reader_data_exposes_only_safe_delivery_summary(db_session, library_env)
 
     assert response.status_code == 200
     assert response.json()["delivery_summary"] == {
-        "page_summary": {"total": 2, "parsed": [1], "partial": [], "failed": [2]},
+        "page_summary": {"total": 2, "parsed": [1, 2], "partial": [], "failed": [2]},
         "mineru_total_failure": False,
         "no_effective_translation": True,
         "untranslated": 3,
@@ -219,7 +227,8 @@ def test_reader_data_exposes_only_safe_delivery_summary(db_session, library_env)
     serialized = response.text
     for private_value in (
         "secret model reply", "private-service", "private-model", "private-key",
-        "private stack trace", "/private/output/path",
+        "private stack trace", "/private/output/path", "nested secret reply",
+        "/nested/private/path", "nested private error", '"private"',
     ):
         assert private_value not in serialized
 

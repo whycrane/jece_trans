@@ -395,18 +395,61 @@ async def reader_data(document_id: str, version_id: str, db: Session = Depends(g
     )
     _attach_image_urls(payload, version, doc.id)
     stats = version.stats if isinstance(version.stats, dict) else {}
-    page_summary = stats.get("page_summary")
     try:
         untranslated = int(stats.get("untranslated") or 0)
     except (TypeError, ValueError, OverflowError):
         untranslated = 0
     payload["delivery_summary"] = {
-        "page_summary": page_summary if isinstance(page_summary, dict) else {},
+        "page_summary": _public_page_summary(stats.get("page_summary")),
         "mineru_total_failure": bool(stats.get("mineru_total_failure")),
         "no_effective_translation": bool(stats.get("no_effective_translation")),
         "untranslated": untranslated,
     }
     return JSONResponse(payload)
+
+
+def _public_page_summary(value) -> dict:
+    if not isinstance(value, dict) or not value:
+        return {}
+
+    def integer(raw, *, positive: bool = False) -> int | None:
+        if isinstance(raw, bool):
+            return None
+        if isinstance(raw, int):
+            number = raw
+        elif isinstance(raw, float):
+            if not raw.is_integer():
+                return None
+            number = int(raw)
+        elif isinstance(raw, str):
+            text = raw.strip()
+            if not text or not text.lstrip("+").isdigit():
+                return None
+            number = int(text)
+        else:
+            return None
+        if positive and number <= 0:
+            return None
+        if not positive and number < 0:
+            return None
+        return number
+
+    def pages(raw) -> list[int]:
+        if not isinstance(raw, (list, tuple)):
+            return []
+        result = []
+        for item in raw:
+            page = integer(item, positive=True)
+            if page is not None and page not in result:
+                result.append(page)
+        return result
+
+    return {
+        "total": integer(value.get("total")) or 0,
+        "parsed": pages(value.get("parsed")),
+        "partial": pages(value.get("partial")),
+        "failed": pages(value.get("failed")),
+    }
 
 
 def _attach_image_urls(payload: dict, version: TranslationVersion, document_id: str) -> None:
