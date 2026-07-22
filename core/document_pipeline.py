@@ -18,7 +18,6 @@ PDF_MINERU_PIPELINE_VERSION = "mineru-full-document:1"
 FOUR_MODEL_PIPELINE_VERSION = PDF_MINERU_PIPELINE_VERSION
 _RENDER_DPI = 150
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
-_VISUAL_TYPES = {"figure", "chart", "drawing"}
 
 
 @dataclass(frozen=True)
@@ -85,10 +84,15 @@ async def build_document_ir(
         root,
         cancelled=cancelled,
     )
+    _raise_if_cancelled(cancelled)
     for done in range(1, metadata.page_count + 1):
+        _raise_if_cancelled(cancelled)
         await _report(progress, "整理页码与图片…", done, metadata.page_count)
+        _raise_if_cancelled(cancelled)
 
+    _raise_if_cancelled(cancelled)
     ir.blocks.sort(key=lambda block: (block.page, block.order, block.id))
+    _raise_if_cancelled(cancelled)
     for block in ir.blocks:
         block.locked = True
         if not block.final_source:
@@ -97,8 +101,7 @@ async def build_document_ir(
     ir.parser_version = PDF_MINERU_PIPELINE_VERSION
     ir.source_hash = source_hash
     ir.stage_versions.update({"parser": PDF_MINERU_PIPELINE_VERSION})
-    ir.save(root / "locked_english_ir.json")
-    ir.save(root / "document_ir.json")
+    _save_ir_outputs(ir, root, cancelled)
     return ir
 
 
@@ -223,13 +226,8 @@ def _classify_and_fill_pages(
 
 
 def _block_has_usable_content(block: BlockIR, root: Path) -> bool:
-    if block.type in _VISUAL_TYPES and block.asset_ref:
-        ref = Path(block.asset_ref)
-        if not ref.is_absolute() and ".." not in ref.parts:
-            target = (root / ref).resolve()
-            asset_root = root.resolve()
-            if asset_root in target.parents and target.is_file() and not target.is_symlink():
-                return True
+    if block.asset_ref and _trusted_asset_is_file(root, block.asset_ref):
+        return True
 
     structured = block.structured_content or {}
     values: list[object] = [block.source_content]
@@ -243,6 +241,24 @@ def _block_has_usable_content(block: BlockIR, root: Path) -> bool:
     if not (structured.get("rows") or []):
         values.append(_HTML_TAG_RE.sub("", str(structured.get("html") or "")))
     return any(_is_usable_text(value) for value in values)
+
+
+def _trusted_asset_is_file(root: Path, asset_ref: str) -> bool:
+    ref = Path(asset_ref)
+    if ref.is_absolute() or not ref.parts or ".." in ref.parts:
+        return False
+    asset_root = root.resolve()
+    candidate = root
+    for part in ref.parts:
+        candidate = candidate / part
+        if candidate.is_symlink():
+            return False
+    try:
+        target = candidate.resolve(strict=True)
+        target.relative_to(asset_root)
+    except (OSError, ValueError):
+        return False
+    return target.is_file()
 
 
 def _append_failed_page(
@@ -310,6 +326,29 @@ def _add_fallback(
         fallback=fallback,
         message=str(message)[:500],
     ))
+
+
+def _raise_if_cancelled(cancelled) -> None:
+    if cancelled():
+        raise asyncio.CancelledError
+
+
+def _save_ir_outputs(ir: DocumentIR, root: Path, cancelled) -> None:
+    locked = root / "locked_english_ir.json"
+    document = root / "document_ir.json"
+    locked_temp = root / ".locked_english_ir.json.tmp"
+    document_temp = root / ".document_ir.json.tmp"
+    try:
+        _raise_if_cancelled(cancelled)
+        ir.save(locked_temp)
+        _raise_if_cancelled(cancelled)
+        ir.save(document_temp)
+        _raise_if_cancelled(cancelled)
+        locked_temp.replace(locked)
+        document_temp.replace(document)
+    finally:
+        locked_temp.unlink(missing_ok=True)
+        document_temp.unlink(missing_ok=True)
 
 
 async def _report(callback, stage: str, done: int, total: int) -> None:

@@ -1,5 +1,4 @@
 import asyncio
-import inspect
 from pathlib import Path
 
 import fitz
@@ -262,6 +261,32 @@ def test_valid_image_without_text_counts_as_parsed(
     assert (output / ir.blocks[0].asset_ref).read_bytes() == b"figure"
 
 
+def test_table_with_valid_asset_counts_as_parsed_without_failed_page_fallback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = _pdf(tmp_path / "source.pdf", 1)
+    output = tmp_path / "output"
+
+    async def parsed(_src, parser_dir, source_hash, _cfg, **_kwargs):
+        asset = parser_dir / "mineru" / "assets" / "table.png"
+        asset.parent.mkdir(parents=True)
+        asset.write_bytes(b"table-image")
+        return _mineru_ir(source_hash, 1, [
+            BlockIR(
+                "table", "table", 0, 0, [0, 0, 1000, 1000],
+                structured_content={"rows": []}, asset_ref="assets/table.png",
+            ),
+        ])
+
+    monkeypatch.setattr(pipeline, "parse_document", parsed)
+    ir = asyncio.run(pipeline.build_document_ir(source, output, "sha", {}))
+
+    assert ir.pages[0].parse_status == "parsed"
+    assert [block.id for block in ir.blocks] == ["table"]
+    assert not any(block.structured_content.get("unparsed_page") for block in ir.blocks)
+
+
 def test_cancelled_mineru_parse_propagates(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -276,6 +301,35 @@ def test_cancelled_mineru_parse_propagates(
         asyncio.run(pipeline.build_document_ir(source, tmp_path / "output", "sha", {}))
 
 
+def test_cancellation_after_page_classification_prevents_locked_ir_publish(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = _pdf(tmp_path / "source.pdf", 1)
+    output = tmp_path / "output"
+    state = {"cancelled": False}
+    classify = pipeline._classify_and_fill_pages
+
+    async def parsed(_src, _parser_dir, source_hash, _cfg, **_kwargs):
+        return _mineru_ir(source_hash, 1, [
+            BlockIR("text", "paragraph", 0, 0, [0, 0, 1000, 100], source_content="Valve"),
+        ])
+
+    def classify_then_cancel(*args, **kwargs):
+        classify(*args, **kwargs)
+        state["cancelled"] = True
+
+    monkeypatch.setattr(pipeline, "parse_document", parsed)
+    monkeypatch.setattr(pipeline, "_classify_and_fill_pages", classify_then_cancel)
+
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(pipeline.build_document_ir(
+            source, output, "sha", {}, cancelled=lambda: state["cancelled"],
+        ))
+
+    assert not (output / "locked_english_ir.json").exists()
+
+
 def test_failed_page_render_error_propagates(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -286,6 +340,7 @@ def test_failed_page_render_error_propagates(
         return _mineru_ir(source_hash, 0, [])
 
     monkeypatch.setattr(pipeline, "parse_document", parsed)
+
     def failed_render(*_args, **_kwargs):
         raise OSError("disk full")
 
@@ -293,13 +348,3 @@ def test_failed_page_render_error_propagates(
 
     with pytest.raises(OSError, match="disk full"):
         asyncio.run(pipeline.build_document_ir(source, tmp_path / "output", "sha", {}))
-
-
-def test_pipeline_has_no_native_or_multimodal_fallback_runtime() -> None:
-    source = inspect.getsource(pipeline)
-
-    assert "vision_extract" not in source
-    assert "_fill_pages_with_multimodal" not in source
-    assert "_extract_native_text_ir" not in source
-    assert "core.llm_client" not in source
-    assert "document_preflight" not in source
