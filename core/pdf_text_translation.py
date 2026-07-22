@@ -14,7 +14,7 @@ from core.document_quality import is_real_chinese, requires_chinese
 from core.glossary import build_glossary_prompt, load_glossary
 from core.llm_client import llm
 from core.model_profiles import role_limit
-from core.text_protection import protect, restore
+from core.text_protection import PLACEHOLDER_PATTERN, protect, restore
 from core.versioned_translation import assign_translation, translation_units
 
 
@@ -34,7 +34,7 @@ def split_source(source: str, limit: int) -> list[str]:
             if current:
                 chunks.append(current)
                 current = ""
-            chunks.extend(segment[index:index + maximum] for index in range(0, len(segment), maximum))
+            chunks.extend(_hard_split(segment, maximum))
             continue
         candidate = f"{current} {segment}" if current else segment
         if current and len(candidate) > maximum:
@@ -44,6 +44,50 @@ def split_source(source: str, limit: int) -> list[str]:
             current = candidate
     if current:
         chunks.append(current)
+    return chunks
+
+
+def _hard_split(value: str, limit: int) -> list[str]:
+    """Hard-split text while treating engineering placeholders as atomic."""
+    pieces: list[tuple[str, bool]] = []
+    position = 0
+    for match in PLACEHOLDER_PATTERN.finditer(value):
+        if match.start() > position:
+            pieces.append((value[position:match.start()], False))
+        pieces.append((match.group(0), True))
+        position = match.end()
+    if position < len(value):
+        pieces.append((value[position:], False))
+
+    chunks: list[str] = []
+    current = ""
+    for piece, atomic in pieces:
+        if atomic:
+            if current and len(current) + len(piece) > limit:
+                if current.strip():
+                    chunks.append(current.strip())
+                current = ""
+            if len(piece) > limit:
+                chunks.append(piece)
+            else:
+                current += piece
+            continue
+        remaining = piece
+        while remaining:
+            capacity = limit - len(current)
+            if capacity <= 0:
+                if current.strip():
+                    chunks.append(current.strip())
+                current = ""
+                capacity = limit
+            current += remaining[:capacity]
+            remaining = remaining[capacity:]
+            if len(current) >= limit:
+                if current.strip():
+                    chunks.append(current.strip())
+                current = ""
+    if current.strip():
+        chunks.append(current.strip())
     return chunks
 
 
@@ -122,6 +166,7 @@ async def translate_pdf_ir(
             glossary_prompt,
             runtime_cfg,
             raw_dir,
+            cancelled,
         )
         for unit_id, source in units.items()
     ]
@@ -145,12 +190,13 @@ async def translate_pdf_ir(
             progress_result = progress("文本翻译…", done, total)
             if hasattr(progress_result, "__await__"):
                 await progress_result
+            _raise_if_cancelled(cancelled)
 
     if failed_units:
         output.warnings.append(
             f"{len(failed_units)}个内容单元翻译失败，已保留原文"
         )
-    return output, {
+    stats = {
         "total": total,
         "failed": len(failed_units),
         "failed_units": failed_units,
@@ -159,6 +205,8 @@ async def translate_pdf_ir(
         "partial_delivery": bool(untranslated_units),
         "test_only": bool(runtime_cfg.get("use_mock")),
     }
+    _raise_if_cancelled(cancelled)
+    return output, stats
 
 
 async def _translate_one(
@@ -169,35 +217,49 @@ async def _translate_one(
     glossary_prompt: str,
     cfg: dict,
     raw_dir: Path | None,
+    cancelled,
 ) -> str:
     block = slot[0]
+    _raise_if_cancelled(cancelled)
     if block.structured_content.get("unparsed_page"):
+        _raise_if_cancelled(cancelled)
         return source
     if not requires_chinese(source):
+        _raise_if_cancelled(cancelled)
         return source
 
     context = page_context(ir, block)
+    protected = protect(source)
     translated_chunks: list[str] = []
-    for chunk_index, chunk in enumerate(split_source(source, settings.doc_chunk_chars)):
-        protected = protect(chunk)
+    for chunk_index, chunk in enumerate(split_source(protected.text, settings.doc_chunk_chars)):
+        _raise_if_cancelled(cancelled)
         raw_cb = None
         if raw_dir is not None:
             digest = hashlib.sha256(unit_id.encode("utf-8")).hexdigest()[:16]
             raw_path = raw_dir / f"translation-{digest}-{chunk_index:03d}.txt"
             raw_cb = lambda raw, path=raw_path: path.write_text(str(raw), encoding="utf-8")
         async with role_limit("translation_model", cfg):
+            _raise_if_cancelled(cancelled)
             translated = await llm.translate_text(
-                protected.text,
+                chunk,
                 glossary_prompt + context,
                 cfg=cfg,
                 raw_cb=raw_cb,
             )
-        restored, missing = restore(translated, protected.tokens)
-        if missing:
-            raise ValueError("protected tokens missing")
-        translated_chunks.append(restored.strip())
+            _raise_if_cancelled(cancelled)
+        _raise_if_cancelled(cancelled)
+        translated_chunks.append(str(translated or "").strip())
 
-    result = " ".join(part for part in translated_chunks if part)
+    protected_result = " ".join(part for part in translated_chunks if part)
+    result, missing = restore(protected_result, protected.tokens)
+    if missing:
+        raise ValueError("protected tokens missing")
     if not is_real_chinese(source, result):
         raise ValueError("translation is not valid Chinese")
+    _raise_if_cancelled(cancelled)
     return result
+
+
+def _raise_if_cancelled(cancelled) -> None:
+    if cancelled():
+        raise asyncio.CancelledError

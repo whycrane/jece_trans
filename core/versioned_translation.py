@@ -433,7 +433,10 @@ async def _review_flagged(source: str, draft: str, issues: list[str], cfg: dict)
 
 def assign_translation(slot: tuple, value: str, issues: list[str]) -> None:
     block, kind, *indexes = slot
-    block.translation_status = "warning" if issues else "done"
+    if issues:
+        block.translation_status = "warning"
+    elif block.translation_status != "warning":
+        block.translation_status = "done"
     if issues:
         block.warnings.extend(x for x in issues if x not in block.warnings)
     if kind == "text":

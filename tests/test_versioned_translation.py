@@ -39,3 +39,23 @@ def test_assign_translation_preserves_warning_status_contract():
     assert block.translation == "Pump"
     assert block.translation_status == "warning"
     assert block.warnings == ["翻译失败，已保留原文"]
+
+
+def test_assign_translation_keeps_composite_block_warning_after_later_success():
+    block = BlockIR(
+        "p0-table", "table", 0, 0, [0, 0, 1, 1],
+        structured_content={"rows": [["Broken", "Pump"]]},
+    )
+    ir = DocumentIR("mineru", "1", "hash", 1, blocks=[block])
+    _, slots = translation_units(ir)
+
+    assign_translation(
+        slots["p0-table:cell:0:0"],
+        "Broken",
+        ["翻译失败，已保留原文"],
+    )
+    assign_translation(slots["p0-table:cell:0:1"], "泵", [])
+
+    assert block.structured_content["translated_rows"] == [["Broken", "泵"]]
+    assert block.translation_status == "warning"
+    assert block.warnings == ["翻译失败，已保留原文"]

@@ -1,5 +1,6 @@
 import asyncio
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -201,3 +202,78 @@ def test_cancellation_during_assignment_propagates(monkeypatch):
 
     with pytest.raises(asyncio.CancelledError):
         asyncio.run(pdf_translation.translate_pdf_ir(ir, cancelled=cancelled, cfg=_cfg()))
+
+
+def test_forced_chunk_boundary_never_splits_or_loses_protected_token(monkeypatch):
+    class BoundaryFake:
+        def __init__(self):
+            self.calls = []
+
+        async def translate_text(self, text, _prompt="", **_kwargs):
+            self.calls.append(text)
+            return text.replace("AAAA", "设备").replace("Pump", "泵")
+
+    fake = BoundaryFake()
+    monkeypatch.setattr(pdf_translation, "llm", fake)
+    monkeypatch.setattr(pdf_translation, "settings", SimpleNamespace(doc_chunk_chars=8))
+    ir = _ir(BlockIR(
+        "token-boundary", "paragraph", 0, 0, [0, 0, 1, 1],
+        source_content="AAAA P-101 Pump",
+    ))
+
+    translated, stats = asyncio.run(pdf_translation.translate_pdf_ir(ir, cfg=_cfg()))
+
+    assert translated.blocks[0].translation == "设备 P-101 泵"
+    assert translated.blocks[0].translation.count("P-101") == 1
+    assert stats["failed"] == 0
+    assert any("⟦KEEP_0000⟧" in call for call in fake.calls)
+
+
+def test_cancellation_stops_calls_waiting_for_role_limit(monkeypatch):
+    state = {"cancelled": False}
+
+    class CancellingFake:
+        def __init__(self):
+            self.calls = 0
+
+        async def translate_text(self, text, _prompt="", **_kwargs):
+            self.calls += 1
+            state["cancelled"] = True
+            return "泵站"
+
+    fake = CancellingFake()
+    monkeypatch.setattr(pdf_translation, "llm", fake)
+    ir = _ir(
+        BlockIR("one", "paragraph", 0, 0, [0, 0, 1, 1], source_content="Pump station"),
+        BlockIR("two", "paragraph", 0, 1, [0, 0, 1, 1], source_content="Pump station"),
+    )
+
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(pdf_translation.translate_pdf_ir(
+            ir,
+            cancelled=lambda: state["cancelled"],
+            cfg=_cfg(concurrency=1),
+        ))
+
+    assert fake.calls == 1
+
+
+def test_cancellation_after_progress_callback_propagates(monkeypatch):
+    fake = TextOnlyFake()
+    monkeypatch.setattr(pdf_translation, "llm", fake)
+    state = {"cancelled": False}
+
+    async def progress(_stage, _done, _total):
+        state["cancelled"] = True
+
+    ir = _ir(BlockIR(
+        "one", "paragraph", 0, 0, [0, 0, 1, 1], source_content="Pump station",
+    ))
+
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(pdf_translation.translate_pdf_ir(
+            ir,
+            progress=progress,
+            cancelled=lambda: state["cancelled"],
+            cfg=_cfg(),
+        ))
