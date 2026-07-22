@@ -34,22 +34,23 @@
       const asset=safeAssetRef(b.asset_ref);
       return asset?`/api/documents/${encodeURIComponent(doc)}/assets/${encodeURIComponent(version)}/${asset}`:"";
     }
-    function textBlock(b,tag="p"){return `<${tag} id="${esc(b.id)}" data-block-id="${esc(b.id)}" data-page="${Number(b.page)||0}" class="${klass(b)}"><span class="zh">${fmt(b.translation||b.source_content)}</span><span class="en">${fmt(b.source_content)}</span>${warnings(b)}</${tag}>`;}
+    const interactive=(b,extraClass="")=>`id="${esc(b.id)}" data-block-id="${esc(b.id)}" data-page="${Number(b.page)||0}" class="${klass(b)}${extraClass?` ${extraClass}`:""}" role="button" tabindex="0"`;
+    function textBlock(b,tag="p"){return `<${tag} ${interactive(b)}><span class="zh">${fmt(b.translation||b.source_content)}</span><span class="en">${fmt(b.source_content)}</span>${warnings(b)}</${tag}>`;}
     function renderBlock(b){
       const data=structured(b);
       if(b.type==="title")return textBlock(b,"h2");
       if(["paragraph","equation"].includes(b.type))return textBlock(b);
       if(b.type==="list"){
         const z=data.translated_items||data.items||[],e=data.items||[];
-        return `<section id="${esc(b.id)}" data-block-id="${esc(b.id)}" data-page="${Number(b.page)||0}" class="${klass(b)}"><ul>${z.map((x,i)=>`<li><span class="zh">${fmt(x)}</span><span class="en">${fmt(e[i])}</span></li>`).join("")}</ul>${warnings(b)}</section>`;
+        return `<section ${interactive(b)}><ul>${z.map((x,i)=>`<li><span class="zh">${fmt(x)}</span><span class="en">${fmt(e[i])}</span></li>`).join("")}</ul>${warnings(b)}</section>`;
       }
       if(b.type==="table"){
         const z=data.translated_rows||data.rows||[],e=data.rows||[],cap=data.translated_caption||data.caption||[];
-        return `<section id="${esc(b.id)}" data-block-id="${esc(b.id)}" data-page="${Number(b.page)||0}" class="${klass(b)} ir-table">${cap.map(x=>`<h3>${fmt(x)}</h3>`).join("")}<table>${z.map((r,ri)=>`<tr>${r.map((c,ci)=>`<td><span class="zh">${fmt(c)}</span><span class="en">${fmt(e[ri]?.[ci])}</span></td>`).join("")}</tr>`).join("")}</table>${warnings(b)}</section>`;
+        return `<section ${interactive(b,"ir-table")}>${cap.map(x=>`<h3>${fmt(x)}</h3>`).join("")}<table>${z.map((r,ri)=>`<tr>${r.map((c,ci)=>`<td><span class="zh">${fmt(c)}</span><span class="en">${fmt(e[ri]?.[ci])}</span></td>`).join("")}</tr>`).join("")}</table>${warnings(b)}</section>`;
       }
       const original=originalImage(b),labels=data.labels||[],z=data.translated_labels||[];
       const captions=data.translated_caption||data.caption||[],footnotes=data.translated_footnote||data.footnote||[];
-      return `<figure id="${esc(b.id)}" data-block-id="${esc(b.id)}" data-page="${Number(b.page)||0}" class="${klass(b)}">${original?`<img src="${esc(original)}" alt="${esc(b.source_content||b.type||"原页图片")}">`:""}<figcaption class="image-labels">${captions.map(x=>`<strong>${fmt(x)}</strong>`).join("")}${z.map((x,i)=>`<div><span class="zh">${fmt(x)}</span><span class="en">${fmt(labels[i]?.text||"")}</span></div>`).join("")}${footnotes.map(x=>`<small>${fmt(x)}</small>`).join("")}</figcaption>${warnings(b)}</figure>`;
+      return `<figure ${interactive(b)}>${original?`<img src="${esc(original)}" alt="${esc(b.source_content||b.type||"原页图片")}" loading="lazy" decoding="async">`:""}<figcaption class="image-labels">${captions.map(x=>`<strong>${fmt(x)}</strong>`).join("")}${z.map((x,i)=>`<div><span class="zh">${fmt(x)}</span><span class="en">${fmt(labels[i]?.text||"")}</span></div>`).join("")}${footnotes.map(x=>`<small>${fmt(x)}</small>`).join("")}</figcaption>${warnings(b)}</figure>`;
     }
     function pageWarning(page,pageBlocks){
       if(page.parse_status==="failed"||pageBlocks.some(b=>structured(b).unparsed_page))return "本页未提取到有效内容，当前显示原始页面，未翻译";
@@ -63,14 +64,16 @@
       const pages=(Array.isArray(data.pages)?data.pages:[]).map(page=>({...page,index:Number(page.index)})).filter(page=>Number.isInteger(page.index)&&page.index>=0).sort((a,b)=>a.index-b.index);
       return pages.map(page=>{
         const pageBlocks=byPage.get(page.index)||[],warning=pageWarning(page,pageBlocks);
-        return `<section class="reader-page" data-page="${page.index}"><header>第 ${page.index+1} 页</header>${warning?`<div class="reader-page-warning">${warning}</div>`:""}${pageBlocks.map(b=>renderBlock(b)).join("")}</section>`;
+        const headingId=`reader-page-heading-${page.index}`;
+        return `<section class="reader-page" data-page="${page.index}" aria-labelledby="${headingId}"><h2 id="${headingId}" class="reader-page-heading">第 ${page.index+1} 页</h2>${warning?`<div class="reader-page-warning">${warning}</div>`:""}${pageBlocks.map(b=>renderBlock(b)).join("")}</section>`;
       }).join("");
     }
     return {renderBlock,renderPages,safeAssetRef};
   }
 
   function createPdfSynchronizer(sourcePdf,doc,timerApi=globalThis){
-    let currentPdfPage=null,pendingPdfPage=null,pdfTimer=null;
+    const match=String(sourcePdf?.src||"").match(/(?:#|[&#])page=(\d+)/i);
+    let currentPdfPage=match&&Number(match[1])>0?Number(match[1])-1:null,pendingPdfPage=null,pdfTimer=null;
     function showPdfPage(page,immediate=false){
       page=Number(page);if(!sourcePdf||!Number.isInteger(page)||page<0)return;
       const load=()=>{pdfTimer=null;pendingPdfPage=null;if(currentPdfPage===page)return;sourcePdf.src=`/api/documents/${doc}/source#page=${page+1}`;currentPdfPage=page;};
@@ -99,10 +102,17 @@
   }
 
   function bindBlockClicks(flow,showPdfPage){
-    flow.querySelectorAll(".ir-block").forEach(el=>el.addEventListener("click",()=>{
-      showPdfPage(Number(el.dataset.page||0),true);
-      flow.querySelectorAll(".ir-block.linked").forEach(x=>x.classList.remove("linked"));el.classList.add("linked");
-    }));
+    flow.querySelectorAll(".ir-block").forEach(el=>{
+      const activate=()=>{
+        showPdfPage(Number(el.dataset.page||0),true);
+        flow.querySelectorAll(".ir-block.linked").forEach(x=>x.classList.remove("linked"));el.classList.add("linked");
+      };
+      el.addEventListener("click",activate);
+      el.addEventListener("keydown",event=>{
+        if(event.key!=="Enter"&&event.key!==" ")return;
+        event.preventDefault();activate();
+      });
+    });
   }
 
   if(typeof module!=="undefined"&&module.exports){

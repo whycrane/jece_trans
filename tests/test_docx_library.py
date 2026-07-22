@@ -186,8 +186,30 @@ def test_reader_data_exposes_only_safe_delivery_summary(db_session, library_env)
     DocumentIR(
         "mineru", "1", "f" * 64, 2,
         [PageIR(0, 100, 100, "parsed"), PageIR(1, 100, 100, "failed")],
-        [BlockIR("b1", "paragraph", 0, 0, [0, 0, 10, 10], source_content="Flow meter")],
+        [BlockIR(
+            "b1", "paragraph", 0, 0, [0, 0, 10, 10], source_content="Flow meter",
+            asset_ref="../private-preview.png",
+            warnings=["Traceback from http://private-parser/v1 at /private/parse/path"],
+            structured_content={
+                "level": 2,
+                "private_error": "embedded exception secret",
+                "analysis": "/embedded/model/reply/path",
+            },
+            candidates=[{
+                "service": "private-service", "content": "private candidate reply",
+                "raw_ref": "/private/raw/reply.json",
+            }],
+        )],
     ).save(translated_ir)
+    embedded = json.loads(translated_ir.read_text(encoding="utf-8"))
+    embedded["warnings"] = ["private document exception"]
+    embedded["fallback_events"] = [{
+        "service": "http://private-fallback/v1", "capability": "secret",
+        "fallback": "/private/fallback/path", "message": "private exception detail",
+    }]
+    embedded["stage_versions"] = {"private_model": "private-model-version"}
+    embedded["pages"][0]["warnings"] = ["private page exception /private/page/path"]
+    translated_ir.write_text(json.dumps(embedded), encoding="utf-8")
     version = TranslationVersion(
         asset_id=document.asset_id, created_by_id=library_env.alice.id,
         signature="b" * 64, status="done", translated_ir_path=str(translated_ir),
@@ -229,8 +251,24 @@ def test_reader_data_exposes_only_safe_delivery_summary(db_session, library_env)
         "secret model reply", "private-service", "private-model", "private-key",
         "private stack trace", "/private/output/path", "nested secret reply",
         "/nested/private/path", "nested private error", '"private"',
+        "private-preview", "private-parser", "/private/parse/path",
+        "embedded exception secret", "/embedded/model/reply/path",
+        "private-service", "private candidate reply", "/private/raw/reply.json",
+        "private document exception", "private-fallback", "/private/fallback/path",
+        "private exception detail", "private-model-version", "/private/page/path",
     ):
         assert private_value not in serialized
+    payload = response.json()
+    assert set(payload) == {"page_count", "pages", "blocks", "delivery_summary"}
+    assert set(payload["pages"][0]) == {"index", "width", "height", "parse_status", "warnings"}
+    assert payload["pages"][0]["warnings"] == ["本页包含需复核内容"]
+    assert set(payload["blocks"][0]) == {
+        "id", "type", "page", "order", "bbox", "source_content", "translation",
+        "translation_status", "warnings", "asset_ref", "structured_content",
+    }
+    assert payload["blocks"][0]["warnings"] == ["该内容可能不完整，请复核"]
+    assert payload["blocks"][0]["asset_ref"] == ""
+    assert payload["blocks"][0]["structured_content"] == {"level": 2}
 
 
 def test_library_accepts_utf8_text_and_marks_it_for_common_delivery(db_session, library_env):

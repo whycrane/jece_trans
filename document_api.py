@@ -6,6 +6,7 @@ import hashlib
 import io
 import json
 import logging
+import math
 import os
 import stat
 import tempfile
@@ -390,10 +391,9 @@ async def reader_data(document_id: str, version_id: str, db: Session = Depends(g
     version = db.get(TranslationVersion, version_id)
     if not version or version.asset_id != doc.asset_id or version.status != "done" or version.deleted_at is not None or not version.translated_ir_path:
         raise HTTPException(404, "阅读数据不存在")
-    payload = normalize_formula_payload(
-        DocumentIR.load(Path(version.translated_ir_path)).to_dict()
-    )
+    payload = _public_reader_payload(DocumentIR.load(Path(version.translated_ir_path)))
     _attach_image_urls(payload, version, doc.id)
+    payload = normalize_formula_payload(payload)
     stats = version.stats if isinstance(version.stats, dict) else {}
     try:
         untranslated = int(stats.get("untranslated") or 0)
@@ -406,6 +406,152 @@ async def reader_data(document_id: str, version_id: str, db: Session = Depends(g
         "untranslated": untranslated,
     }
     return JSONResponse(payload)
+
+
+_READER_TRANSLATION_STATUSES = {
+    "pending", "translated", "not_required", "warning", "done", "source_fallback", "failed",
+}
+_READER_STRUCTURED_LISTS = {
+    "items", "translated_items", "caption", "translated_caption", "footnote",
+    "translated_footnote",
+}
+_READER_STRUCTURED_ROWS = {"rows", "translated_rows"}
+
+
+def _public_reader_payload(ir: DocumentIR) -> dict:
+    pages = []
+    for page in ir.pages:
+        status = page.parse_status if page.parse_status in {"parsed", "partial", "failed"} else "parsed"
+        if status == "failed":
+            warnings = ["本页未提取到有效内容，当前显示原始页面，未翻译"]
+        elif status == "partial":
+            warnings = ["本页未完整解析，部分内容已保留原文"]
+        elif page.warnings:
+            warnings = ["本页包含需复核内容"]
+        else:
+            warnings = []
+        pages.append({
+            "index": max(0, _reader_int(page.index)),
+            "width": _reader_number(page.width),
+            "height": _reader_number(page.height),
+            "parse_status": status,
+            "warnings": warnings,
+        })
+
+    blocks = []
+    for block in ir.blocks:
+        structured_content = _public_reader_structured(block.structured_content)
+        status = (
+            block.translation_status
+            if block.translation_status in _READER_TRANSLATION_STATUSES
+            else "warning"
+        )
+        if structured_content.get("unparsed_page"):
+            warnings = ["本页未提取到有效内容，当前显示原始页面，未翻译"]
+        elif status in {"warning", "source_fallback", "failed"}:
+            warnings = ["翻译未完整完成，已保留原文"]
+        elif block.warnings:
+            warnings = ["该内容可能不完整，请复核"]
+        else:
+            warnings = []
+        bbox = [_reader_number(value) for value in list(block.bbox or [])[:4]]
+        bbox.extend([0] * (4 - len(bbox)))
+        blocks.append({
+            "id": str(block.id or ""),
+            "type": str(block.type or "paragraph"),
+            "page": max(0, _reader_int(block.page)),
+            "order": _reader_int(block.order),
+            "bbox": bbox,
+            "source_content": _reader_text(block.source_content),
+            "translation": _reader_text(block.translation),
+            "translation_status": status,
+            "warnings": warnings,
+            "asset_ref": _public_reader_asset_ref(block.asset_ref),
+            "structured_content": structured_content,
+        })
+    return {
+        "page_count": max(0, _reader_int(ir.page_count)),
+        "pages": pages,
+        "blocks": blocks,
+    }
+
+
+def _reader_number(value) -> int | float:
+    if isinstance(value, bool):
+        return 0
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+    if not math.isfinite(number):
+        return 0
+    return int(number) if number.is_integer() else number
+
+
+def _reader_int(value) -> int:
+    number = _reader_number(value)
+    return int(number) if isinstance(number, (int, float)) else 0
+
+
+def _reader_text(value):
+    if isinstance(value, str):
+        return value
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float) and math.isfinite(value):
+        return value
+    return ""
+
+
+def _reader_text_list(value) -> list:
+    if not isinstance(value, (list, tuple)):
+        return []
+    return [_reader_text(item) for item in value if isinstance(item, (str, int, float, bool))]
+
+
+def _public_reader_structured(value) -> dict:
+    source = value if isinstance(value, dict) else {}
+    result = {
+        key: _reader_text_list(source.get(key))
+        for key in _READER_STRUCTURED_LISTS if key in source
+    }
+    for key in _READER_STRUCTURED_ROWS:
+        if key not in source:
+            continue
+        rows = source.get(key)
+        result[key] = [
+            _reader_text_list(row) for row in rows
+            if isinstance(row, (list, tuple))
+        ] if isinstance(rows, (list, tuple)) else []
+    for key in ("labels", "translated_labels"):
+        if key not in source:
+            continue
+        labels = source.get(key)
+        if key == "labels":
+            result[key] = [
+                {"text": _reader_text(item.get("text"))}
+                for item in labels if isinstance(item, dict)
+            ] if isinstance(labels, (list, tuple)) else []
+        else:
+            result[key] = _reader_text_list(labels)
+    if "unparsed_page" in source:
+        result["unparsed_page"] = bool(source.get("unparsed_page"))
+    if "level" in source:
+        result["level"] = min(9, max(1, _reader_int(source.get("level")) or 1))
+    return result
+
+
+def _public_reader_asset_ref(value) -> str:
+    raw = str(value or "").strip().replace("\\", "/")
+    path = Path(raw)
+    if (
+        not raw or path.is_absolute() or ".." in path.parts
+        or path.parts[:1] not in {("assets",), ("images",)}
+    ):
+        return ""
+    return path.as_posix()
 
 
 def _public_page_summary(value) -> dict:
@@ -470,13 +616,20 @@ def _attach_image_urls(payload: dict, version: TranslationVersion, document_id: 
             continue
         record = records[block["id"]]
         structured = block.setdefault("structured_content", {})
-        for field, target in (("original", "original_image_url"), ("translated", "translated_image_url")):
-            relative = str(record.get(field) or "")
-            if relative:
-                structured[target] = (
-                    f"/api/documents/{document_id}/package-assets/{version.id}/"
-                    f"{quote(relative, safe='/')}"
-                )
+        relative = _public_package_asset_name(record.get("original"))
+        if relative:
+            structured["original_image_url"] = (
+                f"/api/documents/{document_id}/package-assets/{version.id}/"
+                f"{quote(relative, safe='/')}"
+            )
+
+
+def _public_package_asset_name(value) -> str:
+    raw = str(value or "").strip()
+    path = Path(raw)
+    if not raw or "\\" in raw or path.is_absolute() or any(part in {"", ".", ".."} for part in path.parts):
+        return ""
+    return path.as_posix()
 
 
 @router.get("/api/documents/{document_id}/package-assets/{version_id}/{name:path}")

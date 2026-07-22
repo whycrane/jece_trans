@@ -100,11 +100,14 @@ const data = {
 const renderer = reader.createRenderer({doc:"doc",version:"version"});
 const html = renderer.renderPages(data, blocks);
 assert.strictEqual((html.match(/class="reader-page"/g)||[]).length, 3);
-assert(html.includes('<section class="reader-page" data-page="1"><header>第 2 页</header></section>'));
+assert(html.includes('aria-labelledby="reader-page-heading-1"'));
+assert(html.includes('<h2 id="reader-page-heading-1" class="reader-page-heading">第 2 页</h2>'));
 assert(html.indexOf('id="early"') < html.indexOf('id="late"'));
 const warning = "本页未提取到有效内容，当前显示原始页面，未翻译";
 assert.strictEqual(html.split(warning).length - 1, 1);
 assert(html.indexOf(warning) < html.indexOf('/assets/version/assets/page.png'));
+assert(html.includes('loading="lazy" decoding="async"'));
+assert(html.includes('role="button" tabindex="0"'));
 assert(!html.includes("translated_image_url"));
 
 assert(reader.banner({no_effective_translation:true,page_summary:{failed:[1]},untranslated:2}).includes("本次未生成有效译文"));
@@ -116,7 +119,8 @@ const timerApi={
   setTimeout(fn,delay){timers.push({fn,delay,cancelled:false});return timers.length-1;},
   clearTimeout(id){if(timers[id])timers[id].cancelled=true;},
 };
-const iframe={src:""};
+let iframeSrc="/api/documents/doc/source#page=1",iframeAssignments=0;
+const iframe={get src(){return iframeSrc;},set src(value){iframeAssignments+=1;iframeSrc=value;}};
 const sync=reader.createPdfSynchronizer(iframe,"doc",timerApi);
 const sections=[0,1].map(page=>({dataset:{page:String(page)}}));
 const flow={querySelectorAll(selector){assert.strictEqual(selector,".reader-page");return sections;}};
@@ -126,20 +130,44 @@ class FakeObserver {
 }
 reader.connectPageSync(flow,sync.showPdfPage,FakeObserver);
 assert.strictEqual(iframe.src,"/api/documents/doc/source#page=1");
+assert.strictEqual(iframeAssignments,0);
 assert.deepStrictEqual(FakeObserver.instance.options.threshold,[0.25,0.5,0.75]);
-FakeObserver.instance.callback([{target:sections[1],isIntersecting:true,intersectionRatio:0.75}]);
+FakeObserver.instance.callback([{target:sections[0],isIntersecting:true,intersectionRatio:0.75}]);
+assert.strictEqual(timers.length,0);
+assert.strictEqual(iframeAssignments,0);
+FakeObserver.instance.callback([
+  {target:sections[0],isIntersecting:false,intersectionRatio:0},
+  {target:sections[1],isIntersecting:true,intersectionRatio:0.75},
+]);
 assert.strictEqual(timers.at(-1).delay,200);
 assert.strictEqual(iframe.src,"/api/documents/doc/source#page=1");
 timers.at(-1).fn();
 assert.strictEqual(iframe.src,"/api/documents/doc/source#page=2");
 
-let click;
-const block={dataset:{page:"2"},classList:{add(value){this.value=value;}},addEventListener(type,handler){assert.strictEqual(type,"click");click=handler;}};
+const handlers={};
+const block={dataset:{page:"2"},classList:{add(value){this.value=value;}},addEventListener(type,handler){handlers[type]=handler;}};
 const clickFlow={querySelectorAll(selector){return selector===".ir-block"?[block]:[];}};
 reader.bindBlockClicks(clickFlow,sync.showPdfPage);
-click();
+handlers.click();
 assert.strictEqual(iframe.src,"/api/documents/doc/source#page=3");
 assert.strictEqual(block.classList.value,"linked");
+let prevented=false;
+handlers.keydown({key:"Enter",preventDefault(){prevented=true;}});
+assert(prevented);
+iframeSrc="/api/documents/doc/source#page=1";
+const keyboardSync=reader.createPdfSynchronizer(iframe,"doc",timerApi);
+reader.bindBlockClicks(clickFlow,keyboardSync.showPdfPage);
+prevented=false;
+handlers.keydown({key:" ",preventDefault(){prevented=true;}});
+assert(prevented);
+assert.strictEqual(iframe.src,"/api/documents/doc/source#page=3");
+
+let blankSrc="",blankAssignments=0;
+const blankIframe={get src(){return blankSrc;},set src(value){blankAssignments+=1;blankSrc=value;}};
+const blankSync=reader.createPdfSynchronizer(blankIframe,"doc",timerApi);
+reader.connectPageSync(flow,blankSync.showPdfPage,null);
+assert.strictEqual(blankAssignments,1);
+assert.strictEqual(blankIframe.src,"/api/documents/doc/source#page=1");
 '''
     completed = subprocess.run(
         ["node", "-e", harness, str(script_path)],
