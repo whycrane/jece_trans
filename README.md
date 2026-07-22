@@ -28,7 +28,7 @@ Excel ────────→ 稳定单元格 ID 批量翻译 ────�
 
 ## 部署
 
-生产环境需要 Linux、Docker Compose、可访问的 LDAP、MinerU/GPUStack/OCR 院内端点：
+生产环境需要 Linux、Docker Compose、可访问的 LDAP，以及可访问的 MinerU 和翻译模型院内服务：
 
 ```bash
 python3 -m venv .venv
@@ -86,4 +86,4 @@ uvicorn app:app --port 8000
 .venv/bin/python -m pytest -q
 ```
 
-本地测试不会调用院内模型。真实模型、LDAP、PostgreSQL/Redis 的能力测试和四模型自动验收必须在院内部署环境完成；如有现成内部样本，可在自动验收之后追加业务抽查，但它不是开放流量的人工前置步骤。
+本地测试不会调用院内模型。真实 MinerU、翻译模型、LDAP、PostgreSQL/Redis 的能力测试和端到端验收必须在院内部署环境完成；如有现成内部样本，可在自动验收之后追加业务抽查，但它不是开放流量的人工前置步骤。

@@ -9,43 +9,80 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def test_active_docs_describe_full_mineru_plain_text_translation_contract():
-    paths = (
-        "AGENTS.md",
-        "CLAUDE.md",
-        "README.md",
-        "docs/DOCKPILOT_DEPLOYMENT.md",
-        "web/templates/admin.html",
-    )
-    documents = {
-        path: (ROOT / path).read_text(encoding="utf-8")
-        for path in paths
-    }
-    contract = "\n".join(documents.values())
+    rule_paths = ("AGENTS.md", "CLAUDE.md")
+    operator_paths = ("README.md", "docs/DOCKPILOT_DEPLOYMENT.md")
+    paths = (*rule_paths, *operator_paths, "web/templates/admin.html")
+    documents = {path: (ROOT / path).read_text(encoding="utf-8") for path in paths}
 
-    assert "MinerU 整篇" in contract or "MinerU整篇" in contract
-    assert "翻译模型" in contract
-    for phrase in ("多模态翻译模型", "异常页才", "按页读图兜底"):
-        assert all(phrase not in text for text in documents.values())
-    for vendor_name in ("混元", "hy-mt", "Hunyuan", "Qwen"):
-        assert all(vendor_name.lower() not in text.lower() for text in documents.values())
-
-    for statement in (
+    role_contract = (
         "每次任务整篇解析 PDF",
         "只处理英译中纯文本",
-        "每次翻译请求都创建全新的解析与翻译版本",
-        "不检查或复用历史译文",
-        "不共享 PDF 解析缓存",
+        "不读取图片",
+        "不负责 PDF 解析",
+    )
+    lifecycle_contract = ("不检查或复用历史译文", "不共享 PDF 解析缓存")
+    page_contract = (
         "图片保持原样，不翻译图片",
         "本页未提取到有效内容，当前显示原始页面，未翻译",
         "其他页面继续处理",
         "右侧译文",
         "单向同步到左侧 PDF",
-        "固定英文样例",
-        "受保护的工程标记",
-        "不测试视觉能力",
-    ):
-        assert statement in contract
-    assert "Markdown" in contract and "页码" in contract and "页面状态" in contract
+        "Markdown",
+        "页码",
+        "页面状态",
+    )
+    for path in (*rule_paths, *operator_paths):
+        text = documents[path]
+        assert "MinerU 整篇" in text or "MinerU整篇" in text
+        assert "翻译模型" in text
+        assert all(statement in text for statement in role_contract)
+        assert (
+            "每次翻译请求都创建新的解析与翻译版本" in text
+            or "每次翻译请求都创建全新的解析与翻译版本" in text
+        )
+        assert all(statement in text for statement in lifecycle_contract)
+
+    for path in operator_paths:
+        text = documents[path]
+        assert all(statement in text for statement in page_contract)
+
+    for path in rule_paths:
+        text = documents[path]
+        assert "原始图片只展示、不翻译" in text
+        assert "Markdown、页面状态和页码" in text
+        assert "本页未提取到有效内容，当前显示原始页面，未翻译" in text
+        assert "其他页面继续处理" in text
+        assert "右侧译文" in text and "单向同步到左侧 PDF" in text
+        assert "固定英文样例" in text
+        assert "受保护的工程标记" in text
+        assert "不测试视觉能力" in text
+
+    admin = documents["web/templates/admin.html"]
+    assert "翻译模型" in admin
+    assert "负责英译中，不处理图片或PDF解析" in admin
+    assert "测试模型连接" in admin and "测试英译中" in admin
+
+    retired_patterns = (
+        "多模态翻译模型",
+        "多模态模型翻译",
+        "多模态英译中模型",
+        "兼具文本、视觉能力",
+        "同时承担文本翻译和页面读图",
+        "文本翻译/视觉读图",
+        "异常页才",
+        "无可用文本的异常页",
+        "按页读图兜底",
+        "PyMuPDF 原生文本",
+        "MinerU/GPUStack/OCR 院内端点",
+        "四模型自动验收",
+        "四模型生产自动验收",
+        "翻译和复核模型",
+        "裁决模型",
+    )
+    for phrase in retired_patterns:
+        assert all(phrase not in text for text in documents.values()), phrase
+    for vendor_name in ("混元", "hy-mt", "Hunyuan", "Qwen"):
+        assert all(vendor_name.lower() not in text.lower() for text in documents.values())
 
 
 def test_docx_has_single_layout_word_contract_and_pdf_modes_are_grouped():
