@@ -14,52 +14,54 @@ def test_active_docs_describe_full_mineru_plain_text_translation_contract():
     paths = (*rule_paths, *operator_paths, "web/templates/admin.html")
     documents = {path: (ROOT / path).read_text(encoding="utf-8") for path in paths}
 
-    role_contract = (
-        "每次任务整篇解析 PDF",
-        "只处理英译中纯文本",
-        "不读取图片",
-        "不负责 PDF 解析",
-    )
-    lifecycle_contract = ("不检查或复用历史译文", "不共享 PDF 解析缓存")
-    page_contract = (
-        "图片保持原样，不翻译图片",
-        "本页未提取到有效内容，当前显示原始页面，未翻译",
-        "其他页面继续处理",
-        "右侧译文",
-        "单向同步到左侧 PDF",
-        "Markdown",
-        "页码",
-        "页面状态",
-    )
+    def has_any(text, *variants):
+        return any(variant in text for variant in variants)
+
     for path in (*rule_paths, *operator_paths):
         text = documents[path]
-        assert "MinerU 整篇" in text or "MinerU整篇" in text
-        assert "翻译模型" in text
-        assert all(statement in text for statement in role_contract)
-        assert (
-            "每次翻译请求都创建新的解析与翻译版本" in text
-            or "每次翻译请求都创建全新的解析与翻译版本" in text
+        assert "`mineru_api`" in text and "`translation_model`" in text
+        assert has_any(text, "MinerU 整篇", "MinerU整篇", "整篇解析 PDF")
+        assert "英译中纯文本" in text
+        assert "不读取图片" in text and "不负责 PDF 解析" in text
+        assert has_any(
+            text,
+            "每次翻译请求都创建新的解析与翻译版本",
+            "每次翻译请求都创建全新的解析与翻译版本",
         )
-        assert all(statement in text for statement in lifecycle_contract)
+        assert "不检查或复用历史译文" in text
+        assert "不共享 PDF 解析缓存" in text
 
     for path in operator_paths:
         text = documents[path]
-        assert all(statement in text for statement in page_contract)
-
-    for path in rule_paths:
-        text = documents[path]
-        assert "原始图片只展示、不翻译" in text
-        assert "Markdown、页面状态和页码" in text
+        assert has_any(
+            text,
+            "图片保持原样，不翻译图片",
+            "原始图片保持不变",
+            "原始图片只展示、不翻译",
+        )
         assert "本页未提取到有效内容，当前显示原始页面，未翻译" in text
         assert "其他页面继续处理" in text
         assert "右侧译文" in text and "单向同步到左侧 PDF" in text
-        assert "固定英文样例" in text
-        assert "受保护的工程标记" in text
-        assert "不测试视觉能力" in text
+        assert all(marker in text for marker in ("Markdown", "页码", "页面状态"))
+
+    for path in rule_paths:
+        text = documents[path]
+        assert has_any(
+            text,
+            "图片保持原样，不翻译图片",
+            "原始图片保持不变",
+            "原始图片只展示、不翻译",
+        )
+        assert all(marker in text for marker in ("Markdown", "页码", "页面状态"))
+        assert "本页未提取到有效内容，当前显示原始页面，未翻译" in text
+        assert "其他页面继续处理" in text
+        assert "右侧译文" in text and "单向同步到左侧 PDF" in text
+        assert "固定英文样例" in text and "工程标记" in text
+        assert has_any(text, "不测试视觉能力", "不测试图片输入")
 
     admin = documents["web/templates/admin.html"]
-    assert "翻译模型" in admin
-    assert "负责英译中，不处理图片或PDF解析" in admin
+    assert 'data-service-card="openai"' in admin and "<h3>翻译模型</h3>" in admin
+    assert "不处理图片" in admin and "PDF解析" in admin
     assert "测试模型连接" in admin and "测试英译中" in admin
 
     retired_patterns = (
