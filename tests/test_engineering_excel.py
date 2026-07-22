@@ -98,11 +98,12 @@ class FakeEngineeringServices:
             TaskTerm("Cooling Water", "循环水", "process", 0.4, ambiguous=True),
         ))
 
-    async def translate_batch(self, items, *, profile, terms, contexts):
+    async def translate_batch(self, items, *, profile=None, terms=(), contexts=None):
         self.calls += 1
         self.terms_seen.extend(terms)
-        assert set(items) == set(contexts)
-        assert all("source_digest" in value for value in contexts.values())
+        if contexts is not None:
+            assert set(items) == set(contexts)
+            assert all("source_digest" in value for value in contexts.values())
         if self.responder:
             return self.responder(self.calls, items)
         result = {}
@@ -120,7 +121,7 @@ class FakeEngineeringServices:
 
 
 @async_test
-async def test_pipeline_reports_domain_terms_and_preserves_structure(
+async def test_pipeline_uses_stable_ids_and_preserves_structure(
     engineering_book: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
     services = FakeEngineeringServices()
@@ -133,16 +134,17 @@ async def test_pipeline_reports_domain_terms_and_preserves_structure(
         progress=lambda *_: None, cancelled=lambda: False,
     )
 
-    assert result.report["domain"]["document_type"] == "仪表数据表"
+    assert "domain" not in result.report
+    assert "term_plan" not in result.report
     assert result.report["translated_cells"] > 0
     assert result.report["formula_changes"] == 0
-    assert result.report["render_check"] == {"status": "ok", "pages": 2}
+    assert "render_check" not in result.report
     assert result.output_path.is_file() and result.report_path.is_file()
     assert workbook_snapshot(output) == before
     texts = {(item.sheet_name, item.cell_ref): item.text for item in scan_workbook(output).items}
     assert texts[("Data Sheet", "A3")] == "最大流量 FI-120"
     assert texts[("Data Sheet", "A2")] == "用途"
-    assert not any(term.ambiguous for term in services.terms_seen)
+    assert services.terms_seen == []
 
 
 @async_test
@@ -272,7 +274,7 @@ async def test_structure_change_rejected_without_overwriting_existing_output(
 
 
 @async_test
-async def test_report_is_redacted_and_observations_are_only_short_terms(
+async def test_report_is_redacted_and_fast_path_does_not_observe_terms(
     engineering_book: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
     services = FakeEngineeringServices()
@@ -284,9 +286,8 @@ async def test_report_is_redacted_and_observations_are_only_short_terms(
     assert "api_key" not in report_text
     assert "Authorization" not in report_text
     assert "Maximum flow FI-120" not in report_text
-    assert services.observed == [
-        ("仪表与自控", {"source": "Maximum flow", "target": "最大流量", "category": "instrument", "confidence": 0.96})
-    ]
+    assert services.observed == []
+    assert "term_memory" not in result.report
 
 
 def test_render_smoke_missing_and_timeout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
@@ -507,7 +508,7 @@ async def test_cancel_after_generation_keeps_old_output_and_report(
     state = {"cancel": False}
 
     def progress(stage, done, total):
-        if stage == translator.STAGES[5] and done == total == 1:
+        if stage == "生成文件" and done == total == 1:
             state["cancel"] = True
 
     set_async_render(monkeypatch, {"status": "ok", "pages": 1})
@@ -524,7 +525,7 @@ async def test_cancel_after_generation_keeps_old_output_and_report(
 
 
 @async_test
-async def test_cancel_during_async_render_keeps_old_artifacts_and_event_loop_ticks(
+async def test_cancel_during_async_translation_keeps_old_artifacts_and_event_loop_ticks(
     engineering_book: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ):
     output, report = _existing_artifacts(tmp_path)
@@ -532,10 +533,11 @@ async def test_cancel_during_async_render_keeps_old_artifacts_and_event_loop_tic
     release = asyncio.Event()
     state = {"cancel": False, "ticked": False}
 
-    async def render(*_args, **_kwargs):
-        started.set()
-        await release.wait()
-        return {"status": "ok", "pages": 1}
+    class Services(FakeEngineeringServices):
+        async def translate_batch(self, items, **kwargs):
+            started.set()
+            await release.wait()
+            return await super().translate_batch(items, **kwargs)
 
     async def ticker():
         await started.wait()
@@ -544,10 +546,9 @@ async def test_cancel_during_async_render_keeps_old_artifacts_and_event_loop_tic
         state["cancel"] = True
         release.set()
 
-    monkeypatch.setattr(translator, "async_render_smoke_check", render)
     translation = asyncio.create_task(translator.translate_engineering_excel(
         engineering_book, output, report_path=report,
-        services=FakeEngineeringServices(), cancelled=lambda: state["cancel"],
+        services=Services(), cancelled=lambda: state["cancel"],
     ))
     tick = asyncio.create_task(ticker())
     with pytest.raises(asyncio.CancelledError):
@@ -559,33 +560,27 @@ async def test_cancel_during_async_render_keeps_old_artifacts_and_event_loop_tic
 
 
 @async_test
-async def test_cancel_after_render_is_precommit_but_observation_is_postcommit(
+async def test_cancel_before_publish_is_honoured_but_terminal_progress_is_not_revoked(
     engineering_book: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ):
-    for point in ("render", "observe"):
+    for point in ("precommit", "terminal"):
         root = tmp_path / point
         root.mkdir()
         output, report = _existing_artifacts(root)
         state = {"cancel": False}
 
-        class Services(FakeEngineeringServices):
-            async def observe_terms(self, discipline, observations):
-                if point == "observe":
-                    state["cancel"] = True
-                    await asyncio.sleep(0)
-                return await super().observe_terms(discipline, observations)
-
-        def render(*_args, **_kwargs):
-            if point == "render":
+        def progress(stage, done, total):
+            if point == "precommit" and stage == "生成文件" and done == total == 1:
                 state["cancel"] = True
-            return {"status": "ok", "pages": 1}
+            if point == "terminal" and stage == "结构校验" and done == total == 1:
+                state["cancel"] = True
 
-        set_async_render(monkeypatch, callback=render)
         operation = translator.translate_engineering_excel(
             engineering_book, output, report_path=report,
-            services=Services(), cancelled=lambda: state["cancel"],
+            services=FakeEngineeringServices(), progress=progress,
+            cancelled=lambda: state["cancel"],
         )
-        if point == "render":
+        if point == "precommit":
             with pytest.raises(asyncio.CancelledError):
                 await operation
             assert output.read_bytes() == b"old-output"
@@ -594,7 +589,7 @@ async def test_cancel_after_render_is_precommit_but_observation_is_postcommit(
             result = await operation
             assert output.read_bytes() != b"old-output"
             assert report.read_bytes() != b"old-report"
-            assert result.report["term_memory"]["status"] == "ok"
+            assert "term_memory" not in result.report
 
 
 @async_test
@@ -622,7 +617,7 @@ async def test_publish_failure_rolls_back_report_and_preserves_output(
 
 
 @async_test
-async def test_term_observation_runs_only_after_output_commit_and_failure_is_best_effort(
+async def test_fast_path_never_invokes_retired_term_observation(
     engineering_book: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ):
     set_async_render(monkeypatch, {"status": "ok", "pages": 1})
@@ -642,72 +637,53 @@ async def test_term_observation_runs_only_after_output_commit_and_failure_is_bes
         result = await translator.translate_engineering_excel(
             engineering_book, output, report_path=report, services=Services(),
         )
-        assert events == ["observed-after-commit"]
+        assert events == []
         assert output.is_file() and report.is_file()
-        assert result.report["term_memory"]["status"] == ("warning" if should_fail else "ok")
+        assert "term_memory" not in result.report
         persisted = json.loads(report.read_text(encoding="utf-8"))
-        assert persisted["term_memory"]["status"] == ("warning" if should_fail else "ok")
+        assert persisted == result.report
 
 
 @async_test
-async def test_final_report_rewrite_failure_returns_the_persisted_pending_report(
+async def test_fast_path_persists_exact_returned_report_once(
     engineering_book: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ):
     output = tmp_path / "committed.xlsx"
     report = tmp_path / "committed.json"
     set_async_render(monkeypatch, {"status": "ok", "pages": 1})
-    original_atomic_json = translator._atomic_json
-
-    def fail_final(path, payload):
-        if Path(path) == report:
-            raise OSError("report storage unavailable")
-        return original_atomic_json(path, payload)
-
-    monkeypatch.setattr(translator, "_atomic_json", fail_final)
     result = await translator.translate_engineering_excel(
         engineering_book, output, report_path=report, services=FakeEngineeringServices(),
     )
     persisted = json.loads(report.read_text(encoding="utf-8"))
     assert output.is_file()
-    assert persisted["term_memory"]["status"] == "pending"
     assert result.report == persisted
 
 
 @async_test
-async def test_term_observation_timeout_detaches_cancel_ignoring_observer(
+async def test_fast_path_does_not_start_term_observer(
     engineering_book: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ):
     output = tmp_path / "observe-timeout.xlsx"
     report = tmp_path / "observe-timeout.json"
     started = asyncio.Event()
-    cancelled = asyncio.Event()
-    release = asyncio.Event()
 
     class Services(FakeEngineeringServices):
         async def observe_terms(self, discipline, observations):
             started.set()
-            try:
-                await asyncio.Future()
-            except asyncio.CancelledError:
-                cancelled.set()
-                await release.wait()
+            raise AssertionError("快速路径不应启动术语观察器")
 
     set_async_render(monkeypatch, {"status": "ok", "pages": 1})
-    monkeypatch.setattr(translator, "TERM_OBSERVE_TIMEOUT_SECONDS", 0.01)
     result = await asyncio.wait_for(translator.translate_engineering_excel(
         engineering_book, output, report_path=report, services=Services(),
     ), timeout=0.5)
-    await started.wait()
-    await cancelled.wait()
     assert output.is_file()
-    assert result.report["term_memory"]["status"] == "warning"
-    assert json.loads(report.read_text(encoding="utf-8"))["term_memory"]["status"] == "warning"
-    release.set()
-    await asyncio.sleep(0)
+    assert not started.is_set()
+    assert "term_memory" not in result.report
+    assert json.loads(report.read_text(encoding="utf-8")) == result.report
 
 
 @async_test
-async def test_repository_observation_is_absent_on_publish_failure_then_written_after_success(
+async def test_fast_path_never_writes_repository_observations(
     engineering_book: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ):
     engine = create_engine(
@@ -748,37 +724,41 @@ async def test_repository_observation_is_absent_on_publish_failure_then_written_
         engineering_book, tmp_path / "successful-publish.xlsx", services=Services(),
     )
     with factory.begin() as session:
-        assert lookup_terms(session, ["Maximum flow"], "仪表与自控")[0].target == "最大流量"
+        assert lookup_terms(session, ["Maximum flow"], "仪表与自控") == []
     engine.dispose()
 
 
 @async_test
-async def test_task_cancellation_after_commit_does_not_revoke_delivered_result(
+async def test_terminal_progress_cancellation_does_not_revoke_delivered_result(
     engineering_book: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ):
     output = tmp_path / "committed-before-cancel.xlsx"
     report = tmp_path / "committed-before-cancel.json"
-    started = asyncio.Event()
-    release = asyncio.Event()
+    state = {"cancel": False}
 
-    class Services(FakeEngineeringServices):
-        async def observe_terms(self, discipline, observations):
-            assert output.is_file()
-            started.set()
-            await release.wait()
-            return await super().observe_terms(discipline, observations)
+    def progress(stage, done, total):
+        if stage == "结构校验" and done == total == 1:
+            state["cancel"] = True
 
     set_async_render(monkeypatch, {"status": "ok", "pages": 1})
     operation = asyncio.create_task(translator.translate_engineering_excel(
-        engineering_book, output, report_path=report, services=Services(),
+        engineering_book, output, report_path=report,
+        services=FakeEngineeringServices(), progress=progress,
+        cancelled=lambda: state["cancel"],
     ))
-    await started.wait()
     operation.cancel()
-    release.set()
-    result = await asyncio.wait_for(operation, timeout=0.5)
+    # Direct task cancellation before the coroutine starts is still cancellation.
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(operation, timeout=0.5)
+
+    result = await translator.translate_engineering_excel(
+        engineering_book, output, report_path=report,
+        services=FakeEngineeringServices(), progress=progress,
+        cancelled=lambda: state["cancel"],
+    )
     assert output.is_file()
-    assert result.report["term_memory"]["status"] == "warning"
-    assert json.loads(report.read_text(encoding="utf-8"))["term_memory"]["status"] == "warning"
+    assert "term_memory" not in result.report
+    assert json.loads(report.read_text(encoding="utf-8")) == result.report
 
 
 @async_test
@@ -1011,7 +991,7 @@ def test_default_service_without_database_explicitly_disables_memory():
 
 
 @async_test
-async def test_pipeline_reports_memory_disabled_for_default_service_without_db(
+async def test_fast_pipeline_omits_retired_memory_reporting(
     engineering_book: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ):
     services = translator.DefaultEngineeringServices(cfg={"use_mock": True})
@@ -1034,7 +1014,7 @@ async def test_pipeline_reports_memory_disabled_for_default_service_without_db(
     result = await translator.translate_engineering_excel(
         engineering_book, tmp_path / "disabled.xlsx", services=services, max_retries=1,
     )
-    assert result.report["term_memory"] == {"status": "disabled", "observed": 0}
+    assert "term_memory" not in result.report
 
 
 def test_term_observation_rejects_full_cells_identifiers_and_context_leaks():
@@ -1314,6 +1294,5 @@ async def test_report_does_not_echo_model_controlled_cells_evidence_or_conflicts
     assert secret_cell not in raw
     assert "恶意候选译文甲" not in raw
     assert "恶意候选译文乙" not in raw
-    assert result.report["domain"]["industry"] == "未公开"
-    assert result.report["domain"]["evidence_count"] == 1
-    assert result.report["term_plan"]["conflict_count"] == 1
+    assert "domain" not in result.report
+    assert "term_plan" not in result.report

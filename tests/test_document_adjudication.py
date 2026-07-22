@@ -65,10 +65,12 @@ def test_high_confidence_blocks_do_not_call_enhancers(monkeypatch):
     assert result.blocks[0].locked is True
 
 
-def test_qwen_choice_must_reference_a_candidate(monkeypatch, tmp_path):
+def test_retired_visual_profile_cannot_activate_adjudication(monkeypatch, tmp_path):
     ir = _conflicted_ir()
+    calls = []
 
     async def invalid(*args, **kwargs):
+        calls.append("vision")
         return {
             "candidate": "invented",
             "corrected_text": "NEW TEXT",
@@ -88,13 +90,17 @@ def test_qwen_choice_must_reference_a_candidate(monkeypatch, tmp_path):
 
     assert result.blocks[0].confidence_level == "low"
     assert result.blocks[0].source_content != "NEW TEXT"
-    assert result.fallback_events[0].service == "Qwen3.6"
+    assert result.blocks[0].locked is False
+    assert calls == []
+    assert result.fallback_events == []
 
 
-def test_valid_qwen_choice_locks_selected_candidate(monkeypatch, tmp_path):
+def test_retired_visual_profile_cannot_lock_a_conflicted_block(monkeypatch, tmp_path):
     ir = _conflicted_ir()
+    calls = []
 
     async def choose(*args, **kwargs):
+        calls.append("vision")
         return {
             "candidate": "c0",
             "corrected_text": "FV-101 OPEN",
@@ -114,12 +120,13 @@ def test_valid_qwen_choice_locks_selected_candidate(monkeypatch, tmp_path):
     ))
 
     assert result.blocks[0].source_content == "FV-101 OPEN"
-    assert result.blocks[0].final_source == "qwen_adjudicated:mineru"
-    assert result.blocks[0].locked is True
-    assert result.conflicts[0].status == "resolved"
+    assert result.blocks[0].final_source == ""
+    assert result.blocks[0].locked is False
+    assert result.conflicts[0].status == "open"
+    assert calls == []
 
 
-def test_suspicious_table_uses_paddle_before_qwen(monkeypatch, tmp_path):
+def test_retired_ocr_and_visual_profiles_cannot_activate_table_enhancement(monkeypatch, tmp_path):
     ir = _conflicted_ir("table")
     calls = []
 
@@ -142,8 +149,8 @@ def test_suspicious_table_uses_paddle_before_qwen(monkeypatch, tmp_path):
         ir, _source_pdf(tmp_path / "source.pdf"), tmp_path, cfg,
     ))
 
-    assert calls == ["paddle", "qwen"]
-    assert result.blocks[0].locked is True
+    assert calls == []
+    assert result.blocks[0].locked is False
 
 
 def test_assert_lockable_rejects_empty_failed_block():

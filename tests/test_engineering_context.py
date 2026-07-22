@@ -209,7 +209,7 @@ def test_context_text_bounds_never_cut_an_engineering_token_mid_string():
     assert "safe token" in user
 
 
-def test_structured_json_requires_json_object_and_uses_context_role(monkeypatch):
+def test_structured_json_requires_json_object_and_uses_canonical_translation_role(monkeypatch):
     client = LLMClient()
     seen = {}
 
@@ -224,8 +224,8 @@ def test_structured_json_requires_json_object_and_uses_context_role(monkeypatch)
                "engineering_context_model": {"enabled": True, "base_url": "http://context/v1", "api_key": "c", "model": "context", "timeout": 9, "concurrency": 2},
            }}
     assert asyncio.run(client.structured_json("system", "user", cfg)) == {"ok": True}
-    assert seen["model"] == "context"
-    assert seen["cfg"]["base_url"] == "http://context/v1"
+    assert seen["model"] == "trans"
+    assert seen["cfg"]["base_url"] == "http://translation/v1"
     assert seen["response_format"] == {"type": "json_object"}
 
     async def non_object(*args, **kwargs):
@@ -269,7 +269,7 @@ def test_single_translation_keeps_placeholders_without_json_response_mode(monkey
     assert "⟦KEEP_0000⟧" in seen["messages"][1]["content"]
 
 
-def test_context_role_falls_back_to_translation_profile():
+def test_retired_context_role_always_resolves_to_translation_profile():
     translation = {"enabled": True, "base_url": "http://translation/v1", "api_key": "key", "model": "trans"}
     for context in (None, {"enabled": False}, {"enabled": True, "base_url": "", "model": "context"}):
         profiles = {"translation_model": translation}
@@ -280,4 +280,4 @@ def test_context_role_falls_back_to_translation_profile():
     explicit = {"enabled": True, "base_url": "http://context/v1", "api_key": "ctx", "model": "context"}
     assert get_profile("engineering_context_model", {"model_profiles": {
         "translation_model": translation, "engineering_context_model": explicit,
-    }})["model"] == "context"
+    }})["model"] == "trans"

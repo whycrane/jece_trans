@@ -119,16 +119,16 @@ def test_engineering_excel_page_copy_options_and_navigation(db_session, users):
     alice, _, admin = users
     html = _client(db_session, alice).get("/engineering-excel").text
     assert "仅阶段性保存" in html
-    assert "自动识别专业场景" in html
+    assert "自动识别专业场景" not in html
     assert "/static/engineering_excel.js" in html
     assert f'<body data-user-key="{alice.id}">' in html
     assert 'accept=".xlsx"' in html
     assert 'id="engineering-drop" role="button" tabindex="0"' in html
-    assert "保持自动识别（推荐）" in html
+    assert "保持自动识别（推荐）" not in html
     assert "required" not in html
     assert 'type="file"' in html and "术语表文件" not in html
-    assert all(f'value="{value}"' in html for value in api.DOMAIN_OVERRIDE_PROFILES)
-    assert html.count(">—</dd>") == 8
+    assert "domain_override" not in html
+    assert html.count(">—</dd>") == 6
     navigation = html[html.index('<nav class="nav">'):html.index("</nav>")]
     assert navigation.index("文档库与翻译") < navigation.index("工程 Excel 翻译") < navigation.index("图纸表格翻译")
     assert 'href="/admin"' not in html
@@ -214,8 +214,8 @@ def test_report_summary_keeps_real_zero_and_omits_missing_or_invalid_counts():
     })
     assert summary["translated_cells"] == 0
     assert summary["failed_cells"] == 0
-    assert summary["render_check"] == {"status": "ok", "pages": 1}
-    assert summary["term_plan"] == {"term_count": 0}
+    assert "render_check" not in summary
+    assert "term_plan" not in summary
     assert not {
         "protected_token_count", "low_confidence_cell_count",
         "skipped_formula_cells", "drawing_parts",
@@ -234,8 +234,9 @@ def test_upload_is_persistent_owned_and_audited(db_session, users, isolated_path
     assert response.json()["task"]["result"]["client_upload_id"] == nonce
     assert task.kind == "engineering_excel" and task.user_id == alice.id
     assert (isolated_paths.data / task.result["upload_path"]).is_file()
+    assert "domain_override" not in task.result
     actions = set(db_session.scalars(select(AuditEvent.action)).all())
-    assert {"engineering_excel_upload", "engineering_domain_override"} <= actions
+    assert actions == {"engineering_excel_upload"}
 
     assert _client(db_session, bob).get(f"/api/engineering-excel/tasks/{task.id}").status_code == 404
     assert _client(db_session, admin).get(f"/api/engineering-excel/tasks/{task.id}").status_code == 200
@@ -252,13 +253,17 @@ def test_task_list_is_current_user_only_even_for_admin(db_session, users):
     assert all(task["status"] == "queued" for task in alice_tasks + admin_tasks)
 
 
-def test_invalid_override_and_bad_workbook_leave_no_side_effects(db_session, users, isolated_paths):
+def test_domain_override_is_ignored_and_bad_workbook_leaves_no_side_effects(db_session, users, isolated_paths):
     alice, *_ = users
     client = _client(db_session, alice)
-    assert _upload(client, domain="not-a-discipline").status_code == 400
     assert _upload(client, content=b"not a zip").status_code == 400
     assert db_session.scalar(select(TaskRecord)) is None
     assert list(isolated_paths.uploads.iterdir()) == []
+
+    response = _upload(client, domain="not-a-discipline")
+    assert response.status_code == 200
+    task = db_session.get(TaskRecord, response.json()["task_id"])
+    assert "domain_override" not in task.result
 
 
 def test_invalid_client_upload_id_has_no_file_or_task_side_effects(db_session, users, isolated_paths):
@@ -483,7 +488,7 @@ def test_reconcile_credential_filter_allows_non_secret_metric_names(key):
     assert not task_queue._contains_credential_key({"outer": [{key: 1}]})
 
 
-def test_worker_uses_persistent_services_override_and_safe_result(
+def test_worker_uses_canonical_translation_service_and_safe_result(
     db_session, users, isolated_paths, monkeypatch,
 ):
     alice, *_ = users
@@ -505,14 +510,12 @@ def test_worker_uses_persistent_services_override_and_safe_result(
 
     async def fake_translate(src, out, **kwargs):
         captured.update(kwargs)
-        profile = await kwargs["services"].detect_domain([])
-        assert profile.disciplines == ("仪表与自控",)
+        assert isinstance(kwargs["services"], worker.DefaultEngineeringExcelServices)
         out = Path(out)
         out.write_bytes(_xlsx_bytes("中文"))
         report = Path(kwargs["report_path"])
         payload = {
-            "domain": {"industry": "chemical", "disciplines": ["仪表与自控"], "confidence": 1.0},
-            "translated_cells": 2, "failed_cells": 0, "render_check": {"status": "ok", "pages": 1},
+            "translated_cells": 2, "failed_cells": 0,
         }
         report.write_text(json.dumps(payload), encoding="utf-8")
         return EngineeringExcelResult(out, report, payload)
@@ -529,8 +532,8 @@ def test_worker_uses_persistent_services_override_and_safe_result(
     assert public["translated_cells"] == 2 and public["failed_cells"] == 0
     assert "low_confidence_cell_count" not in public
     assert "protected_token_count" not in public
-    assert isinstance(captured["services"]._delegate, worker.DefaultEngineeringServices)
-    assert captured["services"]._delegate._session_factory is isolated_paths.factory
+    assert isinstance(captured["services"].cfg, dict)
+    assert "domain_override" not in saved.result
     encoded = json.dumps(saved.result)
     assert "api_key" not in encoded and "raw_prompt" not in encoded and "Flow meter" not in encoded
     assert (isolated_paths.data / saved.result["output_path"]).is_file()
