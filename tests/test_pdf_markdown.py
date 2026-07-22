@@ -67,6 +67,30 @@ def test_markdown_table_is_rectangular_and_escapes_pipe_and_newline(tmp_path: Pa
     assert "| only |  |" in content
 
 
+def test_markdown_equations_and_lists_use_translation_then_source_fallback(tmp_path: Path):
+    ir = _ir(
+        BlockIR("eq-zh", "equation", 0, 0, [0, 0, 1, 1],
+                source_content="E = mc^2", translation="E = mc^2（能量方程）"),
+        BlockIR("eq-source", "equation", 0, 1, [0, 0, 1, 1],
+                source_content="pV = nRT"),
+        BlockIR("list-zh", "list", 0, 2, [0, 0, 1, 1], structured_content={
+            "items": ["Open valve", "Start pump"],
+            "translated_items": ["打开阀门", "启动泵"],
+        }),
+        BlockIR("list-source", "list", 0, 3, [0, 0, 1, 1], structured_content={
+            "items": ["FV-101"],
+        }),
+    )
+
+    content = export_translated_markdown(ir, tmp_path / "out.md").read_text(encoding="utf-8")
+
+    assert "E = mc^2（能量方程）" in content
+    assert "pV = nRT" in content
+    assert "- 打开阀门\n- 启动泵" in content
+    assert "Open valve" not in content and "Start pump" not in content
+    assert "- FV-101" in content
+
+
 def test_markdown_rejects_unsafe_image_reference_and_unknown_blocks_emit_only_warning(tmp_path: Path):
     unsafe = BlockIR(
         "unsafe", "figure", 0, 0, [0, 0, 1, 1],
