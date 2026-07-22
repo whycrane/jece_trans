@@ -1,11 +1,21 @@
 import asyncio
 
+import pytest
+
 import core.service_capability_tests as capability_module
 from core.service_capability_tests import CapabilityResult, profile_role, run_capability
 
 
+TRANSLATION_SAMPLE = "The design pressure of pump P-101 is 1.6 MPa."
+
+
 def _cfg():
-    base = {"enabled": True, "base_url": "http://service", "api_key": "key", "model": "m"}
+    base = {
+        "enabled": True,
+        "base_url": "http://service",
+        "api_key": "key",
+        "model": "configured-model",
+    }
     return {
         "use_mock": False,
         "model_profiles": {
@@ -15,50 +25,14 @@ def _cfg():
     }
 
 
-class _TranslationCapabilityClient:
-    def __init__(self, domain, *, drop_placeholders=False):
-        self.domain = domain
-        self.drop_placeholders = drop_placeholders
-        self.structured_prompts = []
+class _TextOnlyClient:
+    def __init__(self, replies):
+        self.replies = list(replies)
+        self.calls = []
 
-    async def structured_json(self, system, user, cfg=None, role=None):
-        self.structured_prompts.append((system, user, role))
-        if len(self.structured_prompts) == 1:
-            return self.domain
-        return {
-            "terms": [{
-                "source": "control valve",
-                "target": "控制阀",
-                "category": "instrumentation",
-                "confidence": 0.98,
-                "protected": False,
-                "ambiguous": False,
-            }],
-        }
-
-    async def translate_engineering_batch(self, items, cfg=None):
-        translations = {
-            "cap-001": "控制阀 ⟦KEEP_0000⟧",
-            "cap-009": "设计压力 ⟦KEEP_0000⟧",
-        }
-        if self.drop_placeholders:
-            translations = {
-                key: value.replace(" ⟦KEEP_0000⟧", "")
-                for key, value in translations.items()
-            }
-        return [(key, translations[key]) for key in items]
-
-
-def _valid_domain():
-    return {
-        "industry": "chemical_engineering",
-        "disciplines": ["instrumentation"],
-        "document_type": "datasheet",
-        "subdomains": ["control_valves"],
-        "confidence": 0.95,
-        "evidence": ["control valve datasheet"],
-        "prompt_profile": "化工工程：仪表与自控",
-    }
+    async def translate_text(self, source, cfg=None):
+        self.calls.append((source, cfg))
+        return self.replies.pop(0)
 
 
 def test_capability_result_public_shape():
@@ -78,60 +52,75 @@ def test_capability_result_public_shape():
     }
 
 
-def test_profile_role_allowlist():
+def test_profile_role_allowlist_uses_generic_translation_capabilities():
+    assert profile_role("openai", "connectivity") == "translation_model"
     assert profile_role("openai", "translation") == "translation_model"
-    assert profile_role("openai", "vision") == "translation_model"
     assert profile_role("mineru", "health") == "mineru_api"
+    assert profile_role("mineru", "parse") == "mineru_api"
+    with pytest.raises(ValueError, match="未知模型服务测试能力"):
+        profile_role("openai", "vision")
 
 
-def test_translation_capability_prompt_requires_exact_domain_schema():
-    client = _TranslationCapabilityClient(_valid_domain())
+def test_connectivity_uses_only_translate_text_with_test_source_and_configured_model():
+    client = _TextOnlyClient(["ok"])
+
+    result = asyncio.run(
+        run_capability("openai", "connectivity", _cfg(), client=client)
+    )
+
+    assert result.ok is True
+    assert result.summary == "模型请求成功"
+    assert len(client.calls) == 1
+    source, cfg = client.calls[0]
+    assert source == "test"
+    assert cfg["model_profiles"]["translation_model"]["model"] == "configured-model"
+
+
+@pytest.mark.parametrize("reply", ["", "   "])
+def test_connectivity_rejects_empty_response_without_echoing_it(reply):
+    result = asyncio.run(
+        run_capability("openai", "connectivity", _cfg(), client=_TextOnlyClient([reply]))
+    )
+
+    assert result.ok is False
+    assert result.status == "failed"
+    assert result.error == "翻译模型未返回有效内容"
+
+
+def test_translation_uses_fixed_english_sample_and_preserves_engineering_tokens():
+    client = _TextOnlyClient(["泵 P-101 的设计压力为 1.6 MPa。"])
 
     result = asyncio.run(
         run_capability("openai", "translation", _cfg(), client=client)
     )
 
     assert result.ok is True
-    assert "稳定ID翻译均通过" in result.summary
-    _system, domain_prompt, role = client.structured_prompts[0]
-    assert role == "translation_model"
-    for field in (
-        "industry",
-        "disciplines",
-        "document_type",
-        "subdomains",
-        "confidence",
-        "evidence",
-        "prompt_profile",
-    ):
-        assert field in domain_prompt
+    assert result.summary == "英译中通过，工程位号、数值和单位保留"
+    assert [source for source, _cfg_value in client.calls] == [TRANSLATION_SAMPLE]
 
 
-def test_translation_capability_explains_incomplete_domain_json():
-    domain = _valid_domain()
-    domain.pop("industry")
-    client = _TranslationCapabilityClient(domain)
-
+@pytest.mark.parametrize(
+    ("reply", "error"),
+    [
+        ("", "翻译模型未返回有效内容"),
+        ("   ", "翻译模型未返回有效内容"),
+        (TRANSLATION_SAMPLE, "翻译模型未生成译文"),
+        ("Pump P-101 design pressure is 1.6 MPa.", "译文未包含中文内容"),
+        ("泵 P-102 的设计压力为 1.6 MPa。", "译文未完整保留工程位号 P-101"),
+        ("泵 P-101 的设计压力为 1.7 MPa。", "译文未完整保留数值 1.6"),
+        ("泵 P-101 的设计压力为 1.6 bar。", "译文未完整保留单位 MPa"),
+    ],
+)
+def test_translation_rejects_invalid_output_with_safe_error(reply, error):
     result = asyncio.run(
-        run_capability("openai", "translation", _cfg(), client=client)
+        run_capability("openai", "translation", _cfg(), client=_TextOnlyClient([reply]))
     )
 
     assert result.ok is False
     assert result.status == "failed"
-    assert "领域识别JSON不完整" in result.error
-    assert "industry 必须是非空字符串" in result.error
-
-
-def test_translation_capability_rejects_modified_engineering_placeholders():
-    client = _TranslationCapabilityClient(_valid_domain(), drop_placeholders=True)
-
-    result = asyncio.run(
-        run_capability("openai", "translation", _cfg(), client=client)
-    )
-
-    assert result.ok is False
-    assert result.status == "failed"
-    assert "工程占位符被修改或遗漏" in result.error
+    assert result.error == error
+    if reply.strip():
+        assert reply not in result.error
 
 
 def test_mineru_health_dispatches_official_client(monkeypatch):

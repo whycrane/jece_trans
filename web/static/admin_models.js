@@ -12,8 +12,8 @@
     unverified: "未验证",
   };
   const capabilityLabels = {
-    "openai/translation": "翻译",
-    "openai/vision": "读图与表格",
+    "openai/connectivity": "模型连接",
+    "openai/translation": "英译中",
     "mineru/health": "健康检查",
     "mineru/parse": "PDF 解析",
   };
@@ -98,7 +98,7 @@
       node.dataset.state = status;
     });
     const overview = [
-      ["translation_model", "多模态翻译"],
+      ["translation_model", "翻译模型"],
       ["mineru_api", "MinerU"],
     ];
     byId("service-overview").innerHTML = overview.map(([role, label]) => {
@@ -172,7 +172,7 @@
   });
 
   byId("btn-models").addEventListener("click", async () => {
-    message("正在从 OpenAI 兼容网关拉取模型列表…", true);
+    message("正在从模型网关拉取模型列表…", true);
     try {
       const result = await post("/api/admin/models", collectConfig());
       activeConfig = result.config || activeConfig;

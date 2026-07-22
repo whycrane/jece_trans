@@ -20,11 +20,12 @@ _lock = threading.Lock()
 _cache: dict | None = None
 _cache_mtime_ns: int | None = None
 _TEST_FIELDS = (
-    "enabled", "service_kind", "engine", "backend", "base_url", "api_key", "model", "timeout",
+    "enabled", "service_kind", "engine", "backend", "base_url", "api_key", "model",
+    "timeout", "concurrency", "temperature", "json_mode",
 )
 _REQUIRED_CAPABILITIES = {
     "mineru_api": ("health", "parse"),
-    "translation_model": ("translation", "vision"),
+    "translation_model": ("connectivity", "translation"),
 }
 
 

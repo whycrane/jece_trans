@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import tempfile
 import time
+import re
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -10,21 +11,18 @@ from pathlib import Path
 import fitz
 
 import config_store
-from core.document_quality import is_real_chinese
-from core.engineering_context import DomainProfile, TaskTermPlan
 from core.llm_client import llm
 from core.mineru_client import health_check as mineru_health
 from core.mineru_client import parse_document as parse_mineru_document
 from core.model_profiles import get_profile
-from core.text_protection import placeholder_sequence
-
-
 _ROLE_BY_CAPABILITY = {
+    ("openai", "connectivity"): "translation_model",
     ("openai", "translation"): "translation_model",
-    ("openai", "vision"): "translation_model",
     ("mineru", "health"): "mineru_api",
     ("mineru", "parse"): "mineru_api",
 }
+
+_TRANSLATION_SAMPLE = "The design pressure of pump P-101 is 1.6 MPa."
 
 
 @dataclass(frozen=True)
@@ -49,26 +47,6 @@ def profile_role(service: str, capability: str) -> str:
         raise ValueError("未知模型服务测试能力") from err
 
 
-def _sample_image() -> bytes:
-    doc = fitz.open()
-    try:
-        page = doc.new_page(width=420, height=220)
-        page.insert_text((30, 45), "OCR TEST - Pump station inlet", fontsize=18)
-        for x in (30, 150, 270, 390):
-            page.draw_line((x, 90), (x, 180))
-        for y in (90, 135, 180):
-            page.draw_line((30, y), (390, y))
-        page.insert_text((42, 122), "Tag")
-        page.insert_text((162, 122), "Service")
-        page.insert_text((282, 122), "Pressure")
-        page.insert_text((42, 165), "FV-101")
-        page.insert_text((162, 165), "Flow valve")
-        page.insert_text((282, 165), "2.5 MPa")
-        return page.get_pixmap(matrix=fitz.Matrix(2, 2)).tobytes("png")
-    finally:
-        doc.close()
-
-
 def _sample_pdf(path: Path) -> Path:
     doc = fitz.open()
     try:
@@ -88,78 +66,37 @@ def _sample_pdf(path: Path) -> Path:
     return path
 
 
-async def _translation_test(cfg: dict, client) -> str:
-    domain_raw = await client.structured_json(
-        (
-            "你是化工工程专业识别器。只输出一个严格 JSON 对象，"
-            "不得输出 Markdown、代码围栏或解释文字。"
-        ),
-        """识别样例 control valve datasheet 的工程领域。
-必须返回以下全部 7 个英文字段，字段名不得翻译、改名或省略：
-{
-  "industry": "chemical_engineering",
-  "disciplines": ["instrumentation"],
-  "document_type": "datasheet",
-  "subdomains": ["control_valves"],
-  "confidence": 0.95,
-  "evidence": ["control valve datasheet"],
-  "prompt_profile": "化工工程：仪表与自控"
-}
-industry、document_type、prompt_profile 必须是非空字符串；
-disciplines 必须是非空字符串数组；subdomains、evidence 必须是字符串数组；
-confidence 必须是 0 到 1 之间的数字。只输出 JSON 对象。""",
-        cfg=cfg,
-        role="translation_model",
-    )
+async def _translate_text(source: str, cfg: dict, client) -> str:
     try:
-        DomainProfile.from_dict(domain_raw)
-    except ValueError as err:
-        raise RuntimeError(f"领域识别JSON不完整：{err}") from err
-    terms_raw = await client.structured_json(
-        "你是化工工程术语规划器，只输出严格 JSON。",
-        "为 control valve 制定含 source、target、category、confidence、protected、ambiguous 的 terms 数组。",
-        cfg=cfg,
-        role="translation_model",
+        response = await client.translate_text(source, cfg=cfg)
+    except Exception as err:
+        raise RuntimeError("翻译模型请求失败") from err
+    return str(response or "").strip()
+
+
+async def _connectivity_test(cfg: dict, client) -> str:
+    if not await _translate_text("test", cfg, client):
+        raise RuntimeError("翻译模型未返回有效内容")
+    return "模型请求成功"
+
+
+async def _translation_test(cfg: dict, client) -> str:
+    translated = await _translate_text(_TRANSLATION_SAMPLE, cfg, client)
+    if not translated:
+        raise RuntimeError("翻译模型未返回有效内容")
+    if translated == _TRANSLATION_SAMPLE:
+        raise RuntimeError("翻译模型未生成译文")
+    if not re.search(r"[\u3400-\u4dbf\u4e00-\u9fff]", translated):
+        raise RuntimeError("译文未包含中文内容")
+    protected = (
+        ("P-101", "工程位号 P-101"),
+        ("1.6", "数值 1.6"),
+        ("MPa", "单位 MPa"),
     )
-    required = {"source", "target", "category", "confidence", "protected", "ambiguous"}
-    raw_terms = terms_raw.get("terms") if isinstance(terms_raw, dict) else None
-    if not isinstance(raw_terms, list):
-        raise RuntimeError("术语计划缺少terms数组")
-    for index, raw_term in enumerate(raw_terms):
-        if not isinstance(raw_term, dict):
-            raise RuntimeError(f"术语计划第{index + 1}项不是JSON对象")
-        missing = sorted(required - raw_term.keys())
-        if missing:
-            raise RuntimeError(f"术语计划第{index + 1}项缺少必需字段：{','.join(missing)}")
-    if not TaskTermPlan.from_dict(terms_raw).terms:
-        raise RuntimeError("术语计划未返回术语")
-    samples = {
-        "cap-001": "control valve ⟦KEEP_0000⟧",
-        "cap-009": "design pressure ⟦KEEP_0000⟧",
-    }
-    pairs = await client.translate_engineering_batch(samples, cfg=cfg)
-    found = [key for key, value in pairs if isinstance(value, str) and value.strip()]
-    if len(found) != 2 or set(found) != {"cap-001", "cap-009"}:
-        raise RuntimeError("结构化翻译ID被修改、遗漏、增加、重复或译文为空")
-    translated = dict(pairs)
-    for key, source in samples.items():
-        value = translated[key]
-        if placeholder_sequence(value) != placeholder_sequence(source):
-            raise RuntimeError(f"结构化翻译{key}的工程占位符被修改或遗漏")
-        if not is_real_chinese(source, value):
-            raise RuntimeError(f"结构化翻译{key}未返回真实中文译文")
-    return "专业识别JSON、术语计划JSON和稳定ID翻译均通过，工程占位符保留通过"
-
-
-async def _vision_test(cfg: dict, client) -> str:
-    image = _sample_image()
-    text = (await client.vision_extract(image, cfg)).strip()
-    if "Pump" not in text:
-        raise RuntimeError("多模态翻译模型未识别出测试图片中的Pump")
-    rows = await client.vision_table(image, cfg)
-    if not rows or not any(any(str(cell).strip() for cell in row) for row in rows):
-        raise RuntimeError("多模态翻译模型未返回有效表格网格")
-    return f"读图与表格网格均通过，共{len(rows)}行"
+    for token, label in protected:
+        if token not in translated:
+            raise RuntimeError(f"译文未完整保留{label}")
+    return "英译中通过，工程位号、数值和单位保留"
 
 
 async def _run(service: str, capability: str, cfg: dict, client) -> str:
@@ -167,10 +104,10 @@ async def _run(service: str, capability: str, cfg: dict, client) -> str:
     profile = get_profile(role, cfg)
     if not profile.get("enabled"):
         raise RuntimeError("该模型或服务尚未启用")
+    if service == "openai" and capability == "connectivity":
+        return await _connectivity_test(cfg, client)
     if service == "openai" and capability == "translation":
         return await _translation_test(cfg, client)
-    if service == "openai" and capability == "vision":
-        return await _vision_test(cfg, client)
     if service == "mineru" and capability == "health":
         result = await mineru_health(profile)
         if not result.get("health_endpoint", True):

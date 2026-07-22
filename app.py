@@ -440,6 +440,26 @@ def _require_legacy_job(job_id: str, user):
 
 
 # ===================== 管理员：配置 =====================
+def _capability_fingerprint_profile(role: str, cfg: dict) -> dict:
+    profile = get_profile(role, cfg)
+    if role == "translation_model":
+        raw_temperature = cfg.get("temperature", 0.2)
+        raw_json_mode = cfg.get("json_mode", False)
+        json_mode = (
+            raw_json_mode.strip().lower() in {"1", "true", "yes", "on"}
+            if isinstance(raw_json_mode, str)
+            else bool(raw_json_mode)
+        )
+        profile = {
+            **profile,
+            "temperature": float(
+                0.2 if raw_temperature in {None, ""} else raw_temperature
+            ),
+            "json_mode": json_mode,
+        }
+    return profile
+
+
 def _masked(cfg: dict) -> dict:
     out = dict(cfg)
     for key in (
@@ -451,7 +471,9 @@ def _masked(cfg: dict) -> dict:
         out.pop(key, None)
     out["model_profiles"] = public_profiles(cfg)
     out["service_statuses"] = {
-        role: config_store.service_test_view(role, get_profile(role, cfg))
+        role: config_store.service_test_view(
+            role, _capability_fingerprint_profile(role, cfg)
+        )
         for role in ("translation_model", "mineru_api")
     }
     out.pop("service_test_results", None)
@@ -578,7 +600,7 @@ async def _service_test_response(service: str, capability: str, body: dict) -> d
         raise HTTPException(404, str(err)) from err
     cfg = _resolve(body)
     result = await run_capability(service, capability, cfg, client=llm)
-    profile = get_profile(role, cfg)
+    profile = _capability_fingerprint_profile(role, cfg)
     config_store.record_service_test(
         role,
         capability,
@@ -624,7 +646,7 @@ async def admin_test_bbox(body: dict):
 
 
 _PROFILE_TEST_MAPPING = {
-    "translation_model": [("openai", "translation"), ("openai", "vision")],
+    "translation_model": [("openai", "connectivity"), ("openai", "translation")],
     "mineru_api": [("mineru", "health"), ("mineru", "parse")],
 }
 

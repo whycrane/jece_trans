@@ -207,41 +207,16 @@ def test_active_mineru_and_multimodal_services_do_not_share_one_global_semaphore
 
 
 class _CapabilityLLM:
-    def __init__(self, *, bad_stage="", missing_term_field=""):
-        self.bad_stage = bad_stage
-        self.missing_term_field = missing_term_field
-        self.structured_calls = 0
+    def __init__(self, replies=None):
+        self.replies = list(replies or [
+            "连接成功",
+            "泵 P-101 的设计压力为 1.6 MPa。",
+        ])
+        self.calls = []
 
-    async def structured_json(self, system, user, cfg=None, role="engineering_context_model"):
-        self.structured_calls += 1
-        if self.bad_stage == "domain" and self.structured_calls == 1:
-            return {"industry": "chemical"}
-        if self.structured_calls == 1:
-            return {"industry": "chemical", "disciplines": ["process"], "document_type": "datasheet",
-                    "subdomains": [], "confidence": 0.9, "evidence": ["control valve"], "prompt_profile": "process"}
-        if self.bad_stage == "terms":
-            return {"terms": [{"source": "control valve"}]}
-        term = {"source": "control valve", "target": "调节阀", "category": "instrument",
-                "confidence": 0.9, "protected": False, "ambiguous": False}
-        term.pop(self.missing_term_field, None)
-        return {"terms": [term]}
-
-    async def translate_engineering_batch(self, items, context_prompt="", cfg=None):
-        if self.bad_stage == "ids":
-            return [
-                ("changed-id", "控制阀 ⟦KEEP_0000⟧"),
-                ("cap-009", "设计压力 ⟦KEEP_0000⟧"),
-            ]
-        return [
-            ("cap-001", "控制阀 ⟦KEEP_0000⟧"),
-            ("cap-009", "设计压力 ⟦KEEP_0000⟧"),
-        ]
-
-    async def vision_extract(self, image, cfg=None):
-        return "Pump station inlet"
-
-    async def vision_table(self, image, cfg=None):
-        return [["Tag", "Service"], ["FV-101", "Flow valve"]]
+    async def translate_text(self, source, cfg=None):
+        self.calls.append(source)
+        return self.replies.pop(0)
 
 
 def _profile_client(db_session, fake):
@@ -263,13 +238,13 @@ def _profile_body():
     }}}
 
 
-def test_multimodal_profile_test_checks_text_and_vision_capabilities():
+def test_translation_profile_test_checks_connectivity_then_translation():
     cfg = {"model_profiles": {"translation_model": {
-        "enabled": True, "base_url": "http://intranet/v1", "api_key": "secret", "model": "multimodal",
+        "enabled": True, "base_url": "http://intranet/v1", "api_key": "secret", "model": "translation",
     }}}
 
     assert app_module._profile_test_pairs("translation_model", cfg) == [
-        ("openai", "translation"), ("openai", "vision"),
+        ("openai", "connectivity"), ("openai", "translation"),
     ]
 
 
@@ -299,7 +274,7 @@ def test_http_client_mineru_profile_test_keeps_health_and_parse():
     ]
 
 
-def test_translation_profile_test_checks_domain_terms_and_stable_ids(db_session):
+def test_translation_profile_test_checks_connection_and_fixed_translation(db_session):
     fake = _CapabilityLLM()
     client, original = _profile_client(db_session, fake)
     try:
@@ -310,28 +285,13 @@ def test_translation_profile_test_checks_domain_terms_and_stable_ids(db_session)
 
     assert response.status_code == 200
     assert response.json()["ok"] is True
-    assert "专业识别" in response.json()["sample"]
-    assert fake.structured_calls == 2
+    assert "模型请求成功" in response.json()["sample"]
+    assert "英译中通过" in response.json()["sample"]
+    assert fake.calls == ["test", "The design pressure of pump P-101 is 1.6 MPa."]
 
 
-def test_translation_profile_test_rejects_missing_schema_fields_and_changed_ids(db_session):
-    for stage in ("domain", "terms", "ids"):
-        fake = _CapabilityLLM(bad_stage=stage)
-        client, original = _profile_client(db_session, fake)
-        try:
-            response = client.post("/api/admin/profile-test/translation_model", json=_profile_body())
-        finally:
-            app_module.llm = original
-            app.dependency_overrides.clear()
-        assert response.status_code == 200
-        assert response.json()["ok"] is False, stage
-
-
-@pytest.mark.parametrize("missing_field", [
-    "source", "target", "category", "confidence", "protected", "ambiguous",
-])
-def test_translation_profile_test_requires_all_term_schema_keys(db_session, missing_field):
-    fake = _CapabilityLLM(missing_term_field=missing_field)
+def test_translation_profile_test_rejects_invalid_fixed_translation(db_session):
+    fake = _CapabilityLLM(["连接成功", "Pump pressure is 1.6 MPa."])
     client, original = _profile_client(db_session, fake)
     try:
         response = client.post("/api/admin/profile-test/translation_model", json=_profile_body())
@@ -341,4 +301,4 @@ def test_translation_profile_test_requires_all_term_schema_keys(db_session, miss
 
     assert response.status_code == 200
     assert response.json()["ok"] is False
-    assert missing_field in response.json()["error"]
+    assert response.json()["error"] == "译文未包含中文内容"

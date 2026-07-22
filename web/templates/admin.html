@@ -8,17 +8,17 @@
 <div class="wrap">
   <section class="card form service-console" id="model-service-console">
     <div class="service-console-head">
-      <div><h2>模型与解析服务</h2><p class="note">仅保留 PDF 解析服务和一个同时处理文本与图像的院内多模态模型。</p></div>
+      <div><h2>模型与解析服务</h2><p class="note">分别配置翻译模型与 PDF 解析服务。</p></div>
       <button type="button" class="btn ghost" id="btn-test-all">依次测试全部已启用服务</button>
     </div>
     <div class="service-overview" id="service-overview" aria-live="polite"></div>
 
     <section class="service-card" data-service-card="openai">
-      <div class="service-card-head"><div><span class="service-kind">OpenAI 兼容</span><h3>多模态翻译模型（文本+视觉）</h3><p>同一院内模型端点用于文本翻译、读图和表格网格识别。</p></div><span class="service-state" data-status-role="translation_model">未验证</span></div>
+      <div class="service-card-head"><div><span class="service-kind">文本模型服务</span><h3>翻译模型</h3><p>负责英译中，不处理图片或PDF解析</p></div><span class="service-state" data-status-role="translation_model">未验证</span></div>
       <div class="service-fields two-col"><label>网关地址<input id="openai-url" placeholder="http://gpustack/v1"></label><label>API Key<input type="password" id="openai-key" placeholder="留空不修改"></label></div>
       <div class="service-fields"><label>模型<select id="translation-model"><option value="">请选择</option></select></label></div>
-      <div class="service-actions"><button type="button" class="btn ghost" id="btn-models">拉取模型列表</button><button type="button" class="btn ghost capability-test" data-service="openai" data-capability="translation">测试翻译能力</button><button type="button" class="btn ghost capability-test" data-service="openai" data-capability="vision">测试读图与表格</button></div>
-      <div class="capability-results"><span data-capability-result="openai/translation">翻译：未测试</span><span data-capability-result="openai/vision">视觉：未测试</span></div>
+      <div class="service-actions"><button type="button" class="btn ghost" id="btn-models">拉取模型列表</button><button type="button" class="btn ghost capability-test" data-service="openai" data-capability="connectivity">测试模型连接</button><button type="button" class="btn ghost capability-test" data-service="openai" data-capability="translation">测试英译中</button></div>
+      <div class="capability-results"><span data-capability-result="openai/connectivity">模型连接：未测试</span><span data-capability-result="openai/translation">英译中：未测试</span></div>
       <details class="service-advanced"><summary>高级设置</summary><div class="service-fields three-col"><label>温度<input type="number" step="0.1" id="temperature" value="0.2"></label><label class="check-line"><input type="checkbox" id="json-mode"> JSON 模式</label><label class="check-line"><input type="checkbox" id="use-mock"> MOCK 模式</label></div></details>
     </section>
 

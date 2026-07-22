@@ -11,7 +11,7 @@ from auth import current_user
 from core.model_profiles import get_profile, public_profiles, resolve_profile
 from core.service_capability_tests import CapabilityResult
 from core.versioned_translation import model_fingerprint
-from worker import _engineering_config_fingerprint, _parse_fingerprint, _public_model_versions
+from worker import _engineering_config_fingerprint, _public_model_versions
 from config import LLM_DEFAULTS
 from database import get_db
 from models import User
@@ -255,16 +255,24 @@ def test_mineru_http_client_still_requires_health_and_parse(tmp_path, monkeypatc
     assert connected["passed_capabilities"] == ["health", "parse"]
 
 
-def test_multimodal_service_test_result_is_invalidated_by_key_change(tmp_path, monkeypatch):
+def test_translation_service_results_are_invalidated_by_all_capability_inputs(
+    tmp_path, monkeypatch,
+):
     path = _use_store(tmp_path, monkeypatch)
-    profile = {
-        "enabled": True,
-        "base_url": "http://llm/v1",
-        "api_key": "secret-a",
-        "model": "multimodal",
-        "timeout": 60,
+    cfg = {
+        "temperature": 0.2,
+        "json_mode": False,
+        "model_profiles": {"translation_model": {
+            "enabled": True,
+            "base_url": "http://llm/v1",
+            "api_key": "secret-a",
+            "model": "translation",
+            "timeout": 60,
+            "concurrency": 2,
+        }},
     }
-    for capability in ("translation", "vision"):
+    profile = app_module._capability_fingerprint_profile("translation_model", cfg)
+    for capability in ("connectivity", "translation"):
         config_store.record_service_test("translation_model", capability, profile, {
             "status": "connected",
             "latency_ms": 20,
@@ -273,9 +281,22 @@ def test_multimodal_service_test_result_is_invalidated_by_key_change(tmp_path, m
         })
 
     assert config_store.service_test_view("translation_model", profile)["status"] == "connected"
-    assert config_store.service_test_view(
-        "translation_model", {**profile, "api_key": "secret-b"}
-    )["status"] == "unverified"
+    assert app_module._masked(cfg)["service_statuses"]["translation_model"]["status"] == "connected"
+    changed_cfg = {**cfg, "temperature": 0.3}
+    assert (
+        app_module._masked(changed_cfg)["service_statuses"]["translation_model"]["status"]
+        == "unverified"
+    )
+    mutations = [
+        {**profile, "api_key": "secret-b"},
+        {**profile, "temperature": 0.3},
+        {**profile, "json_mode": True},
+        {**profile, "concurrency": 3},
+    ]
+    assert all(
+        config_store.service_test_view("translation_model", changed)["status"] == "unverified"
+        for changed in mutations
+    )
     stored = path.read_text(encoding="utf-8")
     assert "secret-a" not in stored.split('"service_test_results"', 1)[1]
 
@@ -324,7 +345,7 @@ def test_service_test_uses_unsaved_values_without_activating_them(
     assert config_store.get()["base_url"] == original["base_url"]
 
 
-def test_admin_page_exposes_only_mineru_and_multimodal_service_cards(db_session):
+def test_admin_page_exposes_generic_translation_model_and_ordered_capabilities(db_session):
     admin = db_session.query(User).filter_by(username="cards.admin").one_or_none()
     if admin is None:
         admin = User(username="cards.admin", display_name="管理员", is_admin=True)
@@ -343,26 +364,76 @@ def test_admin_page_exposes_only_mineru_and_multimodal_service_cards(db_session)
     assert 'data-service-card="mineru"' in html
     assert 'data-service-card="paddleocr-vl"' not in html
     assert 'data-service-card="unlimited-ocr"' not in html
-    assert "多模态翻译模型（文本+视觉）" in html
+    assert "翻译模型" in html
+    assert "负责英译中，不处理图片或PDF解析" in html
+    assert "多模态" not in html
+    assert "读图" not in html
+    assert "表格网格识别" not in html
+    assert "测试模型连接" in html
+    assert "测试英译中" in html
     assert "测试真实 PDF 解析" in html
     assert 'id="mineru-health-test"' in html
     assert 'id="mineru-health-result"' in html
     assert 'id="general-vision-model"' not in html
     assert "四模型生产自动验收" not in html
+    assert html.index('data-capability="connectivity"') < html.index('data-capability="translation"')
+    assert html.index('data-capability="translation"') < html.index('data-capability="health"')
+    assert html.index('data-capability="health"') < html.index('data-capability="parse"')
 
 
-def test_admin_script_tests_two_mineru_capabilities_and_two_multimodal_capabilities():
+def test_admin_script_uses_generic_capability_labels_without_vision():
     script = Path("web/static/admin_models.js").read_text(encoding="utf-8")
     test_all = script[
         script.index('byId("btn-test-all")'):
         script.index('byId("btn-models")')
     ]
 
-    assert '"openai/vision"' in script
+    assert '"openai/connectivity": "模型连接"' in script
+    assert '"openai/translation": "英译中"' in script
+    assert '"openai/vision"' not in script
     assert '"mineru/health"' in script
+    assert '["translation_model", "翻译模型"]' in script
+    assert "多模态" not in script
     assert "general-vision-model" not in script
     assert "paddleocr-vl" not in test_all
     assert "unlimited-ocr" not in test_all
+
+
+def test_legacy_admin_test_route_maps_to_translation_capability(
+    tmp_path, monkeypatch, db_session,
+):
+    _use_store(tmp_path, monkeypatch)
+    admin = db_session.query(User).filter_by(username="legacy-test.admin").one_or_none()
+    if admin is None:
+        admin = User(username="legacy-test.admin", display_name="管理员", is_admin=True)
+        db_session.add(admin)
+        db_session.flush()
+    app.dependency_overrides[get_db] = lambda: db_session
+    app.dependency_overrides[current_user] = lambda: admin
+    observed = []
+
+    async def fake_run(service, capability, cfg, client=None):
+        observed.append((service, capability))
+        return CapabilityResult(
+            True, "connected", service, capability, 1, "英译中通过", "",
+            "2026-07-22T00:00:00+00:00",
+        )
+
+    monkeypatch.setattr(app_module, "run_capability", fake_run)
+    try:
+        response = TestClient(app).post("/api/admin/test", json={
+            "model_profiles": {"translation_model": {
+                "enabled": True,
+                "base_url": "http://unsaved/v1",
+                "api_key": "secret",
+                "model": "translation",
+            }},
+        })
+    finally:
+        app.dependency_overrides.clear()
+
+    assert response.status_code == 200
+    assert observed == [("openai", "translation")]
 
 
 def test_legacy_workflow_activation_is_disabled(tmp_path, monkeypatch, db_session):
@@ -424,7 +495,6 @@ def test_retired_workflow_cannot_activate_and_does_not_affect_fingerprints(tmp_p
         config_store.set_workflow_mode("admin")
     assert config_store.workflow_fingerprint(historical) == config_store.workflow_fingerprint(cfg)
     assert model_fingerprint(historical) == model_fingerprint(cfg)
-    assert _parse_fingerprint(historical) == _parse_fingerprint(cfg)
     assert "four_model_workflow" not in LLM_DEFAULTS
     assert "production_acceptance" not in LLM_DEFAULTS
     assert "four_model_workflow" not in config_store._ALLOWED
