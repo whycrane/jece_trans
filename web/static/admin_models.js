@@ -17,6 +17,14 @@
     "mineru/health": "健康检查",
     "mineru/parse": "PDF 解析",
   };
+  const capabilitiesByService = {
+    openai: ["connectivity", "translation"],
+    mineru: ["health", "parse"],
+  };
+  const roleByService = {
+    openai: "translation_model",
+    mineru: "mineru_api",
+  };
 
   function message(text, ok) {
     const node = byId("msg");
@@ -65,6 +73,48 @@
         },
       },
     };
+  }
+
+  function capabilityFingerprint(service, config) {
+    const profiles = config.model_profiles || {};
+    if (service === "openai") {
+      const item = profiles.translation_model || {};
+      return JSON.stringify({
+        base_url: item.base_url || "",
+        api_key: item.api_key || "",
+        model: item.model || "",
+        timeout: Number(item.timeout) || 0,
+        concurrency: Number(item.concurrency) || 1,
+        temperature: Number(config.temperature ?? 0.2),
+        json_mode: !!config.json_mode,
+        use_mock: !!config.use_mock,
+      });
+    }
+    const item = profiles.mineru_api || {};
+    return JSON.stringify({
+      enabled: !!item.enabled,
+      base_url: item.base_url || "",
+      api_key: item.api_key || "",
+      model: item.model || "",
+      timeout: Number(item.timeout) || 0,
+      concurrency: Number(item.concurrency) || 1,
+    });
+  }
+
+  function invalidateService(service) {
+    const role = roleByService[service];
+    activeConfig.service_statuses = {
+      ...(activeConfig.service_statuses || {}),
+      [role]: {status: "unverified"},
+    };
+    (capabilitiesByService[service] || []).forEach((capability) => {
+      const key = `${service}/${capability}`;
+      const resultNode = document.querySelector(`[data-capability-result="${key}"]`);
+      if (!resultNode) return;
+      resultNode.textContent = `${capabilityLabels[key]}：未验证`;
+      resultNode.dataset.state = "unverified";
+    });
+    renderStatuses(activeConfig);
   }
 
   function setSelect(id, selected, models) {
@@ -135,8 +185,17 @@
     button.textContent = "测试中…";
     resultNode.textContent = `${capabilityLabels[key]}：测试中…`;
     resultNode.dataset.state = "testing";
+    const requestConfig = collectConfig();
+    const requestFingerprint = capabilityFingerprint(service, requestConfig);
     try {
-      const result = await post(`/api/admin/service-test/${service}/${capability}`, collectConfig());
+      const result = await post(
+        `/api/admin/service-test/${service}/${capability}`,
+        requestConfig,
+      );
+      if (capabilityFingerprint(service, collectConfig()) !== requestFingerprint) {
+        invalidateService(service);
+        return false;
+      }
       if (result.config) activeConfig = result.config;
       const detail = result.ok ? result.summary : result.error;
       resultNode.textContent = `${capabilityLabels[key]}：${result.ok ? "通过" : "失败"}${detail ? " · " + detail : ""}`;
@@ -159,6 +218,23 @@
       message(ok ? "测试通过。" : "调用失败，请检查地址、协议和鉴权。", ok);
     });
   });
+
+  const invalidateOnEdit = (ids, service) => {
+    ids.forEach((id) => {
+      const input = byId(id);
+      ["input", "change"].forEach((event) => {
+        input.addEventListener(event, () => invalidateService(service));
+      });
+    });
+  };
+  invalidateOnEdit(
+    ["openai-url", "openai-key", "translation-model", "temperature", "json-mode", "use-mock"],
+    "openai",
+  );
+  invalidateOnEdit(
+    ["mineru-enabled", "mineru-url", "mineru-key", "mineru-timeout", "mineru-concurrency"],
+    "mineru",
+  );
 
   byId("btn-test-all").addEventListener("click", async () => {
     const enabled = { openai: true, mineru: byId("mineru-enabled").checked };

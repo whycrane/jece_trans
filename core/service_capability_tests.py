@@ -1,9 +1,9 @@
 """Real capability tests for administrator-configured model services."""
 from __future__ import annotations
 
+import re
 import tempfile
 import time
-import re
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -15,6 +15,7 @@ from core.llm_client import llm
 from core.mineru_client import health_check as mineru_health
 from core.mineru_client import parse_document as parse_mineru_document
 from core.model_profiles import get_profile
+
 _ROLE_BY_CAPABILITY = {
     ("openai", "connectivity"): "translation_model",
     ("openai", "translation"): "translation_model",
@@ -88,6 +89,12 @@ async def _translation_test(cfg: dict, client) -> str:
         raise RuntimeError("翻译模型未生成译文")
     if not re.search(r"[\u3400-\u4dbf\u4e00-\u9fff]", translated):
         raise RuntimeError("译文未包含中文内容")
+    if re.search(r"抱歉|无法翻译|不能翻译|人工处理|无法提供", translated):
+        raise RuntimeError("翻译模型未生成有效译文")
+    has_pump = bool(re.search(r"泵(?:浦)?", translated))
+    has_design_pressure = bool(re.search(r"设计\s*压力", translated))
+    if not (has_pump and has_design_pressure):
+        raise RuntimeError("译文未体现原文中的泵和设计压力含义")
     protected = (
         ("P-101", "工程位号 P-101"),
         ("1.6", "数值 1.6"),

@@ -371,11 +371,11 @@ def service_test_view(
 
 
 def required_service_tests_ready(cfg: dict | None = None) -> bool:
-    from core.model_profiles import get_profile
+    from core.model_profiles import capability_fingerprint_profile
 
     current = deepcopy(cfg) if cfg is not None else get()
     for role in _REQUIRED_CAPABILITIES:
-        profile = get_profile(role, current)
+        profile = capability_fingerprint_profile(role, current)
         if not profile.get("enabled"):
             return False
         if service_test_view(role, profile, current)["status"] != "connected":

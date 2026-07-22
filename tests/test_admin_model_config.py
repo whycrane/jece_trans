@@ -1,4 +1,6 @@
 import json
+import shutil
+import subprocess
 from pathlib import Path
 
 import config_store
@@ -301,6 +303,50 @@ def test_translation_service_results_are_invalidated_by_all_capability_inputs(
     assert "secret-a" not in stored.split('"service_test_results"', 1)[1]
 
 
+def test_required_services_use_same_enriched_fingerprint_as_admin_status(
+    tmp_path, monkeypatch,
+):
+    _use_store(tmp_path, monkeypatch)
+    cfg = config_store.get()
+    cfg["temperature"] = 0.2
+    cfg["json_mode"] = False
+    cfg["model_profiles"]["translation_model"].update(
+        enabled=True,
+        base_url="http://llm/v1",
+        api_key="secret",
+        model="translation",
+        timeout=60,
+        concurrency=2,
+    )
+    cfg["model_profiles"]["mineru_api"].update(
+        enabled=True,
+        base_url="http://mineru:8000",
+        timeout=7200,
+        concurrency=1,
+    )
+    config_store.save(cfg)
+    current = config_store.get()
+    for role, capabilities in config_store._REQUIRED_CAPABILITIES.items():
+        profile = app_module._capability_fingerprint_profile(role, current)
+        for capability in capabilities:
+            config_store.record_service_test(role, capability, profile, {
+                "status": "connected",
+                "latency_ms": 1,
+                "tested_at": "2026-07-22T00:00:00+00:00",
+                "error": "",
+            })
+    current = config_store.get()
+
+    assert config_store.required_service_tests_ready(current) is True
+    assert config_store.required_service_tests_ready({**current, "temperature": 0.3}) is False
+    assert config_store.required_service_tests_ready({**current, "json_mode": True}) is False
+    changed_profiles = json.loads(json.dumps(current["model_profiles"]))
+    changed_profiles["translation_model"]["concurrency"] = 3
+    assert config_store.required_service_tests_ready({
+        **current, "model_profiles": changed_profiles,
+    }) is False
+
+
 def test_service_test_uses_unsaved_values_without_activating_them(
     tmp_path, monkeypatch, db_session
 ):
@@ -397,6 +443,116 @@ def test_admin_script_uses_generic_capability_labels_without_vision():
     assert "general-vision-model" not in script
     assert "paddleocr-vl" not in test_all
     assert "unlimited-ocr" not in test_all
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node is not installed")
+def test_admin_script_invalidates_changed_form_and_discards_stale_response():
+    script_path = Path("web/static/admin_models.js").resolve()
+    harness = r'''
+const assert = require("node:assert/strict");
+
+function node(id="") {
+  return {
+    id, value:"", checked:false, textContent:"", className:"", innerHTML:"",
+    placeholder:"", disabled:false, dataset:{}, children:[], handlers:{},
+    addEventListener(type, handler) { (this.handlers[type] ||= []).push(handler); },
+    async dispatch(type) {
+      const event = {target:this};
+      await Promise.all((this.handlers[type] || []).map(handler => handler(event)));
+    },
+    replaceChildren() { this.children = []; },
+    appendChild(child) { this.children.push(child); },
+  };
+}
+
+const ids = [
+  "model-service-console", "msg", "service-overview", "openai-url", "openai-key",
+  "translation-model", "temperature", "json-mode", "use-mock", "mineru-enabled",
+  "mineru-url", "mineru-key", "mineru-timeout", "mineru-concurrency", "btn-test-all",
+  "btn-models", "btn-save",
+];
+const elements = Object.fromEntries(ids.map(id => [id, node(id)]));
+const capabilities = [
+  ["openai", "connectivity"], ["openai", "translation"],
+  ["mineru", "health"], ["mineru", "parse"],
+];
+const buttons = capabilities.map(([service, capability]) => {
+  const item = node(); item.dataset = {service, capability}; item.textContent = "测试"; return item;
+});
+const results = Object.fromEntries(capabilities.map(([service, capability]) => {
+  const key = `${service}/${capability}`;
+  const item = node(); item.dataset = {state:"connected"}; item.textContent = `${key}：通过`;
+  return [key, item];
+}));
+const roleNodes = {
+  translation_model: node(), mineru_api: node(),
+};
+for (const [role, item] of Object.entries(roleNodes)) item.dataset = {statusRole:role};
+
+global.document = {
+  getElementById(id) { return elements[id] || null; },
+  createElement() { return node(); },
+  querySelectorAll(selector) {
+    if (selector === ".capability-test") return buttons;
+    if (selector === "[data-status-role]") return Object.values(roleNodes);
+    return [];
+  },
+  querySelector(selector) {
+    const match = selector.match(/^\[data-capability-result="(.+)"\]$/);
+    return match ? results[match[1]] : null;
+  },
+};
+
+const config = {
+  temperature:0.2, json_mode:false, use_mock:false,
+  model_profiles:{
+    translation_model:{enabled:true,base_url:"http://llm/v1",api_key:"********",model:"translation",timeout:60,concurrency:2},
+    mineru_api:{enabled:true,base_url:"http://mineru:8000",api_key:"",model:"",timeout:7200,concurrency:1},
+  },
+  service_statuses:{translation_model:{status:"connected"},mineru_api:{status:"connected"}},
+};
+let resolveCapability;
+global.fetch = (url, options={}) => {
+  if (!options.method) return Promise.resolve({ok:true,json:async()=>config});
+  if (url.includes("/service-test/")) return new Promise(resolve => { resolveCapability = resolve; });
+  throw new Error(`unexpected fetch ${url}`);
+};
+
+(async () => {
+  require(process.argv[1]);
+  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(roleNodes.translation_model.dataset.state, "connected");
+  assert.equal(roleNodes.mineru_api.dataset.state, "connected");
+
+  const pending = buttons[0].dispatch("click");
+  await new Promise(resolve => setImmediate(resolve));
+  elements["openai-url"].value = "http://changed/v1";
+  await elements["openai-url"].dispatch("input");
+  assert.equal(results["openai/connectivity"].textContent, "模型连接：未验证");
+  assert.equal(results["openai/translation"].textContent, "英译中：未验证");
+  assert.equal(roleNodes.translation_model.dataset.state, "unverified");
+  assert.equal(roleNodes.mineru_api.dataset.state, "connected");
+
+  resolveCapability({ok:true,json:async()=>({
+    ok:true,summary:"模型请求成功",config,
+  })});
+  await pending;
+  assert.equal(results["openai/connectivity"].textContent, "模型连接：未验证");
+  assert.equal(roleNodes.translation_model.dataset.state, "unverified");
+
+  elements["mineru-timeout"].value = "7000";
+  await elements["mineru-timeout"].dispatch("input");
+  assert.equal(results["mineru/health"].textContent, "健康检查：未验证");
+  assert.equal(results["mineru/parse"].textContent, "PDF 解析：未验证");
+  assert.equal(roleNodes.mineru_api.dataset.state, "unverified");
+})().catch(error => { console.error(error); process.exitCode = 1; });
+'''
+    completed = subprocess.run(
+        [shutil.which("node"), "-e", harness, str(script_path)],
+        cwd=Path.cwd(), text=True, capture_output=True, check=False,
+    )
+    assert completed.returncode == 0, completed.stderr or completed.stdout
 
 
 def test_legacy_admin_test_route_maps_to_translation_capability(

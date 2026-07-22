@@ -17,6 +17,28 @@ def get_profile(role: str, cfg: dict | None = None) -> dict:
     return resolve_profile(role, cfg)[1]
 
 
+def capability_fingerprint_profile(role: str, cfg: dict | None = None) -> dict:
+    """Return the normalized inputs that determine capability-test validity."""
+    current = cfg or config_store.get()
+    profile = get_profile(role, current)
+    if role != "translation_model":
+        return profile
+    raw_temperature = current.get("temperature", 0.2)
+    raw_json_mode = current.get("json_mode", False)
+    json_mode = (
+        raw_json_mode.strip().lower() in {"1", "true", "yes", "on"}
+        if isinstance(raw_json_mode, str)
+        else bool(raw_json_mode)
+    )
+    return {
+        **profile,
+        "temperature": float(
+            0.2 if raw_temperature in {None, ""} else raw_temperature
+        ),
+        "json_mode": json_mode,
+    }
+
+
 def resolve_profile(role: str, cfg: dict | None = None) -> tuple[str, dict]:
     """Return the canonical runtime role and profile without mutating public config."""
     cfg = cfg or config_store.get()

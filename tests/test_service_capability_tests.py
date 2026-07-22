@@ -106,6 +106,14 @@ def test_translation_uses_fixed_english_sample_and_preserves_engineering_tokens(
         ("   ", "翻译模型未返回有效内容"),
         (TRANSLATION_SAMPLE, "翻译模型未生成译文"),
         ("Pump P-101 design pressure is 1.6 MPa.", "译文未包含中文内容"),
+        (
+            "抱歉，无法翻译；请人工处理 P-101、1.6、MPa。",
+            "翻译模型未生成有效译文",
+        ),
+        (
+            "今天设备运行正常，记录为 P-101、1.6、MPa。",
+            "译文未体现原文中的泵和设计压力含义",
+        ),
         ("泵 P-102 的设计压力为 1.6 MPa。", "译文未完整保留工程位号 P-101"),
         ("泵 P-101 的设计压力为 1.7 MPa。", "译文未完整保留数值 1.6"),
         ("泵 P-101 的设计压力为 1.6 bar。", "译文未完整保留单位 MPa"),
@@ -121,6 +129,22 @@ def test_translation_rejects_invalid_output_with_safe_error(reply, error):
     assert result.error == error
     if reply.strip():
         assert reply not in result.error
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "泵 P-101 的设计压力为 1.6 MPa。",
+        "P-101 泵浦的设计压力：1.6 MPa。",
+        "设计压力为 1.6 MPa 的泵（P-101）。",
+    ],
+)
+def test_translation_semantic_anchors_accept_reasonable_chinese_structure(reply):
+    result = asyncio.run(
+        run_capability("openai", "translation", _cfg(), client=_TextOnlyClient([reply]))
+    )
+
+    assert result.ok is True
 
 
 def test_mineru_health_dispatches_official_client(monkeypatch):

@@ -24,7 +24,11 @@ from core.doc_translator import SUPPORTED as DOC_EXTS
 from core.doc_translator import translate_document
 from core.excel_translator import translate_excel
 from core.llm_client import llm
-from core.model_profiles import get_profile, public_profiles
+from core.model_profiles import (
+    capability_fingerprint_profile as _capability_fingerprint_profile,
+    get_profile,
+    public_profiles,
+)
 from core.service_capability_tests import profile_role, run_capability
 from auth import AuthenticationRequired, current_admin, current_user
 from database import get_db, init_db
@@ -440,26 +444,6 @@ def _require_legacy_job(job_id: str, user):
 
 
 # ===================== 管理员：配置 =====================
-def _capability_fingerprint_profile(role: str, cfg: dict) -> dict:
-    profile = get_profile(role, cfg)
-    if role == "translation_model":
-        raw_temperature = cfg.get("temperature", 0.2)
-        raw_json_mode = cfg.get("json_mode", False)
-        json_mode = (
-            raw_json_mode.strip().lower() in {"1", "true", "yes", "on"}
-            if isinstance(raw_json_mode, str)
-            else bool(raw_json_mode)
-        )
-        profile = {
-            **profile,
-            "temperature": float(
-                0.2 if raw_temperature in {None, ""} else raw_temperature
-            ),
-            "json_mode": json_mode,
-        }
-    return profile
-
-
 def _masked(cfg: dict) -> dict:
     out = dict(cfg)
     for key in (
