@@ -13,7 +13,7 @@ from docx.oxml.ns import qn
 from docx.shared import Inches
 
 from core.document_ir import DocumentIR
-from core.document_images import _resolve_asset
+from core.document_images import _resolve_asset, original_image_name_map
 
 
 CSS = """
@@ -57,9 +57,9 @@ def render_html(ir: DocumentIR, *, base_dir: Path) -> str:
                 asset = None
             unparsed_page = bool(block.structured_content.get("unparsed_page"))
             messages = _export_warnings(ir, block) if unparsed_page else []
+            parts.append("<figure>")
             if messages:
                 parts.append(f"<div class='warning'>需复核：{html.escape('；'.join(messages))}</div>")
-            parts.append("<figure>")
             if asset and asset.exists():
                 parts.append(f"<img src='{asset.resolve().as_uri()}'>")
             captions = [] if unparsed_page else _structured_values(
@@ -208,7 +208,8 @@ def _append_editable_equation(paragraph, text: str) -> None:
 def export_bilingual_web(ir: DocumentIR, dst_dir: Path, *, base_dir: Path) -> Path:
     dst_dir.mkdir(parents=True, exist_ok=True)
     static = Path(__file__).parents[1] / "web" / "static"
-    payload = json.dumps(ir.to_dict(), ensure_ascii=False).replace("</", "<\\/")
+    web_ir = _copy_web_assets(ir, dst_dir, base_dir)
+    payload = json.dumps(web_ir.to_dict(), ensure_ascii=False).replace("</", "<\\/")
     shell = (static / "offline_reader.html").read_text(encoding="utf-8")
     (dst_dir / "index.html").write_text(
         shell.replace("__DOCUMENT_PAYLOAD__", payload), encoding="utf-8",
@@ -216,24 +217,33 @@ def export_bilingual_web(ir: DocumentIR, dst_dir: Path, *, base_dir: Path) -> Pa
     shutil.copy2(static / "offline_reader.js", dst_dir / "offline_reader.js")
     shutil.copy2(static / "formula_renderer.js", dst_dir / "formula_renderer.js")
     shutil.copy2(static / "offline_reader.css", dst_dir / "offline_reader.css")
-    _copy_web_assets(ir, dst_dir, base_dir)
     return dst_dir / "index.html"
 
 
-def _copy_web_assets(ir: DocumentIR, dst_dir: Path, base_dir: Path) -> None:
+def _copy_web_assets(ir: DocumentIR, dst_dir: Path, base_dir: Path) -> DocumentIR:
+    web_ir = DocumentIR.from_dict(ir.to_dict())
+    names = original_image_name_map(ir)
     assets = dst_dir / "assets"
-    for block in ir.blocks:
+    for block in web_ir.blocks:
         if not block.asset_ref:
             continue
+        block.structured_content.pop("translated_asset_ref", None)
         try:
             source = _resolve_asset(base_dir, block.asset_ref)
         except (ValueError, OSError):
+            source = None
+        name = names.get(block.id, "")
+        if source is None or not source.is_file() or not name:
+            block.asset_ref = ""
+            message = "原始图片资源不可用，已省略图片预览"
+            if message not in block.warnings:
+                block.warnings.append(message)
             continue
-        if not source.is_file():
-            continue
-        target = assets / source.name
+        target = assets / name
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(source, target)
+        block.asset_ref = f"assets/{name}"
+    return web_ir
 
 
 def export_fixed_layout_pdf(ir: DocumentIR, source: Path, dst: Path) -> FixedLayoutResult:
@@ -317,7 +327,7 @@ def _export_reader_pdf_fitz(ir: DocumentIR, dst: Path, *, base_dir: Path) -> Non
                     pix = fitz.Pixmap(str(asset))
                     draw_width = min(width - 2 * margin, float(pix.width))
                     draw_height = draw_width * pix.height / max(1, pix.width)
-                    height_limit = (height - margin - y) if unparsed_page else (height - 2 * margin)
+                    height_limit = (height - margin - y - 12) if unparsed_page else (height - 2 * margin)
                     if draw_height > height_limit:
                         draw_height = height_limit
                         draw_width = draw_height * pix.width / max(1, pix.height)

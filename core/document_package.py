@@ -328,28 +328,32 @@ def _copy_translated_markdown(source: Path, target: Path, images: Path, root: Pa
         image_map = json.loads((images / "image-map.json").read_text(encoding="utf-8"))
     except (OSError, ValueError, TypeError):
         image_map = {"images": []}
-    available = [
-        str(record.get("original") or "")
+    slots = [
+        record
         for record in image_map.get("images") or []
-        if isinstance(record, dict) and record.get("status") == "ok" and record.get("original")
+        if isinstance(record, dict)
     ]
     legacy_index = 0
+
+    def trusted_candidate(candidate: Path) -> Path | None:
+        resolved = candidate.resolve()
+        try:
+            resolved.relative_to(root.resolve())
+        except ValueError:
+            return None
+        return resolved if resolved.is_file() else None
 
     def rewrite(match: re.Match) -> str:
         nonlocal legacy_index
         alt, raw_url = match.group(1), unquote(match.group(2).strip())
         canonical = raw_url.startswith("../images/original/")
-        candidate = (target.parent / raw_url).resolve()
-        try:
-            candidate.relative_to(root.resolve())
-        except ValueError:
-            candidate = Path("")
-        if not candidate.is_file() and not canonical:
-            candidate = Path("")
-            if legacy_index < len(available):
-                candidate = images / available[legacy_index]
-                legacy_index += 1
-        if not candidate.is_file():
+        candidate = trusted_candidate(target.parent / raw_url)
+        if candidate is None and not canonical:
+            record = slots[legacy_index] if legacy_index < len(slots) else None
+            legacy_index += 1
+            if record and record.get("status") == "ok" and record.get("original"):
+                candidate = trusted_candidate(images / str(record["original"]))
+        if candidate is None:
             return "> ⚠ 原始图片资源不可用"
         relative = Path("..") / candidate.relative_to(root.resolve())
         return f"![{alt}]({quote(relative.as_posix(), safe='/')})"

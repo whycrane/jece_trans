@@ -139,22 +139,33 @@ def test_reader_pdf_and_offline_web_contain_full_translation(tmp_path):
     assert (tmp_path / "offline/formula_renderer.js").is_file()
 
 
-def test_offline_reader_does_not_double_prefix_normalized_asset_paths(tmp_path):
-    asset = tmp_path / "assets" / "preview.png"
-    asset.parent.mkdir()
-    asset.write_bytes(b"preview")
-    ir = _ir(BlockIR(
-        "preview", "figure", 0, 0, [0, 0, 1, 1], asset_ref="assets/preview.png",
-    ))
+def test_offline_reader_payload_preserves_duplicate_image_identity_and_marks_missing(tmp_path):
+    for directory, payload in (("first", b"first"), ("second", b"second")):
+        asset = tmp_path / directory / "same name.png"
+        asset.parent.mkdir()
+        asset.write_bytes(payload)
+    missing_warning = "第2页未提取到有效内容，当前显示原始页面，未翻译"
+    ir = _ir(
+        BlockIR("first", "figure", 0, 0, [0, 0, 1, 1], asset_ref="first/same name.png"),
+        BlockIR("second", "figure", 0, 1, [0, 0, 1, 1], asset_ref="second/same name.png"),
+        BlockIR("missing", "figure", 1, 0, [0, 0, 1000, 1000],
+                asset_ref="assets/missing.png", warnings=[missing_warning],
+                structured_content={"unparsed_page": True}),
+        pages=[PageIR(0, 100, 100), PageIR(1, 100, 100, "failed", [missing_warning])],
+    )
 
-    export_bilingual_web(ir, tmp_path / "offline", base_dir=tmp_path)
-    script = (tmp_path / "offline/offline_reader.js").read_text(encoding="utf-8")
+    index = export_bilingual_web(ir, tmp_path / "offline", base_dir=tmp_path)
+    match = re.search(r"window\.__DOCUMENT__ = (.*);</script>", index.read_text(encoding="utf-8"))
+    payload = json.loads(match.group(1))
+    blocks = {block["id"]: block for block in payload["blocks"]}
 
-    assert (tmp_path / "offline/assets/preview.png").is_file()
-    assert "normalizeAssetUrl" in script
-    assert 'img.src = "assets/" +' not in script
-    assert 'parts[0] === "assets"' in script
-    assert "img.src = source" in script
+    first_ref, second_ref = blocks["first"]["asset_ref"], blocks["second"]["asset_ref"]
+    assert first_ref != second_ref
+    assert (tmp_path / "offline" / first_ref).read_bytes() == b"first"
+    assert (tmp_path / "offline" / second_ref).read_bytes() == b"second"
+    assert blocks["missing"]["asset_ref"] == ""
+    assert any("图片资源不可用" in warning for warning in blocks["missing"]["warnings"])
+    assert ir.blocks[2].asset_ref == "assets/missing.png"
 
 
 def _package_input(tmp_path, injected=None, source_suffix=".pdf"):
@@ -287,6 +298,35 @@ def test_packaged_markdown_does_not_reassign_missing_image_to_next_block(tmp_pat
     assert "available.png" in content
     assert "missing.png" not in content
     assert "原始图片资源不可用" in content
+
+
+def test_legacy_markdown_fallback_consumes_failed_image_map_slot(tmp_path):
+    package = _package_input(tmp_path)
+    original = package.artifacts["images"].parent / "original"
+    original.mkdir()
+    (original / "valid.png").write_bytes(b"valid")
+    package.artifacts["images"].write_text(json.dumps({
+        "schema_version": 2,
+        "images": [
+            {"block_id": "missing", "original": "", "translated": "", "status": "failed"},
+            {"block_id": "valid", "original": "original/valid.png", "translated": "", "status": "ok"},
+        ],
+    }), encoding="utf-8")
+    markdown = tmp_path / "legacy.md"
+    markdown.write_text(
+        "![原始图片](assets/missing.png)\n\n![原始图片](assets/valid.png)\n",
+        encoding="utf-8",
+    )
+    package.artifacts["translated_markdown"] = markdown
+
+    result = build_package(package, tmp_path / "publish")
+    content = (result.root / "outputs/中文译文.md").read_text(encoding="utf-8")
+
+    assert content.count("原始图片资源不可用") == 1
+    assert content.count("![原始图片]") == 1
+    assert content.index("原始图片资源不可用") < content.index("![原始图片]")
+    link = re.search(r"!\[原始图片]\(([^)]+)\)", content).group(1)
+    assert (result.root / "outputs" / unquote(link)).resolve().read_bytes() == b"valid"
 
 
 def test_package_still_rejects_missing_required_and_unknown_roles(tmp_path):

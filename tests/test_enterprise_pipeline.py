@@ -78,7 +78,7 @@ def test_reader_exports_render_figure_footnote_immediately_after_caption(tmp_pat
 def test_unparsed_page_reader_shows_original_preview_and_warning(tmp_path: Path):
     preview = tmp_path / "assets" / "page.png"
     preview.parent.mkdir()
-    pix = fitz.Pixmap(fitz.csRGB, fitz.IRect(0, 0, 20, 20), False)
+    pix = fitz.Pixmap(fitz.csRGB, fitz.IRect(0, 0, 600, 1800), False)
     pix.clear_with(255)
     pix.save(preview)
     warning = "第1页未提取到有效内容，当前显示原始页面，未翻译"
@@ -91,7 +91,11 @@ def test_unparsed_page_reader_shows_original_preview_and_warning(tmp_path: Path)
     rendered = render_html(ir, base_dir=tmp_path)
     assert preview.resolve().as_uri() in rendered
     assert warning in rendered
-    assert rendered.index(warning) < rendered.index(preview.resolve().as_uri())
+    figure_start = rendered.index("<figure>")
+    warning_at = rendered.index(warning)
+    preview_at = rendered.index(preview.resolve().as_uri())
+    figure_end = rendered.index("</figure>")
+    assert figure_start < warning_at < preview_at < figure_end
     assert rendered.count(warning) == 1
 
     pdf_path = tmp_path / "failed-reader.pdf"
