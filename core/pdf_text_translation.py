@@ -14,7 +14,7 @@ from core.document_quality import is_real_chinese, requires_chinese
 from core.glossary import build_glossary_prompt, load_glossary
 from core.llm_client import llm
 from core.model_profiles import role_limit
-from core.text_protection import PLACEHOLDER_PATTERN, protect, restore
+from core.text_protection import PLACEHOLDER_PATTERN, placeholder_sequence, protect, restore
 from core.versioned_translation import assign_translation, translation_units
 
 
@@ -251,6 +251,8 @@ async def _translate_one(
         translated_chunks.append(str(translated or "").strip())
 
     protected_result = " ".join(part for part in translated_chunks if part)
+    if placeholder_sequence(protected_result) != tuple(protected.tokens):
+        raise ValueError("protected token sequence changed")
     result, missing = restore(protected_result, protected.tokens)
     if missing:
         raise ValueError("protected tokens missing")

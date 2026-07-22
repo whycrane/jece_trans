@@ -62,3 +62,24 @@ def test_original_image_export_gives_duplicate_names_unique_destinations(tmp_pat
     records = json.loads(result.image_map.read_text(encoding="utf-8"))["images"]
     assert len({record["original"] for record in records}) == 2
     assert sorted(path.read_bytes() for path in (tmp_path / "images/original").iterdir()) == [b"first", b"second"]
+
+
+def test_asset_backed_table_exports_its_original_image(tmp_path: Path):
+    asset = tmp_path / "assets" / "table.png"
+    asset.parent.mkdir()
+    asset.write_bytes(b"original-table-image")
+    ir = _ir(BlockIR(
+        "table-image", "table", 0, 0, [0, 0, 1, 1],
+        asset_ref="assets/table.png", structured_content={"rows": []},
+    ))
+
+    result = export_original_images(ir, tmp_path / "images", base_dir=tmp_path)
+
+    assert result.exported == ["table-image"]
+    assert result.failed == []
+    assert (tmp_path / "images/original/table.png").read_bytes() == b"original-table-image"
+    record = json.loads(result.image_map.read_text(encoding="utf-8"))["images"][0]
+    assert record == {
+        "block_id": "table-image", "original": "original/table.png",
+        "translated": "", "status": "ok",
+    }

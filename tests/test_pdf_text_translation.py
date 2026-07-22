@@ -229,6 +229,34 @@ def test_forced_chunk_boundary_never_splits_or_loses_protected_token(monkeypatch
     assert any("⟦KEEP_0000⟧" in call for call in fake.calls)
 
 
+@pytest.mark.parametrize("mode", ["duplicate", "reorder"])
+def test_assembled_translation_rejects_duplicated_or_reordered_placeholders(
+    monkeypatch, mode,
+):
+    class CorruptingFake:
+        async def translate_text(self, text, _prompt="", **_kwargs):
+            if mode == "duplicate":
+                return "泵 ⟦KEEP_0000⟧ ⟦KEEP_0000⟧，压力 ⟦KEEP_0001⟧"
+            return "泵 ⟦KEEP_0001⟧，压力 ⟦KEEP_0000⟧"
+
+    monkeypatch.setattr(pdf_translation, "llm", CorruptingFake())
+    source = "Pump P-101 at 1.6 MPa"
+    ir = _ir(BlockIR(
+        "protected-order", "paragraph", 0, 0, [0, 0, 1, 1],
+        source_content=source,
+    ))
+
+    translated, stats = asyncio.run(pdf_translation.translate_pdf_ir(ir, cfg=_cfg()))
+
+    assert translated.blocks[0].translation == source
+    assert translated.blocks[0].translation_status == "warning"
+    assert "翻译失败，已保留原文" in translated.blocks[0].warnings
+    assert stats["failed_units"] == [{
+        "id": "protected-order", "issues": ["translation_failed"],
+    }]
+    assert stats["untranslated_units"] == ["protected-order"]
+
+
 def test_cancellation_stops_calls_waiting_for_role_limit(monkeypatch):
     state = {"cancelled": False}
 

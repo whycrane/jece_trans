@@ -786,6 +786,71 @@ def test_authenticated_complete_package_download_uses_verified_manifest(db_sessi
     assert f"/exports/{version.id}/markdown" in reader.text
 
 
+def test_reader_exposes_asset_backed_table_preview_from_verified_package(
+    db_session, library_env,
+):
+    client = _client(db_session, library_env.alice)
+    response = client.post(
+        "/api/documents", files={"file": ("source.pdf", _pdf_bytes())},
+    )
+    document = db_session.get(UserDocument, response.json()["document_id"])
+    source = Path(db_session.get(Asset, document.asset_id).storage_path)
+    work = library_env.parsed / document.asset_id / "table-preview"
+    work.mkdir(parents=True)
+    translated_ir = work / "translated_ir.json"
+    DocumentIR(
+        "mineru", "1", "a" * 64, 1, [PageIR(0, 100, 100, "parsed")],
+        [BlockIR(
+            "table-image", "table", 0, 0, [0, 0, 1000, 1000],
+            asset_ref="assets/table.png", structured_content={"rows": []},
+        )],
+    ).save(translated_ir)
+    artifacts = {
+        "source": source,
+        "layout_pdf": work / "layout.pdf", "reader_pdf": work / "reader.pdf",
+        "editable_docx": work / "translated.docx",
+        "bilingual_web": work / "web/index.html",
+        "images": work / "images/image-map.json",
+    }
+    artifacts["layout_pdf"].write_bytes(_pdf_bytes())
+    artifacts["reader_pdf"].write_bytes(_pdf_bytes())
+    Document().save(artifacts["editable_docx"])
+    artifacts["bilingual_web"].parent.mkdir()
+    artifacts["bilingual_web"].write_text("<!doctype html>中文", encoding="utf-8")
+    original = artifacts["images"].parent / "original" / "table.png"
+    original.parent.mkdir(parents=True)
+    original.write_bytes(b"asset-backed-table")
+    artifacts["images"].write_text(json.dumps({
+        "schema_version": 2,
+        "images": [{
+            "block_id": "table-image", "original": "original/table.png",
+            "translated": "", "status": "ok",
+        }],
+    }), encoding="utf-8")
+    package = build_package(PackageInput(
+        source_name="source.pdf", source_root=library_env.data,
+        artifacts=artifacts, quality={"status": "pass"}, versions={"workflow": "test"},
+    ), work / "publish")
+    version = TranslationVersion(
+        asset_id=document.asset_id, created_by_id=library_env.alice.id,
+        signature="d" * 64, status="done", translated_ir_path=str(translated_ir),
+        output_path=str(package.zip_path), package_manifest_path=str(package.manifest),
+        stats={"package_verified": True},
+    )
+    db_session.add(version)
+    db_session.commit()
+
+    payload = client.get(f"/api/documents/{document.id}/read/{version.id}").json()
+    table = payload["blocks"][0]
+    preview_url = table["structured_content"]["original_image_url"]
+
+    assert table["type"] == "table"
+    assert preview_url.endswith("/original/table.png")
+    preview = client.get(preview_url)
+    assert preview.status_code == 200
+    assert preview.content == b"asset-backed-table"
+
+
 def test_reader_hides_markdown_link_when_verified_package_has_no_markdown(
     db_session, library_env,
 ):

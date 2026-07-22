@@ -96,6 +96,7 @@
       if (["figure", "chart", "drawing"].includes(block.type)) {
         renderVisual(block, article);
       } else if (block.type === "table") {
+        if (block.asset_ref) renderVisual(block, article);
         renderTable(block, article);
       } else {
         if (language.value !== "zh" && en) article.append(textNode("div", "source", en, true));

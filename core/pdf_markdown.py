@@ -43,17 +43,19 @@ def _render_block(block, page_warnings=None, image_name: str = "") -> list[str]:
     raw_warnings = list(block.warnings)
     if block.structured_content.get("unparsed_page"):
         raw_warnings = list(dict.fromkeys([*(page_warnings or []), *raw_warnings]))
-    warnings = _warning_lines(raw_warnings)
     if block.type not in {"title", "paragraph", "equation", "list", "table", *_VISUAL_TYPES}:
+        warnings = _warning_lines(raw_warnings)
         return [*warnings, ""] if warnings else []
 
+    asset_ref = _safe_asset_ref(block.asset_ref)
+    has_image = block.type in _VISUAL_TYPES or (block.type == "table" and bool(block.asset_ref))
+    if has_image and (not asset_ref or not image_name):
+        raw_warnings = list(dict.fromkeys([*raw_warnings, "图片路径不可用"]))
+    warnings = _warning_lines(raw_warnings)
+
     if block.type in _VISUAL_TYPES:
-        asset_ref = _safe_asset_ref(block.asset_ref)
         content: list[str] = []
-        if not asset_ref or not image_name:
-            if not warnings:
-                warnings = ["> ⚠ 图片路径不可用"]
-        else:
+        if asset_ref and image_name:
             packaged_ref = f"../images/original/{image_name}"
             content.extend([f"![原始图片]({quote(packaged_ref, safe='/')})", ""])
         content.extend(_text_lines(
@@ -87,8 +89,19 @@ def _render_block(block, page_warnings=None, image_name: str = "") -> list[str]:
         if values:
             content.append("")
     elif block.type == "table":
+        if asset_ref and image_name:
+            packaged_ref = f"../images/original/{image_name}"
+            content.extend([f"![原始图片]({quote(packaged_ref, safe='/')})", ""])
+        content.extend(_text_lines(
+            block.structured_content.get("translated_caption")
+            or block.structured_content.get("caption")
+        ))
         rows = block.structured_content.get("translated_rows") or block.structured_content.get("rows") or []
         content.extend(_markdown_table(rows))
+        content.extend(_text_lines(
+            block.structured_content.get("translated_footnote")
+            or block.structured_content.get("footnote")
+        ))
     return content
 
 

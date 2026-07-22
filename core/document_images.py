@@ -13,7 +13,10 @@ from core.document_ir import DocumentIR
 from core.document_quality import requires_chinese
 
 
-VISUAL_TYPES = {"figure", "chart", "drawing"}
+# A MinerU table may contain only a trusted snapshot when structured rows could
+# not be recovered.  The asset_ref guard at every call site keeps ordinary text
+# tables out of the image export path.
+VISUAL_TYPES = {"figure", "chart", "drawing", "table"}
 
 
 @dataclass

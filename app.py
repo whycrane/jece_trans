@@ -8,6 +8,7 @@ import asyncio
 import json
 import logging
 from contextlib import asynccontextmanager
+from copy import deepcopy
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -446,6 +447,14 @@ def _require_legacy_job(job_id: str, user):
 # ===================== 管理员：配置 =====================
 def _masked(cfg: dict) -> dict:
     out = dict(cfg)
+    status_cfg = cfg
+    if not isinstance(cfg.get("service_test_results"), dict):
+        status_cfg = {
+            **cfg,
+            "service_test_results": deepcopy(
+                config_store.get().get("service_test_results") or {}
+            ),
+        }
     for key in (
         "base_url", "api_key", "model", "vision_model", "ocr_backend", "ocr_base_url",
         "ocr_api_key", "ocr_model", "ocr_status", "ocr_error", "bbox_backend",
@@ -456,7 +465,7 @@ def _masked(cfg: dict) -> dict:
     out["model_profiles"] = public_profiles(cfg)
     out["service_statuses"] = {
         role: config_store.service_test_view(
-            role, _capability_fingerprint_profile(role, cfg)
+            role, _capability_fingerprint_profile(role, cfg), status_cfg
         )
         for role in ("translation_model", "mineru_api")
     }
@@ -596,7 +605,14 @@ async def _service_test_response(service: str, capability: str, body: dict) -> d
             "error": result.error,
         },
     )
-    return {**result.to_public(), "config": _masked(cfg)}
+    # Keep the unsaved form values used by this request, but attach the result
+    # that was just persisted so aggregate status changes are visible without a
+    # config reload.  Keys remain masked by _masked().
+    response_cfg = deepcopy(cfg)
+    response_cfg["service_test_results"] = deepcopy(
+        config_store.get().get("service_test_results") or {}
+    )
+    return {**result.to_public(), "config": _masked(response_cfg)}
 
 
 @app.post("/api/admin/models", dependencies=[Depends(current_admin)])

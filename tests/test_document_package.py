@@ -168,6 +168,44 @@ def test_offline_reader_payload_preserves_duplicate_image_identity_and_marks_mis
     assert ir.blocks[2].asset_ref == "assets/missing.png"
 
 
+def test_asset_backed_table_is_copied_into_offline_reader_and_markdown(tmp_path):
+    asset = tmp_path / "assets" / "table scan.png"
+    asset.parent.mkdir()
+    asset.write_bytes(b"table-image-bytes")
+    ir = _ir(BlockIR(
+        "table-image", "table", 0, 0, [0, 0, 1, 1],
+        asset_ref="assets/table scan.png",
+        structured_content={"rows": [], "caption": ["Table scan"]},
+    ))
+
+    images = export_original_images(ir, tmp_path / "generated-images", base_dir=tmp_path)
+    markdown = export_translated_markdown(ir, tmp_path / "translated.md")
+    index = export_bilingual_web(ir, tmp_path / "offline", base_dir=tmp_path)
+    payload = json.loads(re.search(
+        r"window\.__DOCUMENT__ = (.*);</script>", index.read_text(encoding="utf-8")
+    ).group(1))
+    table = payload["blocks"][0]
+
+    assert table["asset_ref"].startswith("assets/")
+    assert (index.parent / table["asset_ref"]).read_bytes() == b"table-image-bytes"
+    assert images.exported == ["table-image"]
+    assert "![原始图片]" in markdown.read_text(encoding="utf-8")
+
+    package = _package_input(tmp_path)
+    package.artifacts.update(
+        bilingual_web=index,
+        images=images.image_map,
+        translated_markdown=markdown,
+    )
+    published = build_package(package, tmp_path / "published")
+    packaged_markdown = published.root / "outputs/中文译文.md"
+    link = re.search(r"!\[原始图片]\(([^)]+)\)", packaged_markdown.read_text(encoding="utf-8")).group(1)
+    assert (packaged_markdown.parent / unquote(link)).resolve().read_bytes() == b"table-image-bytes"
+    assert (
+        published.root / "bilingual-web" / table["asset_ref"]
+    ).read_bytes() == b"table-image-bytes"
+
+
 def _package_input(tmp_path, injected=None, source_suffix=".pdf"):
     artifacts = {
         "source": tmp_path / f"source{source_suffix}",

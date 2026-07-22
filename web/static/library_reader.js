@@ -57,7 +57,9 @@
       }
       if(b.type==="table"){
         const z=data.translated_rows||data.rows||[],e=data.rows||[],cap=data.translated_caption||data.caption||[];
-        return blockShell(b,`${cap.map(x=>`<h3>${fmt(x)}</h3>`).join("")}<table>${z.map((r,ri)=>`<tr>${r.map((c,ci)=>`<td><span class="zh">${fmt(c)}</span><span class="en">${fmt(e[ri]?.[ci])}</span></td>`).join("")}</tr>`).join("")}</table>`,"ir-table");
+        const original=originalImage(b);
+        const preview=original?`<figure><img src="${esc(original)}" alt="${esc(b.source_content||"原始表格图片")}" loading="lazy" decoding="async"></figure>`:"";
+        return blockShell(b,`${preview}${cap.map(x=>`<h3>${fmt(x)}</h3>`).join("")}<table>${z.map((r,ri)=>`<tr>${r.map((c,ci)=>`<td><span class="zh">${fmt(c)}</span><span class="en">${fmt(e[ri]?.[ci])}</span></td>`).join("")}</tr>`).join("")}</table>`,"ir-table");
       }
       const original=originalImage(b),labels=data.labels||[],z=data.translated_labels||[];
       const captions=data.translated_caption||data.caption||[],footnotes=data.translated_footnote||data.footnote||[];

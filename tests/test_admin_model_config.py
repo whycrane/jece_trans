@@ -395,6 +395,64 @@ def test_service_test_uses_unsaved_values_without_activating_them(
     assert config_store.get()["base_url"] == original["base_url"]
 
 
+def test_translation_capability_response_immediately_aggregates_current_results(
+    tmp_path, monkeypatch, db_session,
+):
+    _use_store(tmp_path, monkeypatch)
+    admin = db_session.query(User).filter_by(username="aggregate.admin").one_or_none()
+    if admin is None:
+        admin = User(username="aggregate.admin", display_name="管理员", is_admin=True)
+        db_session.add(admin)
+        db_session.flush()
+    app.dependency_overrides[get_db] = lambda: db_session
+    app.dependency_overrides[current_user] = lambda: admin
+    failed_translation = {"value": False}
+
+    async def fake_run(service, capability, cfg, client=None):
+        ok = not (capability == "translation" and failed_translation["value"])
+        return CapabilityResult(
+            ok, "connected" if ok else "failed", service, capability, 7,
+            "测试通过" if ok else "", "翻译结果不符合要求" if not ok else "",
+            "2026-07-23T00:00:00+00:00",
+        )
+
+    monkeypatch.setattr(app_module, "run_capability", fake_run)
+    body = {
+        "temperature": 0.35,
+        "model_profiles": {"translation_model": {
+            "enabled": True, "base_url": "http://unsaved/v1",
+            "api_key": "unsaved-secret", "model": "translation",
+        }},
+    }
+    client = TestClient(app)
+    try:
+        connectivity = client.post(
+            "/api/admin/service-test/openai/connectivity", json=body,
+        ).json()
+        translated = client.post(
+            "/api/admin/service-test/openai/translation", json=body,
+        ).json()
+        failed_translation["value"] = True
+        failed = client.post(
+            "/api/admin/service-test/openai/translation", json=body,
+        ).json()
+    finally:
+        app.dependency_overrides.clear()
+
+    first_status = connectivity["config"]["service_statuses"]["translation_model"]
+    assert first_status["status"] == "partial"
+    assert first_status["passed_capabilities"] == ["connectivity"]
+    connected = translated["config"]["service_statuses"]["translation_model"]
+    assert connected["status"] == "connected"
+    assert connected["passed_capabilities"] == ["connectivity", "translation"]
+    current = failed["config"]["service_statuses"]["translation_model"]
+    assert current["status"] == "partial"
+    assert current["passed_capabilities"] == ["connectivity"]
+    assert "翻译结果不符合要求" in current["error"]
+    assert failed["config"]["model_profiles"]["translation_model"]["base_url"] == "http://unsaved/v1"
+    assert failed["config"]["model_profiles"]["translation_model"]["api_key"] == "********"
+
+
 def test_admin_page_exposes_generic_translation_model_and_ordered_capabilities(db_session):
     admin = db_session.query(User).filter_by(username="cards.admin").one_or_none()
     if admin is None:

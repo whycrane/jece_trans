@@ -65,6 +65,26 @@ def test_markdown_table_is_rectangular_and_escapes_pipe_and_newline(tmp_path: Pa
     assert "| A&#124;B | line 1<br>line 2 |" in content
     assert "| --- | --- |" in content
     assert "| only |  |" in content
+    assert "![原始图片]" not in content
+
+
+def test_asset_backed_table_renders_original_image_caption_and_rows(tmp_path: Path):
+    table = BlockIR(
+        "table-image", "table", 0, 0, [0, 0, 1, 1],
+        asset_ref="assets/table scan.png",
+        structured_content={
+            "caption": ["Original table"],
+            "translated_caption": ["原始表格"],
+            "rows": [["Tag", "Value"]],
+            "translated_rows": [["位号", "数值"]],
+        },
+    )
+
+    content = export_translated_markdown(_ir(table), tmp_path / "out.md").read_text(encoding="utf-8")
+
+    assert "![原始图片](../images/original/table%20scan.png)" in content
+    assert "原始表格" in content
+    assert "| 位号 | 数值 |" in content
 
 
 def test_markdown_table_preserves_technical_backslash_pipe_without_new_column(tmp_path: Path):

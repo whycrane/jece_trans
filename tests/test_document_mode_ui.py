@@ -162,7 +162,7 @@ def test_reader_javascript_behavior_with_fake_dom():
 const assert = require("assert");
 const reader = require(process.argv[1]);
 const blocks = [
-  {id:"late",type:"table",page:0,order:9,source_content:"Late",structured_content:{rows:[["Late"]]}},
+  {id:"late",type:"table",page:0,order:9,source_content:"Late",asset_ref:"assets/table.png",structured_content:{rows:[["Late"]]}},
   {id:"early",type:"title",page:0,order:1,source_content:"Early",structured_content:{}},
   {id:"fallback",type:"figure",page:2,order:0,asset_ref:"assets/page.png",
    warnings:["本页未提取到有效内容，当前显示原始页面，未翻译"],
@@ -184,6 +184,8 @@ assert(html.includes('<h2 id="reader-page-heading-1" class="reader-page-heading"
 assert(html.indexOf('id="early"') < html.indexOf('id="late"'));
 assert(html.includes('<h2><span class="zh">Early</span>'));
 assert(html.includes('<table><tr><td>'));
+assert(html.includes('/assets/version/assets/table.png'));
+assert(html.indexOf('/assets/version/assets/table.png') < html.indexOf('<table><tr><td>'));
 assert(html.indexOf('</h2>') < html.indexOf('class="reader-source-link"',html.indexOf('id="early"')));
 assert(html.indexOf('</table>') < html.indexOf('class="reader-source-link"',html.indexOf('id="late"')));
 const warning = "本页未提取到有效内容，当前显示原始页面，未翻译";

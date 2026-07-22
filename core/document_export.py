@@ -45,9 +45,18 @@ def render_html(ir: DocumentIR, *, base_dir: Path) -> str:
             captions = block.structured_content.get("translated_caption") or block.structured_content.get("caption") or []
             if captions:
                 parts.append("".join(f"<h3>{html.escape(str(x))}</h3>" for x in captions))
+            try:
+                asset = _resolve_asset(base_dir, block.asset_ref) if block.asset_ref else None
+            except (ValueError, OSError):
+                asset = None
+            if asset and asset.exists():
+                parts.append(f"<figure><img src='{asset.resolve().as_uri()}' alt='原始表格图片'></figure>")
             rows = block.structured_content.get("translated_rows") or block.structured_content.get("rows") or []
             if rows:
                 parts.append("<table>" + "".join("<tr>" + "".join(f"<td>{html.escape(str(c))}</td>" for c in row) + "</tr>" for row in rows) + "</table>")
+            footnotes = block.structured_content.get("translated_footnote") or block.structured_content.get("footnote") or []
+            if footnotes:
+                parts.append("".join(f"<p>{html.escape(str(x))}</p>" for x in footnotes))
         elif block.type == "equation":
             parts.append(f"<div class='formula'>{html.escape(str(zh))}</div>")
         elif block.type in {"figure", "chart", "drawing"}:
@@ -143,9 +152,24 @@ def _append_docx_block(document: Document, block, base_dir: Path):
             first = first or (paragraph.runs[0] if paragraph.runs else paragraph.add_run(""))
         return first
     if block.type == "table":
+        anchor = None
+        try:
+            asset = _resolve_asset(base_dir, block.asset_ref) if block.asset_ref else Path("")
+        except (ValueError, OSError):
+            asset = Path("")
+        if block.asset_ref:
+            paragraph = document.add_paragraph()
+            if asset.is_file():
+                anchor = paragraph.add_run()
+                anchor.add_picture(str(asset), width=Inches(6.2))
+            else:
+                anchor = paragraph.add_run("[原始表格图片资源不可用]")
+        captions = _structured_values(block, "translated_caption", "caption")
+        for caption in captions:
+            document.add_paragraph(str(caption), style="Caption")
         rows = block.structured_content.get("translated_rows") or block.structured_content.get("rows") or []
         if not rows:
-            return document.add_paragraph("").add_run("")
+            return anchor or document.add_paragraph("").add_run("")
         width = max((len(row) for row in rows), default=1)
         table = document.add_table(rows=len(rows), cols=max(1, width))
         table.style = "Table Grid"
@@ -305,9 +329,33 @@ def _export_reader_pdf_fitz(ir: DocumentIR, dst: Path, *, base_dir: Path) -> Non
                     add_text(f"• {value}", 10.5, 2)
                 y += 6
             elif block.type == "table":
+                try:
+                    asset = _resolve_asset(base_dir, block.asset_ref) if block.asset_ref else Path("")
+                except (ValueError, OSError):
+                    asset = Path("")
+                if asset.is_file():
+                    pix = fitz.Pixmap(str(asset))
+                    draw_width = min(width - 2 * margin, float(pix.width))
+                    draw_height = draw_width * pix.height / max(1, pix.width)
+                    height_limit = height - 2 * margin
+                    if draw_height > height_limit:
+                        draw_height = height_limit
+                        draw_width = draw_height * pix.width / max(1, pix.height)
+                    ensure_page(draw_height + 12)
+                    page.insert_image(
+                        fitz.Rect(margin, y, margin + draw_width, y + draw_height),
+                        pixmap=pix,
+                    )
+                    y += draw_height + 8
+                captions = _structured_values(block, "translated_caption", "caption")
+                for caption in captions:
+                    add_text(caption, 9, 3, color=(0.25, 0.31, 0.4))
                 rows = block.structured_content.get("translated_rows") or block.structured_content.get("rows") or []
                 for row in rows:
                     add_text("  │  ".join(str(value) for value in row), 8.5, 2)
+                footnotes = _structured_values(block, "translated_footnote", "footnote")
+                for footnote in footnotes:
+                    add_text(footnote, 8.5, 3, color=(0.35, 0.39, 0.45))
                 y += 7
             elif block.type == "equation":
                 add_text(block.translation or block.structured_content.get("latex") or block.source_content, 11, 10)
