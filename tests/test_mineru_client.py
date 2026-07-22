@@ -9,6 +9,7 @@ import pytest
 from core.mineru_client import (
     MinerUError,
     _await_or_cancel,
+    _safe_extract,
     health_check,
     normalize_output,
     parse_document,
@@ -269,6 +270,40 @@ def test_parse_document_rejects_invalid_zip(tmp_path):
             cfg,
             transport=httpx.MockTransport(handler),
         ))
+
+
+def test_safe_extract_rejects_path_traversal_without_writing_outside_target(tmp_path):
+    archive = tmp_path / "traversal.zip"
+    with zipfile.ZipFile(archive, "w") as result:
+        result.writestr("../escape.txt", "escape")
+    target = tmp_path / "target"
+    escaped = tmp_path / "escape.txt"
+
+    with pytest.raises(MinerUError, match="非法ZIP路径"):
+        _safe_extract(archive, target)
+
+    assert not escaped.exists()
+
+
+def test_safe_extract_rejects_more_than_twenty_thousand_members(tmp_path):
+    archive = tmp_path / "too-many-members.zip"
+    with zipfile.ZipFile(archive, "w") as result:
+        for index in range(20_001):
+            result.writestr(f"empty/{index}.txt", b"")
+
+    with pytest.raises(MinerUError, match="成员数超限"):
+        _safe_extract(archive, tmp_path / "target")
+
+
+def test_safe_extract_rejects_abnormal_compression_ratio(tmp_path):
+    archive = tmp_path / "compression-bomb.zip"
+    with zipfile.ZipFile(
+        archive, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9,
+    ) as result:
+        result.writestr("payload.bin", b"0" * 1024 * 1024)
+
+    with pytest.raises(MinerUError, match="压缩比异常"):
+        _safe_extract(archive, tmp_path / "target")
 
 
 def test_content_list_preserves_text_image_text_order_and_normalizes_asset(tmp_path):

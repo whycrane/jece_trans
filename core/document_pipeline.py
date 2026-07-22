@@ -4,12 +4,12 @@ from __future__ import annotations
 import asyncio
 import re
 import shutil
+from dataclasses import dataclass
 from pathlib import Path
 
 import fitz
 
 from core.document_ir import BlockIR, DocumentIR, FallbackEvent, PageIR
-from core.document_preflight import PreflightResult, inspect_pdf
 from core.mineru_client import parse_document, safe_exception_detail
 
 
@@ -19,6 +19,12 @@ FOUR_MODEL_PIPELINE_VERSION = PDF_MINERU_PIPELINE_VERSION
 _RENDER_DPI = 150
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
 _VISUAL_TYPES = {"figure", "chart", "drawing"}
+
+
+@dataclass(frozen=True)
+class _PdfMetadata:
+    page_count: int
+    pages: list[PageIR]
 
 
 async def build_document_ir(
@@ -35,12 +41,12 @@ async def build_document_ir(
     root.mkdir(parents=True, exist_ok=True)
 
     await _report(progress, "准备解析…", 0, 1)
-    preflight = await asyncio.to_thread(inspect_pdf, source)
+    metadata = await asyncio.to_thread(_read_pdf_metadata, source)
     if cancelled():
         raise asyncio.CancelledError
     await _report(progress, "准备解析…", 1, 1)
 
-    total = max(1, preflight.page_count)
+    total = max(1, metadata.page_count)
     parser_dir = root / "mineru-request"
     await _report(progress, "MinerU整篇解析…", 0, total)
     try:
@@ -55,7 +61,7 @@ async def build_document_ir(
     except asyncio.CancelledError:
         raise
     except Exception as error:
-        ir = _empty_ir(preflight, source_hash)
+        ir = _empty_ir(metadata, source_hash)
         message = f"MinerU整篇解析失败：{safe_exception_detail(error)}"
         ir.warnings.append(message)
         _add_fallback(
@@ -69,8 +75,8 @@ async def build_document_ir(
 
     if cancelled():
         raise asyncio.CancelledError
-    await _report(progress, "整理页码与图片…", 0, preflight.page_count)
-    _align_ir_to_pdf(ir, preflight)
+    await _report(progress, "整理页码与图片…", 0, metadata.page_count)
+    _align_ir_to_pdf(ir, metadata)
     _promote_mineru_assets(ir, parser_dir, root)
     await asyncio.to_thread(
         _classify_and_fill_pages,
@@ -79,8 +85,8 @@ async def build_document_ir(
         root,
         cancelled=cancelled,
     )
-    for done in range(1, preflight.page_count + 1):
-        await _report(progress, "整理页码与图片…", done, preflight.page_count)
+    for done in range(1, metadata.page_count + 1):
+        await _report(progress, "整理页码与图片…", done, metadata.page_count)
 
     ir.blocks.sort(key=lambda block: (block.page, block.order, block.id))
     for block in ir.blocks:
@@ -96,40 +102,49 @@ async def build_document_ir(
     return ir
 
 
-def _empty_ir(preflight: PreflightResult, source_hash: str) -> DocumentIR:
+def _read_pdf_metadata(source: Path) -> _PdfMetadata:
+    """Read only source page count and dimensions; never inspect page content."""
+    document = fitz.open(source)
+    try:
+        if document.needs_pass:
+            raise ValueError("该 PDF 受密码保护，请先解密后再上传。")
+        pages = [
+            PageIR(index, float(page.rect.width), float(page.rect.height))
+            for index, page in enumerate(document)
+        ]
+        return _PdfMetadata(page_count=len(pages), pages=pages)
+    finally:
+        document.close()
+
+
+def _empty_ir(metadata: _PdfMetadata, source_hash: str) -> DocumentIR:
     return DocumentIR(
         parser_name="mineru-full-document",
         parser_version=PDF_MINERU_PIPELINE_VERSION,
         source_hash=source_hash,
-        page_count=preflight.page_count,
-        pages=_preflight_pages(preflight),
+        page_count=metadata.page_count,
+        pages=_source_pages(metadata),
         blocks=[],
-        page_profiles=list(preflight.pages),
     )
 
 
-def _preflight_pages(preflight: PreflightResult) -> list[PageIR]:
-    dimensions = {
-        int(item.get("page", index)): item
-        for index, item in enumerate(preflight.dimensions)
-        if isinstance(item, dict)
-    }
+def _source_pages(metadata: _PdfMetadata) -> list[PageIR]:
     return [
         PageIR(
-            index=page,
-            width=float(dimensions.get(page, {}).get("width") or 0),
-            height=float(dimensions.get(page, {}).get("height") or 0),
+            index=page.index,
+            width=page.width,
+            height=page.height,
         )
-        for page in range(preflight.page_count)
+        for page in metadata.pages
     ]
 
 
-def _align_ir_to_pdf(ir: DocumentIR, preflight: PreflightResult) -> None:
+def _align_ir_to_pdf(ir: DocumentIR, metadata: _PdfMetadata) -> None:
     """Make source-PDF page indices and dimensions authoritative."""
     returned_pages = {
-        page.index: page for page in ir.pages if 0 <= page.index < preflight.page_count
+        page.index: page for page in ir.pages if 0 <= page.index < metadata.page_count
     }
-    pages = _preflight_pages(preflight)
+    pages = _source_pages(metadata)
     for page in pages:
         returned = returned_pages.get(page.index)
         if returned is not None:
@@ -137,14 +152,14 @@ def _align_ir_to_pdf(ir: DocumentIR, preflight: PreflightResult) -> None:
             page.warnings = list(returned.warnings)
     ir.pages = pages
 
-    invalid = [block for block in ir.blocks if not 0 <= block.page < preflight.page_count]
+    invalid = [block for block in ir.blocks if not 0 <= block.page < metadata.page_count]
     if invalid:
         ir.warnings.append("MinerU返回了超出PDF页数的内容块，已忽略")
         ir.blocks = [
-            block for block in ir.blocks if 0 <= block.page < preflight.page_count
+            block for block in ir.blocks if 0 <= block.page < metadata.page_count
         ]
-    ir.page_count = preflight.page_count
-    ir.page_profiles = list(preflight.pages)
+    ir.page_count = metadata.page_count
+    ir.page_profiles = []
 
 
 def _promote_mineru_assets(ir: DocumentIR, parser_dir: Path, out_dir: Path) -> None:

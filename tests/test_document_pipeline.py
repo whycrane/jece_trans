@@ -55,6 +55,33 @@ def test_native_text_pdf_calls_mineru_once_for_complete_document(
     assert [page.parse_status for page in ir.pages] == ["parsed", "parsed"]
 
 
+def test_pdf_metadata_preflight_never_extracts_native_text(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = _pdf(tmp_path / "native.pdf", 1, text="Native source text")
+
+    def forbidden_text_extraction(*_args, **_kwargs):
+        raise AssertionError("PDF preflight must not extract native text")
+
+    async def parsed(_src, _parser_dir, source_hash, _cfg, **_kwargs):
+        return _mineru_ir(source_hash, 1, [
+            BlockIR(
+                "p0-text", "paragraph", 0, 0, [0, 0, 1000, 200],
+                source_content="MinerU text",
+            ),
+        ])
+
+    monkeypatch.setattr(fitz.Page, "get_text", forbidden_text_extraction)
+    monkeypatch.setattr(pipeline, "parse_document", parsed)
+
+    ir = asyncio.run(pipeline.build_document_ir(
+        source, tmp_path / "output", "sha", {},
+    ))
+
+    assert ir.blocks[0].source_content == "MinerU text"
+
+
 def test_successful_two_page_result_is_aligned_parsed_and_locked(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -275,3 +302,4 @@ def test_pipeline_has_no_native_or_multimodal_fallback_runtime() -> None:
     assert "_fill_pages_with_multimodal" not in source
     assert "_extract_native_text_ir" not in source
     assert "core.llm_client" not in source
+    assert "document_preflight" not in source
