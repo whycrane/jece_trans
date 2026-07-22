@@ -383,12 +383,24 @@ async def run_document_task_async(task_id: str) -> None:
             )
         if suffix == ".pdf":
             page_summary = {
-                "total": len(ir.pages),
-                "parsed": sum(page.parse_status == "parsed" for page in ir.pages),
-                "partial": sum(page.parse_status == "partial" for page in ir.pages),
-                "failed": sum(page.parse_status == "failed" for page in ir.pages),
+                "total": len(translated.pages),
+                "parsed": [
+                    page.index + 1 for page in translated.pages
+                    if page.parse_status == "parsed"
+                ],
+                "partial": [
+                    page.index + 1 for page in translated.pages
+                    if page.parse_status == "partial"
+                ],
+                "failed": [
+                    page.index + 1 for page in translated.pages
+                    if page.parse_status == "failed"
+                ],
             }
-            mineru_total_failure = bool(ir.pages) and page_summary["failed"] == page_summary["total"]
+            mineru_total_failure = (
+                bool(translated.pages)
+                and len(page_summary["failed"]) == page_summary["total"]
+            )
             no_effective_translation = mineru_total_failure or (
                 int(stats.get("total") or 0) == int(stats.get("untranslated") or 0)
             )
@@ -526,7 +538,7 @@ async def run_document_task_async(task_id: str) -> None:
         fixed_pdf_path = manifest_path.parent / layout_record["path"]
         notices = []
         if suffix == ".pdf":
-            failed_pages = int((stats.get("page_summary") or {}).get("failed") or 0)
+            failed_pages = len((stats.get("page_summary") or {}).get("failed") or [])
             if failed_pages:
                 notices.append(f"{failed_pages}页未提取到有效内容，已保留原页未翻译")
             elif fallback_events:

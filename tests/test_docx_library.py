@@ -854,12 +854,17 @@ def test_each_pdf_version_reparses_in_its_own_directory_and_uses_pdf_translator(
         parse_calls.append(parse_dir)
         assert "versions" in parse_dir.parts
         assert not any(part.startswith("parse-") for part in parse_dir.parts)
-        parse_status = "failed" if len(parse_calls) == 2 else "parsed"
-        ir = DocumentIR("mineru", "1", source_hash, 1, [PageIR(0, 100, 100, parse_status)], [
+        statuses = ["failed", "failed", "failed"] if len(parse_calls) == 2 else [
+            "parsed", "partial", "failed",
+        ]
+        ir = DocumentIR("mineru", "1", source_hash, 3, [
+            PageIR(index, 100, 100, status)
+            for index, status in enumerate(statuses)
+        ], [
             BlockIR(
                 "b1", "paragraph", 0, 0, [0, 0, 10, 10],
                 source_content="Flow meter", locked=True,
-                structured_content={"unparsed_page": parse_status == "failed"},
+                structured_content={"unparsed_page": statuses[0] == "failed"},
             )
         ])
         ir.save(parse_dir / "locked_english_ir.json")
@@ -894,12 +899,12 @@ def test_each_pdf_version_reparses_in_its_own_directory_and_uses_pdf_translator(
     first_version = db_session.get(TranslationVersion, first["version"]["id"])
     second_version = db_session.get(TranslationVersion, second["version"]["id"])
     assert first_version.stats["page_summary"] == {
-        "total": 1, "parsed": 1, "partial": 0, "failed": 0,
+        "total": 3, "parsed": [1], "partial": [2], "failed": [3],
     }
     assert first_version.stats["mineru_total_failure"] is False
     assert first_version.stats["no_effective_translation"] is False
     assert second_version.stats["page_summary"] == {
-        "total": 1, "parsed": 0, "partial": 0, "failed": 1,
+        "total": 3, "parsed": [], "partial": [], "failed": [1, 2, 3],
     }
     assert second_version.stats["mineru_total_failure"] is True
     assert second_version.stats["no_effective_translation"] is True
