@@ -329,13 +329,9 @@
     } catch (e) { msg.className = "msg err"; msg.textContent = e.message; }
     upload.disabled = false;
   };
-  async function createVersion(id, force=false) {
-    const r = await fetch(`/api/documents/${id}/translations?force=${force}`, {method:"POST"});
+  async function createVersion(id) {
+    const r = await fetch(`/api/documents/${id}/translations`, {method:"POST"});
     const out = await r.json(); if (!r.ok) throw new Error(out.detail || r.status);
-    if (out.reused && out.version.status === "done") {
-      location.href = `/documents/${id}/read/${out.version.id}`;
-      return;
-    }
     if (out.task_id) {
       const documentRow = documentsById.get(id);
       trackCreatedTask({
@@ -345,9 +341,6 @@
         filename: documentRow?.filename || "文档翻译任务",
         created_at: new Date().toISOString(),
       });
-    } else if (out.reused) {
-      msg.className = "msg";
-      msg.textContent = "该翻译任务正在进行，状态会在文档卡片中更新。";
     }
     await load();
   }
@@ -533,7 +526,8 @@
       const v=d.latest_version, done=v?.status === "done";
       const fallbackCount=Number(v?.stats?.fallback_count||0);
       const quality=v?.stats?.quality_level||"";
-      const exports=v?.package_ready?`<div class="result-links"><a href="/api/documents/${d.id}/exports/${v.id}/layout-pdf">固定版PDF</a><a href="/api/documents/${d.id}/exports/${v.id}/reader-pdf">阅读版PDF</a><a href="/api/documents/${d.id}/exports/${v.id}/word">Word</a><a href="/api/documents/${d.id}/exports/${v.id}/images">图片</a><a href="/api/documents/${d.id}/exports/${v.id}/quality-html">质量报告</a><a href="/api/documents/${d.id}/exports/${v.id}/package">完整结果包</a></div>`:"";
+      const markdown=Array.isArray(v?.artifact_roles)&&v.artifact_roles.includes("translated_markdown")?`<a href="/api/documents/${d.id}/exports/${v.id}/markdown">Markdown译文</a>`:"";
+      const exports=v?.package_ready?`<div class="result-links"><a href="/api/documents/${d.id}/exports/${v.id}/layout-pdf">固定版PDF</a><a href="/api/documents/${d.id}/exports/${v.id}/reader-pdf">阅读版PDF</a><a href="/api/documents/${d.id}/exports/${v.id}/word">Word</a><a href="/api/documents/${d.id}/exports/${v.id}/images">图片</a>${markdown}<a href="/api/documents/${d.id}/exports/${v.id}/quality-html">质量报告</a><a href="/api/documents/${d.id}/exports/${v.id}/package">完整结果包</a></div>`:"";
       const extension = String(d.filename || "").split(".").pop().toUpperCase().slice(0, 5) || "DOC";
       return `<article class="doc-card"><div class="doc-icon">${esc(extension)}</div><div class="doc-main"><h3>${esc(d.filename)}</h3>
         <p>${esc(d.owner)} · ${new Date(d.created_at).toLocaleString()}</p>
@@ -545,7 +539,7 @@
         <button class="btn ghost compact translate" data-id="${d.id}" ${v?.status === "queued" || v?.status === "running" ? "disabled" : ""}>${v?.status === "queued" || v?.status === "running" ? "翻译进行中" : (v ? "重新翻译" : "开始翻译")}</button>
         ${d.can_manage?`<button class="btn ghost compact share" data-id="${d.id}">分享</button><button class="btn ghost compact remove" data-id="${d.id}">删除</button>`:""}</div></article>`;
     }).join("");
-    list.querySelectorAll(".translate").forEach(b => b.onclick = () => createVersion(b.dataset.id, b.textContent.includes("重新")));
+    list.querySelectorAll(".translate").forEach(b => b.onclick = () => createVersion(b.dataset.id));
     list.querySelectorAll(".share").forEach(b => b.onclick = () => shareDocument(b.dataset.id).catch(e=>{msg.className="msg err";msg.textContent=e.message;}));
     list.querySelectorAll(".remove").forEach(b => b.onclick = () => deleteDocument(b.dataset.id).catch(e=>{msg.className="msg err";msg.textContent=e.message;}));
   }

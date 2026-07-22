@@ -10,6 +10,7 @@
     <a href="/api/documents/{{ document_id }}/exports/{{ version_id }}/reader-pdf">阅读版PDF</a>
     <a href="/api/documents/{{ document_id }}/exports/{{ version_id }}/word">可编辑Word</a>
     <a href="/api/documents/{{ document_id }}/exports/{{ version_id }}/images">图片对照</a>
+    {% if markdown_ready %}<a href="/api/documents/{{ document_id }}/exports/{{ version_id }}/markdown">Markdown译文</a>{% endif %}
     <a href="/api/documents/{{ document_id }}/exports/{{ version_id }}/quality-html">质量报告</a>
     <a href="/api/documents/{{ document_id }}/exports/{{ version_id }}/package">完整结果包</a>
   </div></details>{% elif pdf_ready %}<a href="/api/documents/{{ document_id }}/exports/{{ version_id }}/pdf">下载中文PDF</a>{% endif %}</div></header>

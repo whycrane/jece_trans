@@ -7,7 +7,6 @@ import hashlib
 import json
 import logging
 import shutil
-import fcntl
 import os
 import time
 from datetime import datetime, timezone
@@ -26,7 +25,7 @@ from core.document_export import (
     export_bilingual_web, export_editable_docx, export_fixed_layout_pdf,
     export_reader_pdf, FixedLayoutResult,
 )
-from core.document_images import export_image_pairs
+from core.document_images import export_image_pairs, export_original_images
 from core.document_package import (
     PackageInput, build_package, verify_manifest, verify_zip_against_manifest,
 )
@@ -37,6 +36,8 @@ from core.local_document_ir import (
     build_local_document_ir, is_local_document_suffix,
 )
 from core.document_pipeline import FOUR_MODEL_PIPELINE_VERSION, build_document_ir
+from core.pdf_markdown import export_translated_markdown
+from core.pdf_text_translation import translate_pdf_ir
 from core.production_acceptance import run_acceptance
 from core.versioned_translation import (
     glossary_fingerprint, model_fingerprint, PROMPT_VERSION,
@@ -346,8 +347,6 @@ async def run_document_task_async(task_id: str) -> None:
             or seed["expected_prompt_version"] != expected_prompt
         ):
             raise _DocumentConfigChanged
-        parse_key = _parse_fingerprint(cfg) if suffix == ".pdf" else ""
-        parse_dir = PARSE_DIR / asset_id / f"parse-{parse_key[:16]}" if parse_key else None
         final_dir = (
             PARSE_DIR / asset_id / "versions" / version_id
             if suffix == ".pdf"
@@ -368,35 +367,36 @@ async def run_document_task_async(task_id: str) -> None:
             progress("解析本地文档…", 1, 1)
         else:
             update_task(task_id, status="running", stage="准备解析…")
-            assert parse_dir is not None
-            parse_dir.mkdir(parents=True, exist_ok=True)
-            lock = (parse_dir / ".lock").open("a+b")
-            await asyncio.to_thread(fcntl.flock, lock.fileno(), fcntl.LOCK_EX)
-            try:
-                cached = parse_dir / "locked_english_ir.json"
-                if cached.is_file():
-                    candidate = DocumentIR.load(cached)
-                    if candidate.source_hash == source_hash and all(
-                        block.locked for block in candidate.blocks
-                    ):
-                        progress("复用已有解析结果…", 1, 1)
-                        ir = candidate
-                    else:
-                        ir = await build_document_ir(src, parse_dir, source_hash, cfg, progress, cancel)
-                else:
-                    ir = await build_document_ir(src, parse_dir, source_hash, cfg, progress, cancel)
-            finally:
-                fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
-                lock.close()
-            ir_path = parse_dir / "locked_english_ir.json"
+            ir = await build_document_ir(src, out_dir, source_hash, cfg, progress, cancel)
+            ir_path = out_dir / "locked_english_ir.json"
         if cancel():
             raise asyncio.CancelledError
-        if parse_dir is not None and (parse_dir / "assets").is_dir():
-            shutil.copytree(parse_dir / "assets", out_dir / "assets", dirs_exist_ok=True)
-        translated, stats = await translate_ir(
-            ir, progress, cancel, out_dir / "raw_responses",
-            cfg=cfg, glossary=glossary_snapshot, allow_partial_delivery=True,
-        )
+        if suffix == ".pdf":
+            translated, stats = await translate_pdf_ir(
+                ir, progress, cancel, out_dir / "raw_responses",
+                cfg=cfg, glossary=glossary_snapshot,
+            )
+        else:
+            translated, stats = await translate_ir(
+                ir, progress, cancel, out_dir / "raw_responses",
+                cfg=cfg, glossary=glossary_snapshot, allow_partial_delivery=True,
+            )
+        if suffix == ".pdf":
+            page_summary = {
+                "total": len(ir.pages),
+                "parsed": sum(page.parse_status == "parsed" for page in ir.pages),
+                "partial": sum(page.parse_status == "partial" for page in ir.pages),
+                "failed": sum(page.parse_status == "failed" for page in ir.pages),
+            }
+            mineru_total_failure = bool(ir.pages) and page_summary["failed"] == page_summary["total"]
+            no_effective_translation = mineru_total_failure or (
+                int(stats.get("total") or 0) == int(stats.get("untranslated") or 0)
+            )
+            stats.update({
+                "page_summary": page_summary,
+                "mineru_total_failure": mineru_total_failure,
+                "no_effective_translation": no_effective_translation,
+            })
         fallback_events = [
             {
                 "service": event.service,
@@ -418,32 +418,46 @@ async def run_document_task_async(task_id: str) -> None:
         reader_path = out_dir / "reader.pdf"
         word_path = out_dir / "translated.docx"
         images_dir = out_dir / "images"
+        markdown_path = out_dir / "translated.md" if suffix == ".pdf" else None
         web_dir = out_dir / "bilingual-web"
         completed_exports = 0
+        export_total = 6 if suffix == ".pdf" else 5
         export_lock = asyncio.Lock()
 
         async def run_export(stage_name, function, *args, **kwargs):
             nonlocal completed_exports
-            update_task(task_id, status="running", stage=stage_name, done=completed_exports, total=5)
+            update_task(
+                task_id, status="running", stage=stage_name,
+                done=completed_exports, total=export_total,
+            )
             result = await asyncio.to_thread(function, *args, **kwargs)
             async with export_lock:
                 completed_exports += 1
                 update_task(
                     task_id, status="running", stage=stage_name,
-                    done=completed_exports, total=5,
+                    done=completed_exports, total=export_total,
                 )
             return result
 
         layout_export = export_fixed_layout_pdf if suffix == ".pdf" else _export_reflow_layout_pdf
         layout_args = (translated, src, layout_path) if suffix == ".pdf" else (translated, layout_path)
         layout_kwargs = {} if suffix == ".pdf" else {"base_dir": out_dir}
+        image_export = export_original_images if suffix == ".pdf" else export_image_pairs
+        image_stage = "整理原始图片…" if suffix == ".pdf" else "生成中文图片…"
         layout, reader, word, images, web = await asyncio.gather(
             run_export("生成中文原版式PDF…", layout_export, *layout_args, **layout_kwargs),
             run_export("生成中文阅读版PDF…", export_reader_pdf, translated, reader_path, base_dir=out_dir),
             run_export("生成可编辑Word…", export_editable_docx, translated, word_path, base_dir=out_dir),
-            run_export("生成中文图片…", export_image_pairs, translated, images_dir, base_dir=out_dir),
+            run_export(image_stage, image_export, translated, images_dir, base_dir=out_dir),
             run_export("生成双语网页…", export_bilingual_web, translated, web_dir, base_dir=out_dir),
         )
+        if markdown_path is not None:
+            await run_export(
+                "生成Markdown译文…",
+                export_translated_markdown,
+                translated,
+                markdown_path,
+            )
         if cancel():
             raise asyncio.CancelledError
         required_artifacts = {
@@ -453,6 +467,8 @@ async def run_document_task_async(task_id: str) -> None:
             "images": images.image_map,
             "bilingual_web": web,
         }
+        if markdown_path is not None:
+            required_artifacts["translated_markdown"] = markdown_path
         quality = evaluate_release(
             translated,
             required_artifacts=required_artifacts,
@@ -469,19 +485,22 @@ async def run_document_task_async(task_id: str) -> None:
         })
         stats.update(quality)
         update_task(task_id, status="running", stage="核验并打包结果…", done=0, total=1)
+        package_artifacts = {
+            "source": src,
+            "layout_pdf": layout.path,
+            "reader_pdf": reader,
+            "editable_docx": word,
+            "bilingual_web": web,
+            "images": images.image_map,
+        }
+        if markdown_path is not None:
+            package_artifacts["translated_markdown"] = markdown_path
         package = await asyncio.to_thread(
             build_package,
             PackageInput(
                 source_name=src.name,
                 source_root=DATA_DIR,
-                artifacts={
-                    "source": src,
-                    "layout_pdf": layout.path,
-                    "reader_pdf": reader,
-                    "editable_docx": word,
-                    "bilingual_web": web,
-                    "images": images.image_map,
-                },
+                artifacts=package_artifacts,
                 quality=quality,
                 versions={"workflow": expected_pipeline, **_public_model_versions(cfg)},
             ),
@@ -497,8 +516,7 @@ async def run_document_task_async(task_id: str) -> None:
         if final_dir.exists():
             raise RuntimeError("翻译版本发布目录已存在")
         out_dir.rename(final_dir)
-        if local_document:
-            ir_path = final_dir / ir_path.relative_to(out_dir)
+        ir_path = final_dir / ir_path.relative_to(out_dir)
         translated_path = final_dir / translated_path.relative_to(out_dir)
         manifest_path = final_dir / package.manifest.relative_to(out_dir)
         zip_path = final_dir / package.zip_path.relative_to(out_dir)
@@ -506,7 +524,17 @@ async def run_document_task_async(task_id: str) -> None:
         manifest_data = json.loads(manifest_path.read_text(encoding="utf-8"))
         layout_record = next(item for item in manifest_data["artifacts"] if item["role"] == "layout_pdf")
         fixed_pdf_path = manifest_path.parent / layout_record["path"]
-        notices = [f"{len(fallback_events)}次调用失败，已使用兜底解析"] if fallback_events else []
+        notices = []
+        if suffix == ".pdf":
+            failed_pages = int((stats.get("page_summary") or {}).get("failed") or 0)
+            if failed_pages:
+                notices.append(f"{failed_pages}页未提取到有效内容，已保留原页未翻译")
+            elif fallback_events:
+                notices.append(f"{len(fallback_events)}次处理未完成，已保留对应原文")
+            if stats.get("no_effective_translation"):
+                notices.append("未提取到有效可译内容，译文中展示原文")
+        elif fallback_events:
+            notices.append(f"{len(fallback_events)}次调用失败，已使用兜底解析")
         if stats.get("untranslated"):
             notices.append(f"{int(stats['untranslated'])}个单元未译，已保留原文待复核")
         stage = f"完成（{'；'.join(notices)}）" if notices else "完成"
@@ -803,22 +831,6 @@ async def run_engineering_excel_task_async(task_id: str) -> None:
 
 def run_engineering_excel_task(task_id: str) -> None:
     asyncio.run(run_engineering_excel_task_async(task_id))
-
-
-def _parse_fingerprint(cfg: dict) -> str:
-    roles = ("mineru_api", "translation_model")
-    profiles = cfg.get("model_profiles") or {}
-    allowed = {"enabled", "model", "base_url", "backend", "engine", "service_kind", "timeout", "concurrency"}
-    safe = {
-        role: {
-            **{key: value for key, value in (profiles.get(role) or {}).items() if key in allowed},
-            "api_key_fingerprint": hashlib.sha256(
-                str((profiles.get(role) or {}).get("api_key") or "").encode()
-            ).hexdigest(),
-        }
-        for role in roles
-    }
-    return hashlib.sha256(json.dumps(safe, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
 
 
 def _public_model_versions(cfg: dict) -> dict[str, str]:

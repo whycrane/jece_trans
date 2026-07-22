@@ -211,7 +211,7 @@ def test_worker_recovers_when_success_commit_raises_after_commit(
     client = _client(db_session, library_env.alice)
     document_id = _upload(client).json()["document_id"]
     created = client.post(f"/api/documents/{document_id}/translations").json()
-    monkeypatch.setattr(worker, "translate_layout_docx", _fake_translate)
+    monkeypatch.setattr(worker, "translate_ir", _fake_translate_ir)
 
     raised = False
 
@@ -255,7 +255,7 @@ def test_worker_preserves_outputs_and_retries_when_completion_cannot_be_verified
     document_id = _upload(client).json()["document_id"]
     created = client.post(f"/api/documents/{document_id}/translations").json()
     asset_id = db_session.get(TranslationVersion, created["version"]["id"]).asset_id
-    monkeypatch.setattr(worker, "translate_layout_docx", _fake_translate)
+    monkeypatch.setattr(worker, "translate_ir", _fake_translate_ir)
     monkeypatch.setattr(
         worker, "_finish_document_success",
         lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError("commit outcome unknown")),
@@ -299,7 +299,7 @@ def test_worker_marks_committed_completion_error_when_published_file_is_missing(
     client = _client(db_session, library_env.alice)
     document_id = _upload(client).json()["document_id"]
     created = client.post(f"/api/documents/{document_id}/translations").json()
-    monkeypatch.setattr(worker, "translate_layout_docx", _fake_translate)
+    monkeypatch.setattr(worker, "translate_ir", _fake_translate_ir)
     raised = False
 
     def remove_published_file_then_raise(session):
@@ -330,16 +330,17 @@ def test_worker_marks_committed_completion_error_when_published_file_is_missing(
     assert "connection" not in task.error
 
 
-def test_docx_share_download_revoke_and_guessed_ids_are_404(db_session, library_env):
+def test_docx_share_download_revoke_and_guessed_ids_are_404(
+    db_session, library_env, monkeypatch,
+):
     owner = _client(db_session, library_env.alice)
     document_id = _upload(owner).json()["document_id"]
     document = db_session.get(UserDocument, document_id)
-    root = library_env.outputs / "documents" / document.asset_id / "version"
-    root.mkdir(parents=True)
-    output = root / "translated.docx"; output.write_bytes(_docx_bytes("Chinese"))
-    version = TranslationVersion(id="version", asset_id=document.asset_id, created_by_id=library_env.alice.id,
-                                 signature="a" * 64, status="done", output_path=str(output))
-    db_session.add(version); db_session.commit()
+    created = owner.post(f"/api/documents/{document_id}/translations").json()
+    monkeypatch.setattr(worker, "translate_ir", _fake_translate_ir)
+    asyncio.run(worker.run_document_task_async(created["task_id"]))
+    db_session.expire_all()
+    version = db_session.get(TranslationVersion, created["version"]["id"])
     owner.post(f"/api/documents/{document_id}/shares", data={"username": "bob"})
     bob = _client(db_session, library_env.bob)
     url = f"/api/documents/{document_id}/translations/{version.id}/download"
@@ -424,20 +425,22 @@ def test_download_rejects_wrong_asset_queued_traversal_and_symlink(db_session, l
     assert client.get(f"{base}/{queued.id}/download").status_code == 404
 
 
-def test_signature_reuse_and_model_change_creates_new_version(db_session, library_env):
+def test_every_pdf_translation_request_creates_a_fresh_version(db_session, library_env):
     client = _client(db_session, library_env.alice)
-    document_id = _upload(client).json()["document_id"]
+    document_id = _upload(client, name="source.pdf", payload=_pdf_bytes()).json()["document_id"]
     first = client.post(f"/api/documents/{document_id}/translations").json()
-    reused = client.post(f"/api/documents/{document_id}/translations").json()
-    assert reused["reused"] and reused["version"]["id"] == first["version"]["id"]
-    library_env.cfg["model_profiles"]["translation_model"]["model"] = "translate-b"
-    changed = client.post(f"/api/documents/{document_id}/translations").json()
-    assert not changed["reused"] and changed["version"]["id"] != first["version"]["id"]
+    second = client.post(f"/api/documents/{document_id}/translations").json()
+    forced = client.post(f"/api/documents/{document_id}/translations?force=true").json()
+
+    assert first["reused"] is second["reused"] is forced["reused"] is False
+    assert len({first["version"]["id"], second["version"]["id"], forced["version"]["id"]}) == 3
+    assert len({first["task_id"], second["task_id"], forced["task_id"]}) == 3
     actions = db_session.scalars(select(AuditEvent.action)).all()
-    assert "translation_create" in actions and "translation_reuse" in actions
+    assert actions.count("translation_create") == 3
+    assert "translation_reuse" not in actions
 
 
-def test_soft_deleted_signature_is_safely_resurrected(db_session, library_env):
+def test_soft_deleted_version_is_not_resurrected(db_session, library_env):
     client = _client(db_session, library_env.alice)
     document_id = _upload(client).json()["document_id"]
     first = client.post(f"/api/documents/{document_id}/translations").json()
@@ -447,13 +450,13 @@ def test_soft_deleted_signature_is_safely_resurrected(db_session, library_env):
     db_session.commit()
     resurrected = client.post(f"/api/documents/{document_id}/translations")
     assert resurrected.status_code == 200 and not resurrected.json()["reused"]
-    assert resurrected.json()["version"]["id"] == version.id
+    assert resurrected.json()["version"]["id"] != version.id
     db_session.expire_all(); current = db_session.get(TranslationVersion, version.id)
-    assert current.status == "queued" and current.deleted_at is None
-    assert not current.output_path and not current.error and current.stats == {}
+    assert current.status == "done" and current.deleted_at is not None
+    assert current.output_path == "/old/private/output.docx"
 
 
-def test_concurrent_signature_creation_has_one_version_task_and_enqueue(tmp_path, monkeypatch):
+def test_concurrent_translation_requests_create_independent_versions(tmp_path, monkeypatch):
     engine = create_engine(
         f"sqlite:///{tmp_path / 'race.db'}", connect_args={"check_same_thread": False, "timeout": 10}
     )
@@ -515,11 +518,13 @@ def test_concurrent_signature_creation_has_one_version_task_and_enqueue(tmp_path
         app.dependency_overrides.clear()
     assert not errors and all(not thread.is_alive() for thread in threads)
     assert sorted(response.status_code for response in responses) == [200, 200]
-    assert sorted(response.json()["reused"] for response in responses) == [False, True]
+    assert [response.json()["reused"] for response in responses] == [False, False]
+    assert len({response.json()["version"]["id"] for response in responses}) == 2
+    assert len({response.json()["task_id"] for response in responses}) == 2
     with factory() as db:
-        assert len(db.scalars(select(TranslationVersion)).all()) == 1
-        assert len(db.scalars(select(TaskRecord)).all()) == 1
-    assert enqueue_count == 1
+        assert len(db.scalars(select(TranslationVersion)).all()) == 2
+        assert len(db.scalars(select(TaskRecord)).all()) == 2
+    assert enqueue_count == 2
     engine.dispose()
 
 
@@ -572,7 +577,7 @@ def test_pdf_upload_and_unsupported_docx_reader_are_explicit(db_session, library
     version = TranslationVersion(asset_id=document.asset_id, created_by_id=library_env.alice.id,
                                  signature="d" * 64, status="done")
     db_session.add(version); db_session.commit()
-    assert client.get(f"/api/documents/{docx_id}/read/{version.id}").status_code == 409
+    assert client.get(f"/api/documents/{docx_id}/read/{version.id}").status_code == 404
     assert client.post(f"/api/documents/{docx_id}/exports", json={"version_id": version.id}).status_code == 409
 
 
@@ -594,9 +599,10 @@ def test_pdf_download_isolated_per_version_and_old_route_uses_same_guard(db_sess
     first_root = library_env.parsed / document.asset_id / "versions" / first.id
     first_root.mkdir(parents=True); first_file = first_root / "translated.pdf"; first_file.write_bytes(_pdf_bytes())
     first.pdf_path = str(first_file); db_session.commit()
-    assert client.get(unified).status_code == client.get(legacy).status_code == 200
+    assert client.get(unified).status_code == client.get(legacy).status_code == 404
     first.status = "queued"; db_session.commit()
-    assert client.get(unified).status_code == client.get(legacy).status_code == 409
+    assert client.get(unified).status_code == 409
+    assert client.get(legacy).status_code == 404
     first.status = "done"
     first.deleted_at = utcnow(); db_session.commit()
     assert client.get(unified).status_code == client.get(legacy).status_code == 404
@@ -641,12 +647,16 @@ def test_authenticated_complete_package_download_uses_verified_manifest(db_sessi
         "editable_docx": work / "translated.docx",
         "bilingual_web": work / "web/index.html",
         "images": work / "images/image-map.json",
+        "translated_markdown": work / "translated.md",
     }
     artifacts["layout_pdf"].write_bytes(_pdf_bytes())
     artifacts["reader_pdf"].write_bytes(_pdf_bytes())
     Document().save(artifacts["editable_docx"])
     artifacts["bilingual_web"].parent.mkdir(); artifacts["bilingual_web"].write_text("<!doctype html>中文")
     artifacts["images"].parent.mkdir(); artifacts["images"].write_text('{"images":[]}')
+    artifacts["translated_markdown"].write_text(
+        "<!-- page:1 -->\n\n## 第 1 页\n\n流量计\n", encoding="utf-8",
+    )
     package = build_package(PackageInput(
         source_name="source.pdf", source_root=library_env.data,
         artifacts=artifacts, quality={"status": "pass"}, versions={"workflow": "test"},
@@ -655,7 +665,7 @@ def test_authenticated_complete_package_download_uses_verified_manifest(db_sessi
         asset_id=document.asset_id, created_by_id=library_env.alice.id,
         signature="9" * 64, status="done", output_path=str(package.zip_path),
         package_manifest_path=str(package.manifest), pdf_path=str(artifacts["layout_pdf"]),
-        stats={"quality_level": "可靠"},
+        stats={"quality_level": "可靠", "package_verified": True},
     )
     db_session.add(version); db_session.commit()
 
@@ -664,6 +674,61 @@ def test_authenticated_complete_package_download_uses_verified_manifest(db_sessi
     assert downloaded.status_code == 200
     assert downloaded.headers["content-type"] == "application/zip"
     assert downloaded.content.startswith(b"PK")
+
+    markdown = client.get(f"/api/documents/{document.id}/exports/{version.id}/markdown")
+    assert markdown.status_code == 200
+    assert markdown.headers["content-type"].startswith("text/markdown")
+    assert "流量计" in markdown.text
+    assert "%E4%B8%AD%E6%96%87%E8%AF%91%E6%96%87.md" in markdown.headers["content-disposition"]
+
+    detail = client.get(f"/api/documents/{document.id}").json()
+    public_version = next(item for item in detail["versions"] if item["id"] == version.id)
+    assert "translated_markdown" in public_version["artifact_roles"]
+    reader = client.get(f"/documents/{document.id}/read/{version.id}")
+    assert reader.status_code == 200
+    assert f"/exports/{version.id}/markdown" in reader.text
+
+
+def test_reader_hides_markdown_link_when_verified_package_has_no_markdown(
+    db_session, library_env,
+):
+    client = _client(db_session, library_env.alice)
+    response = client.post("/api/documents", files={"file": ("source.pdf", _pdf_bytes())})
+    document = db_session.get(UserDocument, response.json()["document_id"])
+    source = Path(db_session.get(Asset, document.asset_id).storage_path)
+    work = library_env.parsed / document.asset_id / "package-without-markdown"
+    work.mkdir(parents=True)
+    artifacts = {
+        "source": source,
+        "layout_pdf": work / "layout.pdf", "reader_pdf": work / "reader.pdf",
+        "editable_docx": work / "translated.docx",
+        "bilingual_web": work / "web/index.html",
+        "images": work / "images/image-map.json",
+    }
+    artifacts["layout_pdf"].write_bytes(_pdf_bytes())
+    artifacts["reader_pdf"].write_bytes(_pdf_bytes())
+    Document().save(artifacts["editable_docx"])
+    artifacts["bilingual_web"].parent.mkdir()
+    artifacts["bilingual_web"].write_text("<!doctype html>中文", encoding="utf-8")
+    artifacts["images"].parent.mkdir()
+    artifacts["images"].write_text('{"images":[]}', encoding="utf-8")
+    package = build_package(PackageInput(
+        source_name="source.pdf", source_root=library_env.data,
+        artifacts=artifacts, quality={"status": "pass"}, versions={"workflow": "test"},
+    ), work / "publish")
+    version = TranslationVersion(
+        asset_id=document.asset_id, created_by_id=library_env.alice.id,
+        signature="a" * 64, status="done", output_path=str(package.zip_path),
+        package_manifest_path=str(package.manifest), pdf_path=str(artifacts["layout_pdf"]),
+        stats={"package_verified": True},
+    )
+    db_session.add(version)
+    db_session.commit()
+
+    reader = client.get(f"/documents/{document.id}/read/{version.id}")
+
+    assert reader.status_code == 200
+    assert f"/exports/{version.id}/markdown" not in reader.text
 
 @pytest.mark.parametrize("failure_point", ["register", "commit"])
 def test_failed_upload_registration_compensates_new_blob(db_session, library_env, monkeypatch, failure_point):
@@ -714,7 +779,7 @@ def test_queued_docx_rejects_changed_config_without_output(db_session, library_e
         nonlocal called
         called = True
         raise AssertionError
-    monkeypatch.setattr(worker, "translate_layout_docx", must_not_run)
+    monkeypatch.setattr(worker, "translate_ir", must_not_run)
     library_env.cfg["model_profiles"]["translation_model"]["model"] = "changed-after-queue"
     asyncio.run(worker.run_document_task_async(created["task_id"]))
     db_session.expire_all()
@@ -730,13 +795,13 @@ def test_running_docx_uses_one_frozen_config_snapshot(db_session, library_env, m
     document_id = _upload(client).json()["document_id"]
     created = client.post(f"/api/documents/{document_id}/translations").json()
     observed = []
-    async def inspect_config(*args, services, **kwargs):
-        observed.append(services.cfg["model_profiles"]["translation_model"]["model"])
+    async def inspect_config(ir, *args, cfg, glossary, **kwargs):
+        observed.append(cfg["model_profiles"]["translation_model"]["model"])
         library_env.cfg["model_profiles"]["translation_model"]["model"] = "mutated-during-run"
         await asyncio.sleep(0)
-        observed.append(services.cfg["model_profiles"]["translation_model"]["model"])
-        return await _fake_translate(*args, services=services, **kwargs)
-    monkeypatch.setattr(worker, "translate_layout_docx", inspect_config)
+        observed.append(cfg["model_profiles"]["translation_model"]["model"])
+        return await _fake_translate_ir(ir, *args, cfg=cfg, glossary=glossary, **kwargs)
+    monkeypatch.setattr(worker, "translate_ir", inspect_config)
     asyncio.run(worker.run_document_task_async(created["task_id"]))
     assert observed == ["translate-a", "translate-a"]
 
@@ -773,42 +838,72 @@ def test_queued_pdf_rejects_changed_snapshot(db_session, library_env, monkeypatc
     assert task.error == "配置已变化，请新建翻译版本"
 
 
-def test_running_pdf_uses_frozen_cfg_and_glossary(db_session, library_env, monkeypatch):
+def test_each_pdf_version_reparses_in_its_own_directory_and_uses_pdf_translator(
+    db_session, library_env, monkeypatch,
+):
     client = _client(db_session, library_env.alice)
-    _document_id, created = _create_pdf_translation(client, db_session)
+    document_id, first = _create_pdf_translation(client, db_session)
+    second = client.post(f"/api/documents/{document_id}/translations").json()
     glossary_state = {}
     monkeypatch.setattr(worker, "load_glossary", lambda: dict(glossary_state))
-    observed = []
+    parse_calls = []
+    translation_calls = []
 
     async def build(_src, parse_dir, source_hash, cfg, _progress, _cancelled):
-        observed.append((cfg["model_profiles"]["translation_model"]["model"], dict(glossary_state)))
-        library_env.cfg["model_profiles"]["translation_model"]["model"] = "mutated-during-pdf"
-        glossary_state["flow meter"] = "流量计"
-        ir = DocumentIR("fake", "1", source_hash, 1, [PageIR(0, 100, 100)], [
+        parse_dir = Path(parse_dir)
+        parse_calls.append(parse_dir)
+        assert "versions" in parse_dir.parts
+        assert not any(part.startswith("parse-") for part in parse_dir.parts)
+        parse_status = "failed" if len(parse_calls) == 2 else "parsed"
+        ir = DocumentIR("mineru", "1", source_hash, 1, [PageIR(0, 100, 100, parse_status)], [
             BlockIR(
                 "b1", "paragraph", 0, 0, [0, 0, 10, 10],
                 source_content="Flow meter", locked=True,
+                structured_content={"unparsed_page": parse_status == "failed"},
             )
         ])
-        ir.save(Path(parse_dir) / "locked_english_ir.json")
+        ir.save(parse_dir / "locked_english_ir.json")
         return ir
 
-    async def translate(ir, _progress, _cancelled, _raw, *, cfg, glossary):
-        observed.append((cfg["model_profiles"]["translation_model"]["model"], dict(glossary)))
-        ir.blocks[0].translation = "流量计"
-        ir.blocks[0].translation_status = "done"
-        return ir, {"total": 1, "failed": 0}
+    async def translate_pdf(ir, _progress, _cancelled, raw_dir, *, cfg, glossary):
+        translation_calls.append(Path(raw_dir))
+        failed_page = ir.pages[0].parse_status == "failed"
+        ir.blocks[0].translation = "Flow meter" if failed_page else "流量计"
+        ir.blocks[0].translation_status = "source_fallback" if failed_page else "translated"
+        return ir, {"total": 1, "failed": int(failed_page), "untranslated": int(failed_page)}
 
-    def export(_ir, _out_dir, target):
-        Path(target).write_bytes(_pdf_bytes()); return Path(target)
+    async def must_not_use_local_translator(*_args, **_kwargs):
+        raise AssertionError("PDF 不应调用本地文档翻译器")
 
     monkeypatch.setattr(worker, "build_document_ir", build)
-    monkeypatch.setattr(worker, "translate_ir", translate)
-    monkeypatch.setattr(worker, "export_pdf", export)
-    asyncio.run(worker.run_document_task_async(created["task_id"]))
+    monkeypatch.setattr(worker, "translate_pdf_ir", translate_pdf)
+    monkeypatch.setattr(worker, "translate_ir", must_not_use_local_translator)
+    asyncio.run(worker.run_document_task_async(first["task_id"]))
+    asyncio.run(worker.run_document_task_async(second["task_id"]))
     db_session.expire_all()
-    assert observed == [("translate-a", {}), ("translate-a", {})]
-    assert db_session.get(TaskRecord, created["task_id"]).status == "done"
+    assert len(parse_calls) == 2 and parse_calls[0] != parse_calls[1]
+    assert first["version"]["id"] in parse_calls[0].name
+    assert second["version"]["id"] in parse_calls[1].name
+    assert len(translation_calls) == 2
+    assert db_session.get(TaskRecord, first["task_id"]).status == "done"
+    assert db_session.get(TaskRecord, second["task_id"]).status == "done"
+    for created in (first, second):
+        version = db_session.get(TranslationVersion, created["version"]["id"])
+        manifest = json.loads(Path(version.package_manifest_path).read_text(encoding="utf-8"))
+        assert "translated_markdown" in {item["role"] for item in manifest["artifacts"]}
+    first_version = db_session.get(TranslationVersion, first["version"]["id"])
+    second_version = db_session.get(TranslationVersion, second["version"]["id"])
+    assert first_version.stats["page_summary"] == {
+        "total": 1, "parsed": 1, "partial": 0, "failed": 0,
+    }
+    assert first_version.stats["mineru_total_failure"] is False
+    assert first_version.stats["no_effective_translation"] is False
+    assert second_version.stats["page_summary"] == {
+        "total": 1, "parsed": 0, "partial": 0, "failed": 1,
+    }
+    assert second_version.stats["mineru_total_failure"] is True
+    assert second_version.stats["no_effective_translation"] is True
+    assert "保留原页未翻译" in db_session.get(TaskRecord, second["task_id"]).stage
 
 
 @pytest.mark.parametrize("failing_loader", ["config", "glossary"])
@@ -965,9 +1060,9 @@ def test_worker_duplicate_delivery_cancel_and_error_are_safe(db_session, library
     async def counted(*args, **kwargs):
         nonlocal calls
         calls += 1
-        return await _fake_translate(*args, **kwargs)
+        return await _fake_translate_ir(*args, **kwargs)
 
-    monkeypatch.setattr(worker, "translate_layout_docx", counted)
+    monkeypatch.setattr(worker, "translate_ir", counted)
     asyncio.run(worker.run_document_task_async(created["task_id"]))
     db_session.expire_all()
     first_result = dict(db_session.get(TaskRecord, created["task_id"]).result)
@@ -983,7 +1078,7 @@ def test_worker_duplicate_delivery_cancel_and_error_are_safe(db_session, library
     third = client.post(f"/api/documents/{document_id}/translations", params={"force": "true"}).json()
     async def fail(*_args, **_kwargs):
         raise RuntimeError("/private/path api_key=secret")
-    monkeypatch.setattr(worker, "translate_layout_docx", fail)
+    monkeypatch.setattr(worker, "translate_ir", fail)
     asyncio.run(worker.run_document_task_async(third["task_id"])); db_session.expire_all()
     failed = db_session.get(TaskRecord, third["task_id"])
     assert failed.status == "error" and "private" not in failed.error and "secret" not in failed.error

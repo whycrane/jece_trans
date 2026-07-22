@@ -223,9 +223,11 @@ def test_package_contains_required_artifacts_and_verified_hashes(tmp_path):
 
 def test_package_accepts_utf8_text_as_source_artifact(tmp_path):
     result = build_package(_package_input(tmp_path, source_suffix=".md"), tmp_path / "publish")
+    manifest = json.loads(result.manifest.read_text(encoding="utf-8"))
 
     assert verify_manifest(result.manifest).ok is True
     assert (result.root / "source/source.md").read_text(encoding="utf-8") == "Flow meter"
+    assert "translated_markdown" not in {item["role"] for item in manifest["artifacts"]}
 
 
 def test_package_accepts_optional_translated_markdown(tmp_path):

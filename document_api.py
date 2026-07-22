@@ -15,7 +15,6 @@ from urllib.parse import quote
 from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
 from sqlalchemy import func, or_, select
-from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 import config_store
@@ -58,6 +57,7 @@ EXPORT_ROLES = {
     "images": "images",
     "quality-html": "quality_html",
     "quality-json": "quality_json",
+    "markdown": "translated_markdown",
 }
 
 
@@ -207,54 +207,25 @@ async def create_translation(
 ):
     doc = require_document(db, user, document_id, write=True)
     asset = db.get(Asset, doc.asset_id)
-    signature, model_fp, glossary_fp = _provisional_signature(asset)
-    # Serialize resurrection of a soft-deleted signature on PostgreSQL.  When
-    # no row exists, the unique constraint plus IntegrityError winner path
-    # below resolves concurrent inserts.
-    existing = db.scalar(select(TranslationVersion).where(
-        TranslationVersion.asset_id == asset.id, TranslationVersion.signature == signature,
-    ).with_for_update())
-    if existing and existing.deleted_at is None and not force and existing.status in {"queued", "running", "done"}:
-        db.add(AuditEvent(actor_id=user.id, action="translation_reuse", asset_id=asset.id,
-                          metadata_json={"version_id": existing.id}))
-        return {"reused": True, "version": _version(existing)}
-    resurrect = bool(existing and existing.deleted_at is not None and not force)
-    if force or (existing and not resurrect):
-        signature = hashlib.sha256(f"{signature}:{user.id}:{new_id()}".encode()).hexdigest()
-    if resurrect:
-        version = existing
-        version.created_by_id, version.created_at = user.id, utcnow()
-        version.status, version.deleted_at, version.error = "queued", None, ""
-        version.model_fingerprint, version.glossary_version = model_fp, glossary_fp
-        version.parser_version = (
+    base_signature, model_fp, glossary_fp = _provisional_signature(asset)
+    version_id = new_id()
+    signature = hashlib.sha256(
+        f"{base_signature}:{user.id}:{version_id}".encode()
+    ).hexdigest()
+    version = TranslationVersion(
+        id=version_id,
+        asset_id=asset.id,
+        created_by_id=user.id,
+        signature=signature,
+        status="queued",
+        model_fingerprint=model_fp,
+        glossary_version=glossary_fp,
+        parser_version=(
             LOCAL_DOCUMENT_PIPELINE_VERSION if is_local_document_suffix(asset.suffix) else ""
-        )
-        version.ir_path = version.translated_ir_path = version.pdf_path = version.output_path = ""
-        version.package_manifest_path = ""
-        version.stats = {}
-    else:
-        version = TranslationVersion(
-            asset_id=asset.id, created_by_id=user.id, signature=signature, status="queued",
-            model_fingerprint=model_fp, glossary_version=glossary_fp,
-            parser_version=(
-                LOCAL_DOCUMENT_PIPELINE_VERSION if is_local_document_suffix(asset.suffix) else ""
-            ),
-        )
-        db.add(version)
-    try:
-        db.flush()
-    except IntegrityError:
-        db.rollback()
-        winner = db.scalar(select(TranslationVersion).where(
-            TranslationVersion.asset_id == asset.id,
-            TranslationVersion.signature == signature,
-        ))
-        if winner and winner.deleted_at is None and winner.status in {"queued", "running", "done"}:
-            db.add(AuditEvent(actor_id=user.id, action="translation_reuse", asset_id=asset.id,
-                              metadata_json={"version_id": winner.id}))
-            db.commit()
-            return {"reused": True, "version": _version(winner)}
-        raise HTTPException(409, "相同翻译版本正在创建，请刷新后重试") from None
+        ),
+    )
+    db.add(version)
+    db.flush()
     task = create_task(db, kind="document_translation", user_id=user.id, document_id=doc.id, version_id=version.id)
     task.result = {
         "pipeline_version": (
@@ -395,10 +366,21 @@ async def reader_page(request: Request, document_id: str, version_id: str,
         raise HTTPException(404, "翻译版本不存在")
     db.add(AuditEvent(actor_id=user.id, action="reader_open", asset_id=doc.asset_id,
                       metadata_json={"version_id": version.id}))
+    markdown_ready = False
+    if _package_ready(version):
+        try:
+            _manifest_path, manifest = _load_verified_manifest(version.package_manifest_path)
+            markdown_ready = any(
+                isinstance(item, dict) and item.get("role") == "translated_markdown"
+                for item in manifest.get("artifacts", [])
+            )
+        except HTTPException:
+            markdown_ready = False
     return _templates(request).TemplateResponse(request, "library_reader.html", {
         "document_id": doc.id, "version_id": version.id, "filename": doc.filename,
         "pdf_ready": bool(version.pdf_path and Path(version.pdf_path).is_file()),
         "package_ready": _package_ready(version),
+        "markdown_ready": markdown_ready,
     })
 
 
@@ -647,6 +629,7 @@ async def download_export(
             "images": "application/zip",
             "quality-html": "text/html; charset=utf-8",
             "quality-json": "application/json; charset=utf-8",
+            "markdown": "text/markdown; charset=utf-8",
         }[export_role]
     if not path.is_file():
         raise HTTPException(404, "结果文件不存在")
@@ -699,6 +682,7 @@ def _download_name(filename: str, role: str, path: Path) -> str:
         "reader-pdf": "完整阅读版", "word": "可编辑中文版",
         "images": "图片对照", "quality-html": "质量报告",
         "quality-json": "质量数据",
+        "markdown": "中文译文",
     }
     return f"{stem}_{labels.get(role, '翻译结果')}{path.suffix}"
 
