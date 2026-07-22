@@ -8,6 +8,46 @@ import core.doc_translator as doc_translator
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def test_active_docs_describe_full_mineru_plain_text_translation_contract():
+    paths = (
+        "AGENTS.md",
+        "CLAUDE.md",
+        "README.md",
+        "docs/DOCKPILOT_DEPLOYMENT.md",
+        "web/templates/admin.html",
+    )
+    documents = {
+        path: (ROOT / path).read_text(encoding="utf-8")
+        for path in paths
+    }
+    contract = "\n".join(documents.values())
+
+    assert "MinerU 整篇" in contract or "MinerU整篇" in contract
+    assert "翻译模型" in contract
+    for phrase in ("多模态翻译模型", "异常页才", "按页读图兜底"):
+        assert all(phrase not in text for text in documents.values())
+    for vendor_name in ("混元", "hy-mt", "Hunyuan", "Qwen"):
+        assert all(vendor_name.lower() not in text.lower() for text in documents.values())
+
+    for statement in (
+        "每次任务整篇解析 PDF",
+        "只处理英译中纯文本",
+        "每次翻译请求都创建全新的解析与翻译版本",
+        "不检查或复用历史译文",
+        "不共享 PDF 解析缓存",
+        "图片保持原样，不翻译图片",
+        "本页未提取到有效内容，当前显示原始页面，未翻译",
+        "其他页面继续处理",
+        "右侧译文",
+        "单向同步到左侧 PDF",
+        "固定英文样例",
+        "受保护的工程标记",
+        "不测试视觉能力",
+    ):
+        assert statement in contract
+    assert "Markdown" in contract and "页码" in contract and "页面状态" in contract
+
+
 def test_docx_has_single_layout_word_contract_and_pdf_modes_are_grouped():
     template = (ROOT / "web/templates/document.html").read_text(encoding="utf-8")
     script = (ROOT / "web/static/app.js").read_text(encoding="utf-8")

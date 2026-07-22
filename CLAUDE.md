@@ -6,6 +6,15 @@
 
 核心价值：解决通用翻译工具「整列翻译行列错位」的痛点 —— 用**带行号的结构化批量翻译**，从机制上保证 A 列英文与 B 列中文逐行严格对齐。
 
+## 现役 PDF 翻译合同
+
+- `mineru_api`：每次任务整篇解析 PDF，返回分页内容、表格、公式和原始图片。
+- `translation_model`：只处理英译中纯文本，不读取图片，不负责 PDF 解析。
+- 每次翻译请求都创建全新的解析与翻译版本，不检查或复用历史译文，也不共享 PDF 解析缓存；图片保持原样，不翻译图片。
+- MinerU 整篇解析结果按 Markdown、页面状态和页码保持近似对齐。失败页展示原始页面并标注“本页未提取到有效内容，当前显示原始页面，未翻译”，其他页面继续处理，不伪造译文。
+- 右侧译文滚动或点击时按页码单向同步到左侧 PDF，左侧操作不反向驱动右侧。
+- 管理员先测试翻译模型连接，再用固定英文样例和受保护的工程标记验证英译中；不测试视觉能力。
+
 ## 目录约定
 ```
 config.py        # 启动期固定配置（.env），禁止硬编码密钥
@@ -15,7 +24,7 @@ jobs.py          # 内存级任务/进度跟踪
 core/            # 业务核心，无 Web 依赖，可单测
   llm_client.py    # OpenAI 兼容客户端（运行时取配置 + mock 模式）
   excel_translator.py
-  doc_translator.py  # pdf：reader(段落级整段翻译→重排阅读资源) / layout(块级→图像查看器+并排PDF) / pure(就地中文)；docx/txt 逐段
+  document_pipeline.py  # PDF：MinerU 整篇解析为分页 DocumentIR，再调用翻译模型处理纯文本
   glossary.py
 web/templates/        # Jinja2：base.html（侧边栏外壳）+ excel/document/admin.html（继承 base）+ _progress.html；viewer.html（固定版面查看页）、reader.html（重排双语阅读页）
 web/static/           # app.css（双主题+侧边栏）、app.js（上传/轮询/停止/跨页续跑）、sidebar.js（全站「进行中」提示）、viewer.css/js（固定版面）、reader.css/js（重排阅读）
@@ -42,7 +51,7 @@ data/                 # 运行时数据（单卷持久化），不进版本库�
 
 ## 配置（两层）
 - **启动期固定**（`.env`，参考 `.env.example`，重启生效）：`ADMIN_PASSWORD`、`SESSION_SECRET`、批量/并发/超时。
-- **运行时可变**（管理员 `/admin` 界面，存 `data/config.json`，即时生效）：`base_url`、`api_key`、`model`、`vision_model`(读图OCR，空=关)、`temperature`、`json_mode`、`use_mock`。新增运行时配置项只需加进 `config.LLM_DEFAULTS`，`config_store._ALLOWED` 自动纳入；`app.py` 的 `_resolve` 白名单要同步加。
+- **运行时可变**（管理员 `/admin` 界面，存 `data/config.json`，即时生效）：仅配置 `mineru_api` 与 `translation_model` 的地址、密钥、模型、超时和并发；旧图片读取相关字段只作兼容数据。
 - `.env` 的 `LLM_*` 仅作首次启动的播种默认值。
 
 ## 验证命令
@@ -59,13 +68,6 @@ uvicorn app:app --port 8000
 改完必跑上面的验证，不要只改不验。
 
 ## 范围
-- 已实现：Excel 图纸表格翻译；文档翻译（docx/pdf/txt/md）；管理员配置模型；Docker 部署。
-- **PDF 三种产出，前端可多选**（`/api/document` 的 `mode` 收成 list，`translate_document(modes=set)`；reader 走段落级、layout+pure 共用一次块级翻译，避免重复调模型）：
-  - `reader`（**重排双语阅读**，默认，文字文档）：`_extract_pdf_paras` 产出有序 **items**（`type:text` 段落 / `type:table` 表格）。段落**同页续行 + 跨页续句合并成整段**（带多矩形 rects、可跨页）。
-- **表格（定点 VLM）**：`_find_tables()` 只认**有框线表格**（`lines_strict`）定位区域——⚠️**绝不用 `strategy="text"`**：它会把正文整页误判成表（实测「整篇全是表格」灾难）。框到的表裁成 PNG，`_vlm_read_tables` 交 `llm.vision_table`（qwen-vl）读成**准确英文网格**（治切错/合并格）；**翻译仍走文本模型 + 术语库**（`_translate_items` 逐格）。未配 `vision_model` 则回退 find_tables 网格。无框线表格暂作正文按段翻（不硬认，避免误判）；要支持再走 VLM 区域/整页方案。
-- **第一性原理**：PDF 无结构，几何启发式在表格/图里文字处必塌；凡"视觉结构性/不在文字层"的内容渲图交 VLM 读、纯文字走 PyMuPDF。⚠️ **不要引入 `pymupdf_layout`**（Artifex 商业授权 Polyform Noncommercial，公司商用需付费 + 拖 onnxruntime 等重依赖）。`_translate_items` 把 items 摊平（段落整段、表格逐格非空）一次翻译回填。`_build_reader` 出原文页图 + `reader.json`(items)。`/read/{job}` + `reader.js`：左原版式热区、右 **HTML 重排中文**（段落 `.rp`、表格 `<table class=rtable>`）、悬停联动 + Ctrl 跳转 + 显示原文 + 导出。
-    - **图片英文 OCR**：抽取时对**任意页里够大的图像块**（`type==1` 且 >80×80）`get_pixmap(clip)` 渲 PNG 入 `ocr_targets`（整页扫描兜底）；`_ocr_into_items` 用 `llm.vision_extract`（qwen-vl，读 `cfg.vision_model`）读出英文作为文本 item 并入、按(页,y)重排。未配 `vision_model` 则跳过。只「读图取字进阅读器」、不做图上原位贴回（VL bbox 不稳）。
-  - `layout`（**固定版面对照**，图纸）：`/view/{job}` 图像查看器 + 并排对照 PDF（`_render_sbs`）。
-  - `pure`：`_zh_doc` 擦英文（`apply_redactions` 只擦文字、保 `LINE_ART`/`IMAGE`）就地写中文，gap-aware 防重影。
-  - 三者中文均用内置 `china-s`；固定版面 `_fit_textbox` 按「向下到下一挡路块」限高 + 降字号；**`insert_textbox` 是整段装不下就不画**，故塞不下时**截断到框内 + 省略号**（`_estimate_clip` 估算 + 收紧重试），从机制上**零重叠、不丢块**；超长译文会截断，完整文字看 reader。
-- 后续：图上英文原位贴回（需更稳的 OCR bbox）；术语库管理界面、校对译文自动沉淀词库、多账号。
+- 已实现：工程 Excel 翻译；文档库中的 DOCX/PDF/TXT/MD 翻译；管理员模型配置；Docker 部署。
+- PDF 通过 MinerU 整篇解析建立按页、有序的 `DocumentIR`，只把文本单元交给翻译模型；原图、表格、公式和失败页均按上述现役合同处理。
+- 阅读页按页分组展示译文，保留近似页码对应并提供右到左的单向 PDF 定位。
