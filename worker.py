@@ -155,10 +155,12 @@ def _finish_document_success(
 ) -> None:
     """Publish the durable version and task state in one database commit."""
     with SessionLocal.begin() as db:
-        version = db.get(TranslationVersion, version_id)
-        task = db.get(TaskRecord, task_id)
+        version = db.get(TranslationVersion, version_id, with_for_update=True)
+        task = db.get(TaskRecord, task_id, with_for_update=True)
         if not version or not task or version.status != "running":
             raise RuntimeError("翻译版本状态已变更")
+        if task.cancel_requested:
+            raise asyncio.CancelledError
         asset = db.get(Asset, version.asset_id)
         manifest_value = str(version_values.get("package_manifest_path") or "")
         output_value = str(version_values.get("output_path") or "")
@@ -324,6 +326,7 @@ async def run_document_task_async(task_id: str) -> None:
     source_hash = seed["source_hash"]
     cancel = _throttled_cancel(task_id)
     out_dir: Path | None = None
+    published_dir: Path | None = None
 
     def progress(stage, done, total):
         update_task(task_id, status="running", stage=stage, done=done, total=total)
@@ -518,16 +521,25 @@ async def run_document_task_async(task_id: str) -> None:
             ),
             out_dir / "package",
         )
+        if is_cancelled(task_id):
+            raise asyncio.CancelledError
         if (
             not verify_manifest(package.manifest).ok
             or not verify_zip_against_manifest(package.zip_path, package.manifest).ok
         ):
             raise RuntimeError("结果包核验失败")
         stats["package_verified"] = True
+        if is_cancelled(task_id):
+            raise asyncio.CancelledError
         update_task(task_id, status="running", stage="核验并打包结果…", done=1, total=1)
+        if is_cancelled(task_id):
+            raise asyncio.CancelledError
         if final_dir.exists():
             raise RuntimeError("翻译版本发布目录已存在")
         out_dir.rename(final_dir)
+        published_dir = final_dir
+        if is_cancelled(task_id):
+            raise asyncio.CancelledError
         ir_path = final_dir / ir_path.relative_to(out_dir)
         translated_path = final_dir / translated_path.relative_to(out_dir)
         manifest_path = final_dir / package.manifest.relative_to(out_dir)
@@ -579,6 +591,8 @@ async def run_document_task_async(task_id: str) -> None:
     except asyncio.CancelledError:
         if out_dir is not None:
             shutil.rmtree(out_dir, ignore_errors=True)
+        if published_dir is not None:
+            shutil.rmtree(published_dir, ignore_errors=True)
         _finish_document_terminal(
             task_id, version_id, status="cancelled", stage="已停止"
         )

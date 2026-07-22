@@ -848,12 +848,16 @@ def test_each_pdf_version_reparses_in_its_own_directory_and_uses_pdf_translator(
     monkeypatch.setattr(worker, "load_glossary", lambda: dict(glossary_state))
     parse_calls = []
     translation_calls = []
+    translation_snapshots = []
 
     async def build(_src, parse_dir, source_hash, cfg, _progress, _cancelled):
         parse_dir = Path(parse_dir)
         parse_calls.append(parse_dir)
         assert "versions" in parse_dir.parts
         assert not any(part.startswith("parse-") for part in parse_dir.parts)
+        if len(parse_calls) == 1:
+            library_env.cfg["model_profiles"]["translation_model"]["model"] = "mutated-live-model"
+            glossary_state["flow meter"] = "实时术语变更"
         statuses = ["failed", "failed", "failed"] if len(parse_calls) == 2 else [
             "parsed", "partial", "failed",
         ]
@@ -872,6 +876,9 @@ def test_each_pdf_version_reparses_in_its_own_directory_and_uses_pdf_translator(
 
     async def translate_pdf(ir, _progress, _cancelled, raw_dir, *, cfg, glossary):
         translation_calls.append(Path(raw_dir))
+        translation_snapshots.append((
+            cfg["model_profiles"]["translation_model"]["model"], dict(glossary),
+        ))
         failed_page = ir.pages[0].parse_status == "failed"
         ir.blocks[0].translation = "Flow meter" if failed_page else "流量计"
         ir.blocks[0].translation_status = "source_fallback" if failed_page else "translated"
@@ -884,6 +891,9 @@ def test_each_pdf_version_reparses_in_its_own_directory_and_uses_pdf_translator(
     monkeypatch.setattr(worker, "translate_pdf_ir", translate_pdf)
     monkeypatch.setattr(worker, "translate_ir", must_not_use_local_translator)
     asyncio.run(worker.run_document_task_async(first["task_id"]))
+    assert translation_snapshots == [("translate-a", {})]
+    library_env.cfg["model_profiles"]["translation_model"]["model"] = "translate-a"
+    glossary_state.clear()
     asyncio.run(worker.run_document_task_async(second["task_id"]))
     db_session.expire_all()
     assert len(parse_calls) == 2 and parse_calls[0] != parse_calls[1]
@@ -909,6 +919,70 @@ def test_each_pdf_version_reparses_in_its_own_directory_and_uses_pdf_translator(
     assert second_version.stats["mineru_total_failure"] is True
     assert second_version.stats["no_effective_translation"] is True
     assert "保留原页未翻译" in db_session.get(TaskRecord, second["task_id"]).stage
+
+
+def test_pdf_cancellation_during_packaging_never_publishes_version(
+    db_session, library_env, monkeypatch,
+):
+    client = _client(db_session, library_env.alice)
+    _document_id, created = _create_pdf_translation(client, db_session)
+
+    async def build(_src, parse_dir, source_hash, _cfg, _progress, _cancelled):
+        ir = DocumentIR("mineru", "1", source_hash, 1, [
+            PageIR(0, 100, 100, "parsed"),
+        ], [
+            BlockIR(
+                "b1", "paragraph", 0, 0, [0, 0, 10, 10],
+                source_content="Flow meter", locked=True,
+            ),
+        ])
+        ir.save(Path(parse_dir) / "locked_english_ir.json")
+        return ir
+
+    async def translate_pdf(ir, *_args, **_kwargs):
+        ir.blocks[0].translation = "流量计"
+        ir.blocks[0].translation_status = "translated"
+        return ir, {"total": 1, "failed": 0, "untranslated": 0}
+
+    entered_packaging = threading.Event()
+    release_packaging = threading.Event()
+    real_build_package = worker.build_package
+
+    def blocked_package(*args, **kwargs):
+        entered_packaging.set()
+        assert release_packaging.wait(timeout=10)
+        return real_build_package(*args, **kwargs)
+
+    monkeypatch.setattr(worker, "build_document_ir", build)
+    monkeypatch.setattr(worker, "translate_pdf_ir", translate_pdf)
+    monkeypatch.setattr(worker, "build_package", blocked_package)
+    failures = []
+
+    def run_worker():
+        try:
+            asyncio.run(worker.run_document_task_async(created["task_id"]))
+        except BaseException as exc:
+            failures.append(exc)
+
+    thread = threading.Thread(target=run_worker)
+    thread.start()
+    assert entered_packaging.wait(timeout=10)
+    with library_env.factory.begin() as cancellation_db:
+        task = cancellation_db.get(TaskRecord, created["task_id"])
+        task.cancel_requested = True
+        task.stage = "正在停止…"
+    release_packaging.set()
+    thread.join(timeout=15)
+
+    assert not thread.is_alive() and not failures
+    db_session.expire_all()
+    task = db_session.get(TaskRecord, created["task_id"])
+    version = db_session.get(TranslationVersion, created["version"]["id"])
+    final_dir = library_env.parsed / version.asset_id / "versions" / version.id
+    assert task.status == version.status == "cancelled"
+    assert task.stage == "已停止"
+    assert not final_dir.exists()
+    assert not list(final_dir.parent.glob(f".{version.id}.building-*"))
 
 
 @pytest.mark.parametrize("failing_loader", ["config", "glossary"])
