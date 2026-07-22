@@ -433,16 +433,17 @@ input[type=file] { display: none; }
 .package-ready { background:rgba(22,101,52,.09); color:#166534; }
 .result-links { display:flex; gap:8px; flex-wrap:wrap; margin-top:10px; }
 .result-links a { font-size:12px; color:var(--g1); }
-.reader-image-tabs { display:flex; justify-content:center; gap:6px; padding:8px; background:var(--surface); border-bottom:1px solid var(--border); }
-.reader-image-tabs button,.reader-downloads summary { border:1px solid var(--border); border-radius:7px; padding:6px 9px; background:var(--surface-2); color:var(--ink); cursor:pointer; }
-.reader-image-tabs button.active { background:var(--accent-soft); border-color:var(--g2); }
+.reader-downloads summary { border:1px solid var(--border); border-radius:7px; padding:6px 9px; background:var(--surface-2); color:var(--ink); cursor:pointer; }
 .reader-downloads { position:relative; }
 .reader-downloads>div { position:absolute; right:0; top:34px; z-index:9; min-width:170px; padding:8px; background:var(--surface); border:1px solid var(--border); border-radius:8px; box-shadow:var(--shadow-card); }
 .reader-downloads a { display:block; margin:3px; }
 .reader-risk-control { white-space:nowrap; font-size:12px; }
 .ir-block.risk { border-left:3px solid var(--warn); padding-left:10px; }
-#reader-flow[data-image-mode="labels"] figure.ir-block img { display:none; }
-#reader-flow:not([data-image-mode="labels"]) figure.ir-block .image-labels div { display:none; }
+.reader-page { margin:0 0 24px; padding:28px clamp(18px,4vw,44px); background:var(--surface); border:1px solid var(--border); border-radius:14px; box-shadow:var(--shadow-card); }
+.reader-page>header { margin:0 0 22px; padding-bottom:10px; border-bottom:1px solid var(--border); color:var(--muted); font-size:13px; font-weight:700; }
+.reader-page-warning { margin:-6px 0 20px; padding:10px 12px; border:1px solid rgba(180,83,9,.24); border-radius:9px; color:var(--warn); background:rgba(180,83,9,.08); line-height:1.55; }
+.ir-block.unparsed-page { padding:10px; border:1px dashed rgba(180,83,9,.3); background:rgba(180,83,9,.04); }
+.ir-block .image-labels strong,.ir-block .image-labels small { display:block; margin-top:8px; }
 .acceptance-head { display:flex; align-items:flex-start; justify-content:space-between; gap:18px; }
 .acceptance-state { padding:6px 11px; border-radius:999px; background:var(--surface-2); white-space:nowrap; }
 .acceptance-state[data-state="passed"] { color:#166534; background:rgba(22,101,52,.1); }
@@ -637,17 +638,14 @@ body { letter-spacing: .002em; }
 .reader-app .reader-top button, .reader-app .reader-top input, .reader-app .reader-top a { border-radius: 10px; transition: background-color .18s ease, border-color .18s ease, transform .18s ease, box-shadow .18s ease; }
 .reader-app .reader-top button:hover, .reader-app .reader-top a:hover { transform: translateY(-1px); border-color: var(--border-strong); }
 .reader-app .reader-top button:active, .reader-app .reader-top a:active { transform: scale(.97); }
-.reader-app .reader-top button:focus-visible, .reader-app .reader-top input:focus-visible, .reader-app .reader-top a:focus-visible, .reader-app .reader-image-tabs button:focus-visible { outline: 3px solid var(--accent-line); outline-offset: 3px; }
-.reader-app .reader-image-tabs { gap: 8px; padding: 10px 20px; background: rgba(255, 255, 255, .66); }
-.reader-app .reader-image-tabs button { border-radius: 10px; padding: 7px 12px; transition: background-color .18s ease, border-color .18s ease, transform .18s ease; }
-.reader-app .reader-image-tabs button:hover { transform: translateY(-1px); }
+.reader-app .reader-top button:focus-visible, .reader-app .reader-top input:focus-visible, .reader-app .reader-top a:focus-visible { outline: 3px solid var(--accent-line); outline-offset: 3px; }
 .reader-app .reader-shell { gap: 22px; padding: 24px clamp(20px, 4vw, 54px); }
 .reader-app .reader-shell aside { padding-top: 4px; }
 .reader-app .reader-shell aside a { border-radius: 0 8px 8px 0; transition: background-color .18s ease, color .18s ease, border-color .18s ease; }
 .reader-app .reader-shell aside a:hover { background: var(--accent-soft); border-color: var(--g2); }
-.reader-app .reader-shell article { border-radius: 16px; padding-top: 42px; }
+.reader-app .reader-shell article { padding:0; border:0; border-radius:0; background:transparent; box-shadow:none; }
 @media (prefers-reduced-motion: reduce) {
-  .reader-app .reader-top button:hover, .reader-app .reader-top a:hover, .reader-app .reader-image-tabs button:hover { transform: none; }
+  .reader-app .reader-top button:hover, .reader-app .reader-top a:hover { transform: none; }
 }
 
 /* ---------- 边缘状态统一收口 ---------- */

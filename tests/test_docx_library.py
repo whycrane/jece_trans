@@ -177,6 +177,53 @@ def test_docx_uses_common_delivery_with_ir_and_package(db_session, library_env, 
     assert db_session.scalar(select(AuditEvent).where(AuditEvent.action == "translation_download")).actor_id == library_env.alice.id
 
 
+def test_reader_data_exposes_only_safe_delivery_summary(db_session, library_env):
+    client = _client(db_session, library_env.alice)
+    document_id = _upload(client).json()["document_id"]
+    document = db_session.get(UserDocument, document_id)
+    output = library_env.outputs / "documents" / document.asset_id / "safe-reader"
+    translated_ir = output / "translated_ir.json"
+    DocumentIR(
+        "mineru", "1", "f" * 64, 2,
+        [PageIR(0, 100, 100, "parsed"), PageIR(1, 100, 100, "failed")],
+        [BlockIR("b1", "paragraph", 0, 0, [0, 0, 10, 10], source_content="Flow meter")],
+    ).save(translated_ir)
+    version = TranslationVersion(
+        asset_id=document.asset_id, created_by_id=library_env.alice.id,
+        signature="b" * 64, status="done", translated_ir_path=str(translated_ir),
+        stats={
+            "page_summary": {"total": 2, "parsed": [1], "partial": [], "failed": [2]},
+            "mineru_total_failure": False,
+            "no_effective_translation": True,
+            "untranslated": 3,
+            "raw_replies": ["secret model reply"],
+            "service_url": "http://private-service/v1",
+            "model": "private-model",
+            "api_key": "private-key",
+            "exception": "private stack trace",
+            "path": "/private/output/path",
+        },
+    )
+    db_session.add(version)
+    db_session.commit()
+
+    response = client.get(f"/api/documents/{document_id}/read/{version.id}")
+
+    assert response.status_code == 200
+    assert response.json()["delivery_summary"] == {
+        "page_summary": {"total": 2, "parsed": [1], "partial": [], "failed": [2]},
+        "mineru_total_failure": False,
+        "no_effective_translation": True,
+        "untranslated": 3,
+    }
+    serialized = response.text
+    for private_value in (
+        "secret model reply", "private-service", "private-model", "private-key",
+        "private stack trace", "/private/output/path",
+    ):
+        assert private_value not in serialized
+
+
 def test_library_accepts_utf8_text_and_marks_it_for_common_delivery(db_session, library_env):
     client = _client(db_session, library_env.alice)
 

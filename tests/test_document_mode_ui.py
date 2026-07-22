@@ -23,13 +23,57 @@ def test_docx_has_single_layout_word_contract_and_pdf_modes_are_grouped():
     assert 'fd.append("mode", "reader")' in script
 
 
-def test_reader_exposes_risk_filter_and_all_image_modes():
+def test_reader_exposes_risk_filter_without_translated_image_modes():
     html = (ROOT / "web/templates/library_reader.html").read_text(encoding="utf-8")
+    css = (ROOT / "web/static/app.css").read_text(encoding="utf-8")
 
     assert 'id="reader-risk-only"' in html
-    assert 'data-image-mode="original"' in html
-    assert 'data-image-mode="translated"' in html
-    assert 'data-image-mode="labels"' in html
+    assert "reader-image-tabs" not in html
+    assert "data-image-mode" not in html
+    assert "reader-image-tabs" not in css
+    assert "data-image-mode" not in css
+
+
+def test_reader_groups_every_page_and_uses_original_images_only():
+    script = (ROOT / "web/static/library_reader.js").read_text(encoding="utf-8")
+
+    assert "new Map" in script
+    assert "data.pages" in script
+    assert 'class="reader-page"' in script
+    assert 'data-page="${page.index}"' in script
+    assert "第 ${page.index+1} 页" in script
+    assert "original_image_url" in script
+    assert "safeAssetRef" in script
+    assert "translated_image_url" not in script
+    assert "translated_asset_ref" not in script
+    assert "imageMode" not in script
+
+
+def test_reader_failed_page_warns_before_original_preview_and_banner_is_safe():
+    script = (ROOT / "web/static/library_reader.js").read_text(encoding="utf-8")
+
+    assert "unparsed_page" in script
+    assert "unparsed-page" in script
+    assert "reader-page-warning" in script
+    warning = script.index("本页未提取到有效内容")
+    preview = script.index("renderBlock(b)", warning)
+    assert warning < preview
+    assert "本次未生成有效译文，右侧显示原始页面" in script
+    assert "部分页面未完整解析，已显示原页或保留原文" in script
+    assert "部分内容翻译失败，已保留原文" in script
+    assert "fallback_events" not in script
+
+
+def test_reader_scroll_and_click_sync_pdf_in_one_direction():
+    script = (ROOT / "web/static/library_reader.js").read_text(encoding="utf-8")
+
+    assert "new IntersectionObserver" in script
+    assert "[0.25,0.5,0.75]" in script.replace(" ", "")
+    assert "setTimeout" in script and "200" in script
+    assert "showPdfPage" in script
+    assert "source#page=${page+1}" in script
+    assert "showPdfPage(Number(el.dataset.page||0),true)" in script.replace(" ", "")
+    assert "sourcePdf.addEventListener" not in script
 
 
 def test_library_offers_all_verified_result_formats():

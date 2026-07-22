@@ -14,13 +14,8 @@
     <a href="/api/documents/{{ document_id }}/exports/{{ version_id }}/quality-html">质量报告</a>
     <a href="/api/documents/{{ document_id }}/exports/{{ version_id }}/package">完整结果包</a>
   </div></details>{% elif pdf_ready %}<a href="/api/documents/{{ document_id }}/exports/{{ version_id }}/pdf">下载中文PDF</a>{% endif %}</div></header>
-<nav class="reader-image-tabs" aria-label="图片显示方式">
-  <button data-image-mode="original">原图</button>
-  <button data-image-mode="translated" class="active">译图</button>
-  <button data-image-mode="labels">标注对照</button>
-</nav>
 <main class="reader-shell"><aside id="reader-outline"></aside>
   <section class="reader-source"><iframe id="source-pdf" title="PDF原页" src="/api/documents/{{ document_id }}/source#page=1"></iframe></section>
   <article id="reader-flow"><p>正在加载…</p></article>
 </main>
-<script src="/static/formula_renderer.js?v=formula-20260717-2"></script><script src="/static/library_reader.js?v=formula-20260717-2"></script></body></html>
+<script src="/static/formula_renderer.js?v=formula-20260717-2"></script><script src="/static/library_reader.js?v=page-sync-20260723-1"></script></body></html>

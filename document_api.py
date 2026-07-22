@@ -394,6 +394,18 @@ async def reader_data(document_id: str, version_id: str, db: Session = Depends(g
         DocumentIR.load(Path(version.translated_ir_path)).to_dict()
     )
     _attach_image_urls(payload, version, doc.id)
+    stats = version.stats if isinstance(version.stats, dict) else {}
+    page_summary = stats.get("page_summary")
+    try:
+        untranslated = int(stats.get("untranslated") or 0)
+    except (TypeError, ValueError, OverflowError):
+        untranslated = 0
+    payload["delivery_summary"] = {
+        "page_summary": page_summary if isinstance(page_summary, dict) else {},
+        "mineru_total_failure": bool(stats.get("mineru_total_failure")),
+        "no_effective_translation": bool(stats.get("no_effective_translation")),
+        "untranslated": untranslated,
+    }
     return JSONResponse(payload)
 
 
