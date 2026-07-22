@@ -21,6 +21,39 @@ def test_document_ir_roundtrip(tmp_path):
     assert DocumentIR.load(path).to_dict() == ir.to_dict()
 
 
+def test_page_ir_roundtrip_preserves_partial_status_and_warnings(tmp_path):
+    ir = DocumentIR(
+        "mineru", "3.4", "hash", 1,
+        pages=[PageIR(0, 612, 792, "partial", ["MinerU图片资源缺失"])],
+    )
+    path = tmp_path / "page-status.json"
+
+    ir.save(path)
+    loaded = DocumentIR.load(path)
+
+    assert loaded.pages[0].parse_status == "partial"
+    assert loaded.pages[0].warnings == ["MinerU图片资源缺失"]
+
+
+def test_old_page_ir_json_defaults_to_parsed():
+    loaded = DocumentIR.from_dict({
+        "parser_name": "mineru",
+        "source_hash": "hash",
+        "page_count": 1,
+        "pages": [{"index": 0, "width": 612, "height": 792}],
+        "blocks": [],
+    })
+
+    assert loaded.pages[0].parse_status == "parsed"
+    assert loaded.pages[0].warnings == []
+
+
+def test_invalid_page_parse_status_normalizes_to_parsed():
+    page = PageIR(0, 612, 792, "unknown", ["warning"])
+
+    assert page.parse_status == "parsed"
+
+
 def test_document_ir_roundtrip_preserves_fallback_events(tmp_path):
     ir = DocumentIR(
         "pymupdf-fallback", "1", "hash", 0,

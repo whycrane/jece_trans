@@ -10,6 +10,7 @@ from typing import Any
 BLOCK_TYPES = {"title", "paragraph", "list", "table", "figure", "chart", "equation", "drawing"}
 IR_SCHEMA_VERSION = 2
 CONFIDENCE_LEVELS = {"high", "medium", "low", "failed"}
+PAGE_PARSE_STATUSES = {"parsed", "partial", "failed"}
 
 
 @dataclass
@@ -17,6 +18,13 @@ class PageIR:
     index: int
     width: float
     height: float
+    parse_status: str = "parsed"
+    warnings: list[str] = field(default_factory=list)
+
+    def __post_init__(self):
+        if self.parse_status not in PAGE_PARSE_STATUSES:
+            self.parse_status = "parsed"
+        self.warnings = [str(value) for value in (self.warnings or [])]
 
 
 @dataclass

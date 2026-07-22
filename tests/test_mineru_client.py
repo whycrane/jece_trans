@@ -6,7 +6,13 @@ import zipfile
 import httpx
 import pytest
 
-from core.mineru_client import MinerUError, _await_or_cancel, health_check, parse_document
+from core.mineru_client import (
+    MinerUError,
+    _await_or_cancel,
+    health_check,
+    normalize_output,
+    parse_document,
+)
 
 
 def _profile():
@@ -98,7 +104,7 @@ def test_parse_document_posts_official_multipart_and_normalizes_zip(tmp_path):
         captured["content_type"] = request.headers["content-type"]
         return httpx.Response(200, content=_zip_result())
 
-    cfg = {"model_profiles": {"mineru_api": _profile(), "mineru_vlm": {"enabled": False}}}
+    cfg = {"model_profiles": {"mineru_api": _profile(), "translation_model": {"enabled": False}}}
     result = asyncio.run(parse_document(
         source,
         tmp_path / "out",
@@ -126,7 +132,7 @@ def test_parse_document_omits_backend_and_server_url_for_default_backend(tmp_pat
 
     cfg = {"model_profiles": {
         "mineru_api": {**_profile(), "backend": "service-default"},
-        "mineru_vlm": {"enabled": True, "base_url": "http://vlm:8000/v1"},
+        "translation_model": {"enabled": True, "base_url": "http://vlm:8000/v1"},
     }}
     asyncio.run(parse_document(
         source, tmp_path / "out", "hash", cfg,
@@ -149,7 +155,7 @@ def test_parse_document_sends_selected_http_backend_and_server_url(tmp_path, bac
 
     cfg = {"model_profiles": {
         "mineru_api": {**_profile(), "backend": backend},
-        "mineru_vlm": {"enabled": True, "base_url": "http://vlm:8000/v1"},
+        "translation_model": {"enabled": True, "base_url": "http://vlm:8000/v1"},
     }}
     asyncio.run(parse_document(
         source, tmp_path / "out", "hash", cfg,
@@ -169,7 +175,7 @@ def test_parse_document_sends_explicit_medium_effort(tmp_path):
         captured["body"] = await request.aread()
         return httpx.Response(200, content=_zip_result())
 
-    cfg = {"model_profiles": {"mineru_api": _profile(), "mineru_vlm": {"enabled": False}}}
+    cfg = {"model_profiles": {"mineru_api": _profile(), "translation_model": {"enabled": False}}}
     asyncio.run(parse_document(
         source,
         tmp_path / "out",
@@ -191,7 +197,7 @@ def test_parse_document_wraps_empty_read_timeout_with_actionable_detail(tmp_path
 
     cfg = {"model_profiles": {
         "mineru_api": {**_profile(), "backend": "service-default"},
-        "mineru_vlm": {"enabled": False, "base_url": ""},
+        "translation_model": {"enabled": False, "base_url": ""},
     }}
 
     with pytest.raises(MinerUError) as caught:
@@ -220,7 +226,7 @@ def test_parse_document_reports_http_client_connect_error_without_secret(tmp_pat
 
     cfg = {"model_profiles": {
         "mineru_api": {**_profile(), "backend": "vlm-http-client"},
-        "mineru_vlm": {"enabled": True, "base_url": "http://gpustack:8000/v1"},
+        "translation_model": {"enabled": True, "base_url": "http://gpustack:8000/v1"},
     }}
 
     with pytest.raises(MinerUError) as caught:
@@ -254,7 +260,7 @@ def test_parse_document_rejects_invalid_zip(tmp_path):
     async def handler(request):
         return httpx.Response(200, content=b"not-a-zip")
 
-    cfg = {"model_profiles": {"mineru_api": _profile(), "mineru_vlm": {"enabled": False}}}
+    cfg = {"model_profiles": {"mineru_api": _profile(), "translation_model": {"enabled": False}}}
     with pytest.raises(MinerUError, match="有效ZIP"):
         asyncio.run(parse_document(
             source,
@@ -263,3 +269,29 @@ def test_parse_document_rejects_invalid_zip(tmp_path):
             cfg,
             transport=httpx.MockTransport(handler),
         ))
+
+
+def test_content_list_preserves_text_image_text_order_and_normalizes_asset(tmp_path):
+    image = tmp_path / "images" / "diagram.png"
+    image.parent.mkdir(parents=True)
+    image.write_bytes(b"diagram")
+    (tmp_path / "sample_content_list.json").write_text(json.dumps([
+        {"type": "text", "text": "Before", "page_idx": 2, "bbox": [1, 2, 3, 4]},
+        {"type": "image", "img_path": "images/diagram.png", "page_idx": 2,
+         "bbox": [10, 20, 30, 40]},
+        {"type": "text", "text": "After", "page_idx": 2, "bbox": [5, 6, 7, 8]},
+    ]), encoding="utf-8")
+    (tmp_path / "sample_middle.json").write_text(json.dumps({
+        "_version_name": "test",
+        "pdf_info": [{"page_idx": 2, "page_size": [200, 300]}],
+    }), encoding="utf-8")
+
+    ir = normalize_output(tmp_path, "hash")
+
+    assert [(block.type, block.source_content, block.page, block.order) for block in ir.blocks] == [
+        ("paragraph", "Before", 2, 0),
+        ("figure", "", 2, 1),
+        ("paragraph", "After", 2, 2),
+    ]
+    assert ir.blocks[1].asset_ref.startswith("assets/")
+    assert (tmp_path / ir.blocks[1].asset_ref).read_bytes() == b"diagram"

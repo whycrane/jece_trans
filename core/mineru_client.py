@@ -168,7 +168,7 @@ async def parse_document(
     if effort not in {"medium", "high"}:
         raise MinerUError("MinerU effort 必须是 medium 或 high")
     api = get_profile("mineru_api", cfg)
-    vlm = get_profile("mineru_vlm", cfg)
+    translation_model = get_profile("translation_model", cfg)
     if not api.get("enabled") or not api.get("base_url"):
         raise MinerUError("MinerU服务未配置")
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -181,7 +181,7 @@ async def parse_document(
     }
     backend = str(api.get("backend") or "service-default").strip()
     if backend in _HTTP_CLIENT_BACKENDS:
-        server_url = str(vlm.get("base_url") or "").strip()
+        server_url = str(translation_model.get("base_url") or "").strip()
         if not server_url:
             raise MinerUError("MinerU HTTP 客户端后端缺少模型服务地址（server_url）")
         data["backend"] = backend
@@ -300,6 +300,7 @@ def normalize_output(root: Path, source_hash: str) -> DocumentIR:
     for idx, page in enumerate(page_info):
         size = page.get("page_size") or [0, 0]
         pages.append(PageIR(index=int(page.get("page_idx", idx)), width=float(size[0]), height=float(size[1])))
+    pages_by_index = {page.index: page for page in pages}
     blocks = []
     type_map = {"text": "paragraph", "image": "figure", "equation": "equation", "code": "paragraph"}
     for order, item in enumerate(content if isinstance(content, list) else []):
@@ -317,6 +318,7 @@ def normalize_output(root: Path, source_hash: str) -> DocumentIR:
         text = item.get("text") or item.get("content") or ""
         structured = {}
         asset_ref = item.get("img_path") or ""
+        asset_warning = ""
         if block_type == "table":
             table_html = item.get("table_body") or ""
             structured = {"html": table_html, "rows": table_html_rows(table_html),
@@ -333,22 +335,28 @@ def normalize_output(root: Path, source_hash: str) -> DocumentIR:
             structured["level"] = item.get("text_level") or 1
         page_no = int(item.get("page_idx", 0))
         bbox = item.get("bbox") or middle_boxes.get(" ".join(str(text).split())) or [0, 0, 0, 0]
-        if page_no < len(pages) and pages[page_no].width and pages[page_no].height:
-            bbox = [bbox[0] / pages[page_no].width * 1000, bbox[1] / pages[page_no].height * 1000,
-                    bbox[2] / pages[page_no].width * 1000, bbox[3] / pages[page_no].height * 1000]
+        page = pages_by_index.get(page_no)
+        if page and page.width and page.height:
+            bbox = [bbox[0] / page.width * 1000, bbox[1] / page.height * 1000,
+                    bbox[2] / page.width * 1000, bbox[3] / page.height * 1000]
         if asset_ref:
             try:
                 asset_ref = normalize_asset_ref(root, str(asset_ref))
             except (ValueError, OSError):
                 asset_ref = ""
+                asset_warning = "MinerU图片资源引用无效或缺失"
         blocks.append(BlockIR(
             id=f"p{page_no}-b{order}", type=block_type,
             page=page_no, order=order, bbox=bbox,
             source="mineru", confidence=item.get("score"), source_content=str(text),
             structured_content=structured, asset_ref=asset_ref,
+            warnings=[asset_warning] if asset_warning else [],
             coordinate_space="normalized",
         ))
-    page_count = max([b.page for b in blocks], default=-1) + 1
+    page_count = max(
+        max([b.page for b in blocks], default=-1),
+        max([page.index for page in pages], default=-1),
+    ) + 1
     if not pages:
         pages = [PageIR(index=i, width=0, height=0) for i in range(page_count)]
     return DocumentIR("mineru", version, source_hash, max(page_count, len(pages)), pages, blocks)

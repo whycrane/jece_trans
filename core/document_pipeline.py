@@ -1,4 +1,4 @@
-"""Build a locked PDF DocumentIR with MinerU and page-scoped visual fallback."""
+"""Build a locked PDF DocumentIR from one complete-document MinerU parse."""
 from __future__ import annotations
 
 import asyncio
@@ -10,16 +10,15 @@ import fitz
 
 from core.document_ir import BlockIR, DocumentIR, FallbackEvent, PageIR
 from core.document_preflight import PreflightResult, inspect_pdf
-from core.llm_client import llm
 from core.mineru_client import parse_document, safe_exception_detail
 
 
-Progress = callable
-MINERU_VLM_PIPELINE_VERSION = "mineru-vlm-fast:1"
-# Compatibility for workers and cached task records created before the fast-path rename.
-FOUR_MODEL_PIPELINE_VERSION = MINERU_VLM_PIPELINE_VERSION
-_RENDER_DPI = 300
+PDF_MINERU_PIPELINE_VERSION = "mineru-full-document:1"
+# Compatibility for workers and cached task records that still import the old name.
+FOUR_MODEL_PIPELINE_VERSION = PDF_MINERU_PIPELINE_VERSION
+_RENDER_DPI = 150
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
+_VISUAL_TYPES = {"figure", "chart", "drawing"}
 
 
 async def build_document_ir(
@@ -30,88 +29,77 @@ async def build_document_ir(
     progress=None,
     cancelled=lambda: False,
 ) -> DocumentIR:
-    """Parse a PDF once with MinerU and visually recover only unusable pages."""
+    """Parse every PDF once through MinerU and preserve failed pages as images."""
     source = Path(src)
     root = Path(out_dir)
-    await _report(progress, "解析文档…", 0, 1)
+    root.mkdir(parents=True, exist_ok=True)
+
+    await _report(progress, "准备解析…", 0, 1)
     preflight = await asyncio.to_thread(inspect_pdf, source)
     if cancelled():
         raise asyncio.CancelledError
+    await _report(progress, "准备解析…", 1, 1)
 
     total = max(1, preflight.page_count)
-    await _report(progress, "使用MinerU解析文档…", 0, total)
-    parser_dir = root / "mineru"
-    mineru_failed = False
+    parser_dir = root / "mineru-request"
+    await _report(progress, "MinerU整篇解析…", 0, total)
     try:
         ir = await parse_document(
-            source, parser_dir, source_hash, cfg, cancelled=cancelled,
+            source,
+            parser_dir,
+            source_hash,
+            cfg,
+            effort="high",
+            cancelled=cancelled,
         )
     except asyncio.CancelledError:
         raise
     except Exception as error:
-        mineru_failed = True
         ir = _empty_ir(preflight, source_hash)
-        message = (
-            "MinerU调用失败，已使用多模态翻译模型整页读图："
-            f"{safe_exception_detail(error)}"
-        )
+        message = f"MinerU整篇解析失败：{safe_exception_detail(error)}"
+        ir.warnings.append(message)
         _add_fallback(
             ir,
-            "MinerU",
-            "PDF 结构解析",
-            "多模态模型整页读图",
-            message,
+            service="MinerU",
+            capability="整篇PDF解析",
+            fallback="显示PDF原页",
+            message=message,
         )
-        ir.warnings.append(message)
-        await _report(progress, "MinerU调用失败，使用多模态模型整页读图…", 0, total)
+    await _report(progress, "MinerU整篇解析…", total, total)
 
     if cancelled():
         raise asyncio.CancelledError
+    await _report(progress, "整理页码与图片…", 0, preflight.page_count)
     _align_ir_to_pdf(ir, preflight)
-    if not mineru_failed:
-        _promote_mineru_assets(ir, parser_dir, root)
-
-    missing = _missing_pages(ir, preflight.page_count)
-    if missing:
-        await _fill_pages_with_multimodal(
-            ir,
-            source,
-            missing,
-            cfg,
-            progress=progress,
-            cancelled=cancelled,
-            whole_document=mineru_failed,
-        )
-
-    still_missing = _missing_pages(ir, preflight.page_count)
-    if still_missing:
-        pages = "、".join(str(page + 1) for page in still_missing[:20])
-        suffix = "等页面" if len(still_missing) > 20 else "页"
-        raise RuntimeError(
-            f"MinerU 与多模态翻译模型均未取得完整页面内容（第{pages}{suffix}）"
-        )
-    if cancelled():
-        raise asyncio.CancelledError
+    _promote_mineru_assets(ir, parser_dir, root)
+    await asyncio.to_thread(
+        _classify_and_fill_pages,
+        ir,
+        source,
+        root,
+        cancelled=cancelled,
+    )
+    for done in range(1, preflight.page_count + 1):
+        await _report(progress, "整理页码与图片…", done, preflight.page_count)
 
     ir.blocks.sort(key=lambda block: (block.page, block.order, block.id))
-    for order, block in enumerate(ir.blocks):
-        block.order = order
+    for block in ir.blocks:
         block.locked = True
         if not block.final_source:
             block.final_source = block.source
-    ir.parser_name = "mineru-vlm-fast"
+    ir.parser_name = "mineru-full-document"
+    ir.parser_version = PDF_MINERU_PIPELINE_VERSION
     ir.source_hash = source_hash
-    ir.stage_versions.update({"parser": MINERU_VLM_PIPELINE_VERSION})
+    ir.stage_versions.update({"parser": PDF_MINERU_PIPELINE_VERSION})
     ir.save(root / "locked_english_ir.json")
     ir.save(root / "document_ir.json")
-    await _report(progress, "解析文档…", preflight.page_count, total)
     return ir
 
 
 def _empty_ir(preflight: PreflightResult, source_hash: str) -> DocumentIR:
     return DocumentIR(
-        parser_name="mineru-vlm-fast",
-        parser_version="translation-model-page-vision",
+        parser_name="mineru-full-document",
+        parser_version=PDF_MINERU_PIPELINE_VERSION,
         source_hash=source_hash,
         page_count=preflight.page_count,
         pages=_preflight_pages(preflight),
@@ -137,25 +125,35 @@ def _preflight_pages(preflight: PreflightResult) -> list[PageIR]:
 
 
 def _align_ir_to_pdf(ir: DocumentIR, preflight: PreflightResult) -> None:
-    """Use the source PDF as page authority while retaining MinerU geometry."""
-    existing = {page.index: page for page in ir.pages if 0 <= page.index < preflight.page_count}
-    fallback = {page.index: page for page in _preflight_pages(preflight)}
-    ir.pages = [existing.get(index) or fallback[index] for index in range(preflight.page_count)]
+    """Make source-PDF page indices and dimensions authoritative."""
+    returned_pages = {
+        page.index: page for page in ir.pages if 0 <= page.index < preflight.page_count
+    }
+    pages = _preflight_pages(preflight)
+    for page in pages:
+        returned = returned_pages.get(page.index)
+        if returned is not None:
+            page.parse_status = returned.parse_status
+            page.warnings = list(returned.warnings)
+    ir.pages = pages
+
     invalid = [block for block in ir.blocks if not 0 <= block.page < preflight.page_count]
     if invalid:
         ir.warnings.append("MinerU返回了超出PDF页数的内容块，已忽略")
-        ir.blocks = [block for block in ir.blocks if 0 <= block.page < preflight.page_count]
+        ir.blocks = [
+            block for block in ir.blocks if 0 <= block.page < preflight.page_count
+        ]
     ir.page_count = preflight.page_count
     ir.page_profiles = list(preflight.pages)
 
 
 def _promote_mineru_assets(ir: DocumentIR, parser_dir: Path, out_dir: Path) -> None:
-    """Move normalized MinerU image assets to the parse cache's shared asset root."""
+    """Copy trusted normalized MinerU assets into the parse cache asset root."""
     target_root = out_dir / "assets"
     for block in ir.blocks:
-        ref = Path(block.asset_ref or "")
-        if not ref.parts:
+        if block.source != "mineru" or not block.asset_ref:
             continue
+        ref = Path(block.asset_ref)
         if ref.is_absolute() or any(part == ".." for part in ref.parts):
             block.warnings.append("MinerU图片资源引用无效")
             block.asset_ref = ""
@@ -172,30 +170,100 @@ def _promote_mineru_assets(ir: DocumentIR, parser_dir: Path, out_dir: Path) -> N
         block.asset_ref = f"assets/{target.name}"
 
 
-def _missing_pages(ir: DocumentIR, page_count: int) -> list[int]:
-    return [page for page in range(page_count) if not _page_has_usable_content(ir, page)]
+def _classify_and_fill_pages(
+    ir: DocumentIR,
+    source: Path,
+    root: Path,
+    *,
+    cancelled=lambda: False,
+) -> None:
+    failed_pages: list[int] = []
+    for page in ir.pages:
+        if cancelled():
+            raise asyncio.CancelledError
+        blocks = [block for block in ir.blocks if block.page == page.index]
+        warnings = list(page.warnings)
+        for block in blocks:
+            warnings.extend(block.warnings)
+        page.warnings = _unique_strings(warnings)
+        usable = any(_block_has_usable_content(block, root) for block in blocks)
+        if not usable:
+            page.parse_status = "failed"
+            failed_pages.append(page.index)
+        elif page.warnings:
+            page.parse_status = "partial"
+        else:
+            page.parse_status = "parsed"
+
+    if not failed_pages:
+        return
+    document = fitz.open(source)
+    try:
+        for page_number in failed_pages:
+            if cancelled():
+                raise asyncio.CancelledError
+            _append_failed_page(ir, document, page_number, root)
+    finally:
+        document.close()
 
 
-def _page_has_usable_content(ir: DocumentIR, page: int) -> bool:
-    for block in ir.blocks:
-        if block.page != page:
-            continue
-        values: list[object] = [block.source_content]
-        structured = block.structured_content or {}
-        values.extend(structured.get("items") or [])
-        values.extend(cell for row in structured.get("rows") or [] for cell in row)
-        values.extend(structured.get("caption") or [])
-        values.extend(structured.get("footnote") or [])
-        values.append(structured.get("analysis") or "")
-        values.extend(
-            label.get("text", "") if isinstance(label, dict) else label
-            for label in structured.get("labels") or []
-        )
-        if not (structured.get("rows") or []):
-            values.append(_HTML_TAG_RE.sub("", str(structured.get("html") or "")))
-        if any(_is_usable_text(value) for value in values):
-            return True
-    return False
+def _block_has_usable_content(block: BlockIR, root: Path) -> bool:
+    if block.type in _VISUAL_TYPES and block.asset_ref:
+        ref = Path(block.asset_ref)
+        if not ref.is_absolute() and ".." not in ref.parts:
+            target = (root / ref).resolve()
+            asset_root = root.resolve()
+            if asset_root in target.parents and target.is_file() and not target.is_symlink():
+                return True
+
+    structured = block.structured_content or {}
+    values: list[object] = [block.source_content]
+    values.extend(structured.get("items") or [])
+    values.extend(cell for row in structured.get("rows") or [] for cell in row)
+    values.extend(structured.get("caption") or [])
+    values.extend(structured.get("footnote") or [])
+    values.append(structured.get("formula") or "")
+    values.append(structured.get("latex") or "")
+    values.append(structured.get("analysis") or "")
+    if not (structured.get("rows") or []):
+        values.append(_HTML_TAG_RE.sub("", str(structured.get("html") or "")))
+    return any(_is_usable_text(value) for value in values)
+
+
+def _append_failed_page(
+    ir: DocumentIR,
+    document: fitz.Document,
+    page_number: int,
+    root: Path,
+) -> None:
+    assets = root / "assets"
+    assets.mkdir(parents=True, exist_ok=True)
+    name = f"unparsed-page-{page_number + 1:04d}.png"
+    target = assets / name
+    page = document[page_number]
+    page.get_pixmap(
+        matrix=fitz.Matrix(_RENDER_DPI / 72, _RENDER_DPI / 72),
+        alpha=False,
+    ).save(target)
+
+    warning = f"第{page_number + 1}页未提取到有效内容，当前显示原始页面，未翻译"
+    page_ir = ir.pages[page_number]
+    page_ir.parse_status = "failed"
+    page_ir.warnings = _unique_strings([*page_ir.warnings, warning])
+    orders = [block.order for block in ir.blocks if block.page == page_number]
+    ir.blocks.append(BlockIR(
+        id=f"p{page_number}-pdf-page-fallback",
+        type="figure",
+        page=page_number,
+        order=max(orders, default=-1) + 1,
+        bbox=[0, 0, 1000, 1000],
+        source="pdf_page_fallback",
+        structured_content={"unparsed_page": True, "caption": []},
+        asset_ref=f"assets/{name}",
+        warnings=[warning],
+        confidence_level="failed",
+        coordinate_space="normalized",
+    ))
 
 
 def _is_usable_text(value: object) -> bool:
@@ -205,87 +273,13 @@ def _is_usable_text(value: object) -> bool:
     return any(character.isalnum() for character in text)
 
 
-async def _fill_pages_with_multimodal(
-    ir: DocumentIR,
-    src: Path,
-    pages: list[int],
-    cfg: dict,
-    *,
-    progress=None,
-    cancelled=lambda: False,
-    whole_document: bool = False,
-) -> None:
-    if not pages:
-        return
-    document = fitz.open(src)
-    try:
-        for index, page_number in enumerate(pages):
-            if cancelled():
-                raise asyncio.CancelledError
-            page = document[page_number]
-            image = page.get_pixmap(
-                matrix=fitz.Matrix(_RENDER_DPI / 72, _RENDER_DPI / 72),
-                alpha=False,
-            ).tobytes("png")
-            try:
-                text = str(await llm.vision_extract(image, cfg) or "").strip()
-            except asyncio.CancelledError:
-                raise
-            except Exception as error:
-                message = (
-                    f"多模态翻译模型第{page_number + 1}页读图失败："
-                    f"{safe_exception_detail(error)}"
-                )
-                _add_fallback(
-                    ir,
-                    "多模态翻译模型",
-                    "页面读图",
-                    "任务失败",
-                    message,
-                    page=page_number,
-                )
-                ir.warnings.append(message)
-            else:
-                if _is_usable_text(text):
-                    ir.blocks.append(BlockIR(
-                        id=f"p{page_number}-translation-model-fallback",
-                        type="paragraph",
-                        page=page_number,
-                        order=20_000 + page_number,
-                        bbox=[0, 0, 1000, 1000],
-                        source="translation_model",
-                        source_content=text,
-                        confidence=None,
-                        coordinate_space="normalized",
-                        warnings=["该页由多模态翻译模型读图兜底，需抽样复核"],
-                    ))
-                    _add_fallback(
-                        ir,
-                        "MinerU",
-                        "整页解析失败" if whole_document else "页面缺字",
-                        "多模态模型读图",
-                        "MinerU页面缺少可用文字，已使用多模态翻译模型读图",
-                        page=page_number,
-                    )
-                else:
-                    message = f"多模态翻译模型第{page_number + 1}页读图未返回可用内容"
-                    _add_fallback(
-                        ir,
-                        "多模态翻译模型",
-                        "页面读图",
-                        "任务失败",
-                        message,
-                        page=page_number,
-                    )
-                    ir.warnings.append(message)
-            stage = (
-                "MinerU调用失败，使用多模态模型整页读图…"
-                if whole_document
-                else "MinerU页面缺字，使用多模态模型补齐…"
-            )
-            await _report(progress, stage, index + 1, len(pages))
-    finally:
-        document.close()
+def _unique_strings(values: list[object]) -> list[str]:
+    result: list[str] = []
+    for value in values:
+        text = str(value)
+        if text and text not in result:
+            result.append(text)
+    return result
 
 
 def _add_fallback(
@@ -294,17 +288,12 @@ def _add_fallback(
     capability: str,
     fallback: str,
     message: str,
-    *,
-    page: int | None = None,
-    block_id: str = "",
 ) -> None:
     ir.fallback_events.append(FallbackEvent(
         service=service,
         capability=capability,
         fallback=fallback,
         message=str(message)[:500],
-        page=page,
-        block_id=block_id,
     ))
 
 
