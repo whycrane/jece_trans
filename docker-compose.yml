@@ -29,7 +29,7 @@ services:
       dockerfile: Dockerfile
     image: local/jcec-protrans:1.2.1-amd64
     env_file: [.env.dockpilot]
-    expose: ["8000"]
+    ports: ["10001:8000"]
     volumes:
       - app-data:/app/data
     depends_on:

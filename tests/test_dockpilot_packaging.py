@@ -6,7 +6,9 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 BRAND = "JCEC 翻译中心"
 FORBIDDEN_USER_FACING_BRANDS = ("JCEC 工译", "ProTrans")
-RELEASE_VERSION = "1.1.0"
+RELEASE_VERSION = yaml.safe_load(
+    (ROOT / "dockpilot.yml").read_text(encoding="utf-8")
+)["version"]
 APP_IMAGE = f"local/jcec-protrans:{RELEASE_VERSION}-amd64"
 
 
@@ -73,13 +75,28 @@ def test_release_version_and_amd64_image_are_consistent():
         assert service["image"].endswith("-amd64")
 
 
-def test_every_service_has_explicit_image_and_no_host_port():
+def test_every_service_has_explicit_image_and_only_web_publishes_fixed_port():
     compose = load_yaml("docker-compose.yml")
     for name, service in compose["services"].items():
         assert service.get("image"), name
-        assert "ports" not in service, name
         assert "privileged" not in service, name
         assert "/var/run/docker.sock" not in str(service), name
+        if name == "pid-translate":
+            assert service.get("ports") == ["10001:8000"]
+            assert not service.get("expose")
+        else:
+            assert "ports" not in service, name
+
+
+def test_bundle_script_uses_manual_local_environment_without_generator():
+    script = (ROOT / "scripts" / "build_dockpilot_bundle.sh").read_text(
+        encoding="utf-8"
+    )
+    assert "test -f .env.dockpilot" in script
+    assert "docker compose --env-file .env.dockpilot config" in script
+    assert "validate_production_environment" in script
+    assert "prepare_dockpilot_env.py" not in script
+    assert "readiness" not in script
 
 
 def test_compose_uses_only_named_volumes():

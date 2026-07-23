@@ -11,14 +11,17 @@ STAGE="$ROOT/dist/dockpilot-stage"
 DOCKPILOT_BIN=${DOCKPILOT_BIN:-dockpilot}
 
 command -v docker >/dev/null || { echo "缺少 Docker" >&2; exit 1; }
-test -f .env.dockpilot || { echo "请先生成 .env.dockpilot" >&2; exit 1; }
+test -f .env.dockpilot || {
+  echo "缺少 .env.dockpilot；请根据已验证的部署配置手工创建该本地文件" >&2
+  exit 1
+}
 PYTHON=.venv/bin/python
 test -x "$PYTHON" || PYTHON=python3
 "$PYTHON" - <<'PY'
 from dotenv import dotenv_values
 from production import validate_production_environment
 validate_production_environment(dict(dotenv_values('.env.dockpilot')))
-print('生产配置检查通过')
+print('生产配置静态检查通过')
 PY
 
 docker buildx build --provenance=false --platform linux/amd64 -t "$APP_IMAGE" --load .
