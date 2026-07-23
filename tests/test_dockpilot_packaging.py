@@ -161,12 +161,22 @@ def test_deployment_env_is_ignored():
         assert path in docker_ignored, (".dockerignore", path)
 
 
-def test_readme_compose_workflow_uses_deployment_environment():
+def test_readme_compose_workflow_uses_manual_local_environment():
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
-    prepare = ".venv/bin/python scripts/prepare_dockpilot_env.py --start-tls"
-    compose = "docker compose up -d --build"
-    assert "cp .env.example .env" not in readme
-    assert prepare in readme
-    assert readme.index(prepare) < readme.index(compose)
-    assert "本地部署凭据" in readme
-    assert "不要提交 `.env.dockpilot`" in readme
+    assert "scripts/prepare_dockpilot_env.py" not in readme
+    assert ".env.dockpilot" in readme
+    assert "chmod 600 .env.dockpilot" in readme
+    assert "10001" in readme
+    assert "构建机无需连接 LDAP" in readme
+    assert "DOCKPILOT_BIN=/path/to/dockpilot scripts/build_dockpilot_bundle.sh" in readme
+
+
+def test_deployment_guide_uses_manual_local_environment():
+    guide = (ROOT / "docs" / "DOCKPILOT_DEPLOYMENT.md").read_text(
+        encoding="utf-8"
+    )
+    assert "scripts/prepare_dockpilot_env.py" not in guide
+    assert "手工维护" in guide
+    assert "chmod 600 .env.dockpilot" in guide
+    assert "10001:8000" in guide
+    assert "不连接 LDAP" in guide

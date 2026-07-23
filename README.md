@@ -33,23 +33,22 @@ Excel ────────→ 稳定单元格 ID 批量翻译 ────�
 ```bash
 python3 -m venv .venv
 .venv/bin/pip install -r requirements.txt
-.venv/bin/python scripts/prepare_dockpilot_env.py --start-tls
 docker compose up -d --build
 ```
 
-准备脚本会安全询问已轮换的 LDAP 服务账号密码，只把本地部署凭据写入权限为 `0600` 的 `.env.dockpilot`，并生成管理员、会话和数据库随机密钥。立即保存脚本显示的管理员密码；不要提交 `.env.dockpilot`。
+本地预检使用手工维护的 `.env.dockpilot`，权限固定为 `0600`。
 
 ### DockPilot 纯内网离线部署
 
-JCEC 翻译中心采用四服务 Compose 离线包（Web、RQ worker、PostgreSQL、Redis），目标平台固定为 `linux/amd64`。部署服务器无需访问公网，也不会在运行时安装依赖。先轮换 LDAP 服务账号密码，再生成部署环境；待开发验收完成后再执行最终打包：
+JCEC 翻译中心采用四服务 Compose 离线包（Web、RQ worker、PostgreSQL、Redis），目标平台固定为 `linux/amd64`。部署服务器无需访问公网，也不会在运行时安装依赖。构建机项目根目录手工维护 `.env.dockpilot`，内容使用已经验证过的部署配置，权限固定为 `0600`，并由 Git 和 Docker 构建上下文忽略：
 
 ```bash
-.venv/bin/python scripts/prepare_dockpilot_env.py --start-tls
+chmod 600 .env.dockpilot
 
 DOCKPILOT_BIN=/path/to/dockpilot scripts/build_dockpilot_bundle.sh
 ```
 
-最终产物将是 `dist/dockpilot/jcec-protrans-1.2.1.dpcompose.tar.gz`，上传到 DockPilot 的“Upload Compose”。当前仓库尚未生成该最终包；完整说明见 [docs/DOCKPILOT_DEPLOYMENT.md](docs/DOCKPILOT_DEPLOYMENT.md)。
+构建机无需连接 LDAP；打包只执行配置格式检查、镜像构建和架构检查，不启动项目服务。生成的 Compose 会展开这份环境配置，并固定映射宿主机 `10001` 到 Web 容器的 `8000`。最终产物上传到 DockPilot 的“Upload Compose”；完整说明见 [docs/DOCKPILOT_DEPLOYMENT.md](docs/DOCKPILOT_DEPLOYMENT.md)。
 
 Compose 会启动 Web、RQ worker、PostgreSQL 和 Redis。业务文件、数据库和队列分别使用 `app-data`、`postgres-data` 和 `redis-data` 命名卷，不依赖项目目录的 bind mount。反向代理启用 HTTPS 后将 `SESSION_HTTPS_ONLY=true`。
 

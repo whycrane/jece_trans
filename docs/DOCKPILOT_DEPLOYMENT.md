@@ -2,30 +2,30 @@
 
 JCEC 翻译中心以四服务 Compose 离线包部署，目标平台固定为 `linux/amd64`。部署服务器处于纯内网环境，无需访问公网，也不会在运行时拉取镜像或安装软件。当前开发阶段尚未生成最终 `.dpcompose.tar.gz`；应在全部功能和容器验收完成后再执行最终打包。
 
-## 1. 生成部署密钥
+## 1. 维护本地生产环境文件
 
-截图中暴露过的 LDAP 服务账号密码必须先在域控侧轮换。然后执行：
+在受控构建机的项目根目录手工维护 `.env.dockpilot`，内容以已经验证可运行的 Compose 配置为准。后续配置变化时直接编辑该文件：
 
 ```bash
-.venv/bin/python scripts/prepare_dockpilot_env.py --start-tls
+chmod 600 .env.dockpilot
 ```
 
-脚本已内置已确认的非敏感域参数：`10.180.41.1:389`、服务账号 DN、吉林设计院组织结构搜索库、用户名属性 `cn` 和邮箱属性 `mail`。程序会安全询问轮换后的 LDAP 密码，生成 `.env.dockpilot`，并显示一次管理员密码。立即把管理员密码保存到企业密码管理工具。不要发送或提交 `.env.dockpilot`。
+构建机不连接 LDAP、PostgreSQL、Redis 或模型服务；发布脚本只校验配置格式和必填项。`.env.dockpilot` 由 Git 和 Docker 构建上下文忽略。
 
 389 端口必须使用 StartTLS。生产证书必须由容器信任的企业CA签发；不能关闭 `LDAP_VALIDATE_CERT`。如果域控证书由企业私有 CA 签发，需先把企业 CA 安装进应用镜像的系统信任库再打包。
 
 ## 2. 构建 amd64 离线包
 
-构建机需要能访问 Docker Hub 和 PyPI，并安装与目标平台匹配的 DockPilot CLI：
+构建机需要 Docker、Python 依赖，以及与目标服务器匹配的 DockPilot CLI：
 
 ```bash
 scripts/build_dockpilot_bundle.sh
 ```
 
-脚本会交叉构建 `linux/amd64` 应用镜像，拉取 amd64 PostgreSQL/Redis，逐一验证 `uname -m` 为 `x86_64`，再生成：
+脚本会静态校验 `.env.dockpilot`，交叉构建 `linux/amd64` 应用镜像，拉取 amd64 PostgreSQL/Redis，逐一验证 `uname -m` 为 `x86_64`，再生成包含展开环境配置和固定 `10001:8000` 映射的 Compose 离线包：
 
 ```text
-dist/dockpilot/jcec-protrans-1.1.0.dpcompose.tar.gz
+dist/dockpilot/jcec-protrans-1.2.2.dpcompose.tar.gz
 ```
 
 如果提示缺少 DockPilot CLI，amd64 镜像和 `dist/dockpilot-stage` 已准备完成；取得 CLI 后执行脚本提示的命令。
