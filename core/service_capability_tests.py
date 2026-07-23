@@ -1,12 +1,14 @@
 """Real capability tests for administrator-configured model services."""
 from __future__ import annotations
 
+import logging
 import re
 import tempfile
 import time
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import urlsplit, urlunsplit
 
 import fitz
 
@@ -24,6 +26,16 @@ _ROLE_BY_CAPABILITY = {
 }
 
 _TRANSLATION_SAMPLE = "The design pressure of pump P-101 is 1.6 MPa."
+logger = logging.getLogger(__name__)
+
+_SENSITIVE_ERROR_PATTERN = re.compile(
+    r"(?i)(api[_ -]?key|authorization|bearer\s+\S+|sk-[a-z0-9_-]+|token\s*[:=])"
+)
+_HTTP_STATUS_PATTERN = re.compile(r"\b([45]\d\d)\b")
+
+
+class ModelRequestFailure(RuntimeError):
+    """A model-call error with an administrator-safe summary."""
 
 
 @dataclass(frozen=True)
@@ -46,6 +58,45 @@ def profile_role(service: str, capability: str) -> str:
         return _ROLE_BY_CAPABILITY[(service, capability)]
     except KeyError as err:
         raise ValueError("未知模型服务测试能力") from err
+
+
+def _safe_gateway_url(base_url: object) -> str:
+    """Return a gateway URL suitable for diagnostic logs, without credentials."""
+    parsed = urlsplit(str(base_url or ""))
+    if not parsed.scheme or not parsed.hostname:
+        return ""
+    host = parsed.hostname
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    try:
+        netloc = f"{host}:{parsed.port}" if parsed.port is not None else host
+    except ValueError:
+        return ""
+    return urlunsplit((parsed.scheme, netloc, parsed.path, "", ""))
+
+
+def _safe_model_request_error(err: Exception) -> str:
+    """Summarize a model exception without passing through gateway response text."""
+    name = type(err).__name__
+    status_code = getattr(err, "status_code", None)
+    if not isinstance(status_code, int) or not 400 <= status_code <= 599:
+        match = _HTTP_STATUS_PATTERN.search(str(err))
+        status_code = int(match.group(1)) if match else None
+    if status_code is not None:
+        return f"翻译模型请求失败（{name}）：HTTP {status_code}"
+    if _SENSITIVE_ERROR_PATTERN.search(str(err)):
+        return f"翻译模型请求失败（{name}）"
+    return f"翻译模型请求失败（{name}）"
+
+
+def _safe_capability_error(err: Exception) -> str:
+    """Keep stored/public capability errors bounded and free of secret-like text."""
+    text = str(err).replace("\n", " ").strip()
+    if isinstance(err, ModelRequestFailure):
+        return text[:500]
+    if _SENSITIVE_ERROR_PATTERN.search(text):
+        return f"服务能力测试失败（{type(err).__name__}）"
+    return text[:500] or f"服务能力测试失败（{type(err).__name__}）"
 
 
 def _sample_pdf(path: Path) -> Path:
@@ -71,7 +122,7 @@ async def _translate_text(source: str, cfg: dict, client) -> str:
     try:
         response = await client.translate_text(source, cfg=cfg)
     except Exception as err:
-        raise RuntimeError("翻译模型请求失败") from err
+        raise ModelRequestFailure(_safe_model_request_error(err)) from None
     return str(response or "").strip()
 
 
@@ -160,13 +211,27 @@ async def run_capability(
             tested_at,
         )
     except Exception as err:  # capability errors are returned to the administrator card
+        latency_ms = max(0, int((time.perf_counter() - started) * 1000))
+        role = profile_role(service, capability)
+        profile = get_profile(role, normalized)
+        error = _safe_capability_error(err)
+        safe_exception = RuntimeError(error)
+        logger.error(
+            "管理员服务能力测试失败 service=%s capability=%s model=%s base_url=%s latency_ms=%s",
+            service,
+            capability,
+            profile.get("model") or "",
+            _safe_gateway_url(profile.get("base_url")),
+            latency_ms,
+            exc_info=(type(safe_exception), safe_exception, err.__traceback__),
+        )
         return CapabilityResult(
             False,
             "failed",
             service,
             capability,
-            max(0, int((time.perf_counter() - started) * 1000)),
+            latency_ms,
             "",
-            str(err)[:500],
+            error,
             tested_at,
         )

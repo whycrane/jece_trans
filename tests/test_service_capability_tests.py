@@ -3,7 +3,12 @@ import asyncio
 import pytest
 
 import core.service_capability_tests as capability_module
-from core.service_capability_tests import CapabilityResult, profile_role, run_capability
+from core.service_capability_tests import (
+    CapabilityResult,
+    _safe_gateway_url,
+    profile_role,
+    run_capability,
+)
 
 
 TRANSLATION_SAMPLE = "The design pressure of pump P-101 is 1.6 MPa."
@@ -33,6 +38,14 @@ class _TextOnlyClient:
     async def translate_text(self, source, cfg=None):
         self.calls.append((source, cfg))
         return self.replies.pop(0)
+
+
+class _FailingTextClient:
+    async def translate_text(self, source, cfg=None):
+        raise RuntimeError(
+            "401 Unauthorized; bearer sk-test-secret; "
+            "body=The design pressure of pump P-101 is 1.6 MPa."
+        )
 
 
 def test_capability_result_public_shape():
@@ -85,6 +98,32 @@ def test_connectivity_rejects_empty_response_without_echoing_it(reply):
     assert result.ok is False
     assert result.status == "failed"
     assert result.error == "翻译模型未返回有效内容"
+
+
+def test_model_request_failure_returns_safe_summary_and_logs_context(caplog):
+    caplog.set_level("ERROR", logger="core.service_capability_tests")
+
+    result = asyncio.run(
+        run_capability("openai", "connectivity", _cfg(), client=_FailingTextClient())
+    )
+
+    assert result.ok is False
+    assert "RuntimeError" in result.error
+    assert "401" in result.error
+    assert "sk-test-secret" not in result.error
+    assert TRANSLATION_SAMPLE not in result.error
+    assert "service=openai" in caplog.text
+    assert "capability=connectivity" in caplog.text
+    assert "model=configured-model" in caplog.text
+    assert "base_url=http://llm/v1" in caplog.text
+    assert "sk-test-secret" not in caplog.text
+    assert TRANSLATION_SAMPLE not in caplog.text
+
+
+def test_safe_gateway_url_removes_userinfo_query_and_fragment():
+    assert _safe_gateway_url(
+        "http://name:secret@example.test/v1?api_key=hidden#fragment"
+    ) == "http://example.test/v1"
 
 
 def test_translation_uses_fixed_english_sample_and_preserves_engineering_tokens():

@@ -395,6 +395,49 @@ def test_service_test_uses_unsaved_values_without_activating_them(
     assert config_store.get()["base_url"] == original["base_url"]
 
 
+def test_service_test_returns_safe_business_failure(tmp_path, monkeypatch, db_session):
+    _use_store(tmp_path, monkeypatch)
+    admin = db_session.query(User).filter_by(username="safe-failure.admin").one_or_none()
+    if admin is None:
+        admin = User(username="safe-failure.admin", display_name="管理员", is_admin=True)
+        db_session.add(admin)
+        db_session.flush()
+    app.dependency_overrides[get_db] = lambda: db_session
+    app.dependency_overrides[current_user] = lambda: admin
+
+    async def fake_run(service, capability, cfg, client=None):
+        return CapabilityResult(
+            False,
+            "failed",
+            service,
+            capability,
+            9,
+            "",
+            "翻译模型请求失败（AuthenticationError）：HTTP 401",
+            "2026-07-23T00:00:00+00:00",
+        )
+
+    monkeypatch.setattr(app_module, "run_capability", fake_run)
+    try:
+        response = TestClient(app).post(
+            "/api/admin/service-test/openai/connectivity",
+            json={"model_profiles": {"translation_model": {
+                "enabled": True,
+                "base_url": "http://unsaved/v1",
+                "api_key": "secret-value",
+                "model": "translation",
+            }}},
+        )
+    finally:
+        app.dependency_overrides.clear()
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["ok"] is False
+    assert payload["error"] == "翻译模型请求失败（AuthenticationError）：HTTP 401"
+    assert "secret-value" not in response.text
+
+
 def test_translation_capability_response_immediately_aggregates_current_results(
     tmp_path, monkeypatch, db_session,
 ):
