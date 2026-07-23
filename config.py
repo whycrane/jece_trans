@@ -6,13 +6,31 @@
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass
 from pathlib import Path
 
+import yaml
 from dotenv import load_dotenv
 
 BASE_DIR = Path(__file__).resolve().parent
 load_dotenv(BASE_DIR / ".env")
+
+
+def _read_app_version(manifest_path: Path | None = None) -> str:
+    """Read the public release version without making startup depend on the manifest."""
+    path = manifest_path or BASE_DIR / "dockpilot.yml"
+    try:
+        manifest = yaml.safe_load(path.read_text(encoding="utf-8"))
+        version = str(manifest.get("version", "")).strip()
+    except (AttributeError, OSError, TypeError, ValueError, yaml.YAMLError):
+        return "未知"
+    if not re.fullmatch(r"[0-9A-Za-z][0-9A-Za-z._+-]{0,63}", version):
+        return "未知"
+    return version
+
+
+APP_VERSION = _read_app_version()
 
 # 所有运行时数据集中到 data/，便于 Docker 单卷持久化
 DATA_DIR = BASE_DIR / "data"

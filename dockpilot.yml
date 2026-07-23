@@ -1,7 +1,7 @@
 name: jcec-protrans
 group: JCEC 翻译中心
 type: compose
-version: 1.2.1
+version: 1.2.3
 platform: linux/amd64
 compose_file: docker-compose.yml
 entry_service: pid-translate

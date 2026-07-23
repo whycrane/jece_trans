@@ -20,7 +20,7 @@ from starlette.middleware.sessions import SessionMiddleware
 
 import config_store
 import jobs
-from config import BASE_DIR, OUTPUT_DIR, UPLOAD_DIR, settings
+from config import APP_VERSION, BASE_DIR, OUTPUT_DIR, UPLOAD_DIR, settings
 from core.doc_translator import SUPPORTED as DOC_EXTS
 from core.doc_translator import translate_document
 from core.excel_translator import translate_excel
@@ -204,6 +204,7 @@ def _page_ctx(active: str) -> dict:
         "mock": cfg["use_mock"],
         "model": cfg["model"],
         "model_status": status,
+        "app_version": APP_VERSION,
         "active": active,
     }
 

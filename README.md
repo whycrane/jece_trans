@@ -48,7 +48,7 @@ chmod 600 .env.dockpilot
 DOCKPILOT_BIN=/path/to/dockpilot scripts/build_dockpilot_bundle.sh
 ```
 
-构建机无需连接 LDAP；打包只执行配置格式检查、镜像构建和架构检查，不启动项目服务。生成的 Compose 会展开这份环境配置，并固定映射宿主机 `10001` 到 Web 容器的 `8000`。最终产物上传到 DockPilot 的“Upload Compose”；完整说明见 [docs/DOCKPILOT_DEPLOYMENT.md](docs/DOCKPILOT_DEPLOYMENT.md)。
+构建机无需连接 LDAP；打包只执行配置格式检查、镜像构建和架构检查，不启动项目服务。生成的 Compose 会展开这份环境配置，并固定映射宿主机 `10001` 到 Web 容器的 `8000`。当前发布版本为 `1.2.3`；最终产物上传到 DockPilot 的“Upload Compose”。完整说明见 [docs/DOCKPILOT_DEPLOYMENT.md](docs/DOCKPILOT_DEPLOYMENT.md)。
 
 Compose 会启动 Web、RQ worker、PostgreSQL 和 Redis。业务文件、数据库和队列分别使用 `app-data`、`postgres-data` 和 `redis-data` 命名卷，不依赖项目目录的 bind mount。反向代理启用 HTTPS 后将 `SESSION_HTTPS_ONLY=true`。
 

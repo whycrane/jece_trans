@@ -25,7 +25,7 @@ scripts/build_dockpilot_bundle.sh
 脚本会静态校验 `.env.dockpilot`，交叉构建 `linux/amd64` 应用镜像，拉取 amd64 PostgreSQL/Redis，逐一验证 `uname -m` 为 `x86_64`，再生成包含展开环境配置和固定 `10001:8000` 映射的 Compose 离线包：
 
 ```text
-dist/dockpilot/jcec-protrans-1.2.2.dpcompose.tar.gz
+dist/dockpilot/jcec-protrans-1.2.3.dpcompose.tar.gz
 ```
 
 如果提示缺少 DockPilot CLI，amd64 镜像和 `dist/dockpilot-stage` 已准备完成；取得 CLI 后执行脚本提示的命令。

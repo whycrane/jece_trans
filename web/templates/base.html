@@ -48,6 +48,7 @@
         {% if user is defined %}<div class="model">用户 <b>{{ user.display_name }}</b></div>{% endif %}
         {% if model_status is defined %}
         <div class="model">模型 <b>{{ model or "(未设置)" }}</b></div>
+        <div class="model">版本 <b>{{ app_version }}</b></div>
         {% endif %}
         {% if user is defined or active == 'admin' %}
         <div class="foot-row">

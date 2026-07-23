@@ -66,6 +66,7 @@ def test_release_version_and_amd64_image_are_consistent():
     compose = load_yaml("docker-compose.yml")
     build_script = (ROOT / "scripts" / "build_dockpilot_bundle.sh").read_text(encoding="utf-8")
     assert manifest["name"] == "jcec-protrans"
+    assert RELEASE_VERSION == "1.2.3"
     assert manifest["version"] == RELEASE_VERSION
     assert manifest["platform"] == "linux/amd64"
     assert compose["services"]["pid-translate"]["image"] == APP_IMAGE
