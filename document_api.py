@@ -451,11 +451,15 @@ def _public_reader_payload(ir: DocumentIR) -> dict:
             if block.confidence_level in {"high", "medium", "low", "failed"}
             else "low"
         )
+        source_fallback = (
+            status in {"source_fallback", "failed"}
+            or "翻译失败，已保留原文" in block.warnings
+        )
         if structured_content.get("unparsed_page"):
             warnings = ["本页未提取到有效内容，当前显示原始页面，未翻译"]
-        elif status in {"warning", "source_fallback", "failed"}:
+        elif source_fallback:
             warnings = ["翻译未完整完成，已保留原文"]
-        elif block.warnings:
+        elif status == "warning" or block.warnings:
             warnings = ["该内容可能不完整，请复核"]
         else:
             warnings = []

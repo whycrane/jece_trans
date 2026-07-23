@@ -82,6 +82,7 @@ def test_translate_pdf_ir_needs_only_translate_text_and_preserves_tokens(monkeyp
         "failed_units": [],
         "untranslated": 0,
         "untranslated_units": [],
+        "review_units": [],
         "partial_delivery": False,
         "test_only": False,
     }
@@ -120,7 +121,10 @@ def test_one_failed_unit_keeps_source_and_other_units_continue(monkeypatch):
     assert translated.blocks[0].translation_status == "warning"
     assert "翻译失败，已保留原文" in translated.blocks[0].warnings
     assert translated.blocks[1].translation == "正常单元"
-    assert stats["failed_units"] == [{"id": "bad", "issues": ["translation_failed"]}]
+    assert stats["failed_units"] == [{
+        "id": "bad", "issues": ["translation_failed"],
+        "reason": "translation_model:RuntimeError",
+    }]
     assert stats["untranslated_units"] == ["bad"]
     assert stats["partial_delivery"] is True
     assert any("翻译失败" in value for value in translated.warnings)
@@ -230,7 +234,7 @@ def test_forced_chunk_boundary_never_splits_or_loses_protected_token(monkeypatch
 
 
 @pytest.mark.parametrize("mode", ["duplicate", "reorder"])
-def test_assembled_translation_rejects_duplicated_or_reordered_placeholders(
+def test_assembled_translation_delivers_duplicated_or_reordered_placeholders_for_review(
     monkeypatch, mode,
 ):
     class CorruptingFake:
@@ -248,13 +252,39 @@ def test_assembled_translation_rejects_duplicated_or_reordered_placeholders(
 
     translated, stats = asyncio.run(pdf_translation.translate_pdf_ir(ir, cfg=_cfg()))
 
-    assert translated.blocks[0].translation == source
+    assert translated.blocks[0].translation != source
     assert translated.blocks[0].translation_status == "warning"
-    assert "翻译失败，已保留原文" in translated.blocks[0].warnings
-    assert stats["failed_units"] == [{
-        "id": "protected-order", "issues": ["translation_failed"],
+    assert "protected_token_sequence_changed" in translated.blocks[0].warnings
+    assert stats["failed_units"] == []
+    assert stats["untranslated_units"] == []
+    assert stats["review_units"] == [{
+        "id": "protected-order", "issues": ["protected_token_sequence_changed"],
     }]
-    assert stats["untranslated_units"] == ["protected-order"]
+
+
+def test_non_chinese_model_reply_is_delivered_for_review_but_empty_reply_falls_back(
+    monkeypatch,
+):
+    class MixedReplyFake:
+        async def translate_text(self, text, _prompt="", **_kwargs):
+            return "" if "Empty reply" in text else "Pump station"
+
+    monkeypatch.setattr(pdf_translation, "llm", MixedReplyFake())
+    ir = _ir(
+        BlockIR("english", "paragraph", 0, 0, [0, 0, 1, 1], source_content="Pump station"),
+        BlockIR("empty", "paragraph", 0, 1, [0, 0, 1, 1], source_content="Empty reply"),
+    )
+
+    translated, stats = asyncio.run(pdf_translation.translate_pdf_ir(ir, cfg=_cfg()))
+
+    assert translated.blocks[0].translation == "Pump station"
+    assert "translation_not_chinese" in translated.blocks[0].warnings
+    assert translated.blocks[1].translation == "Empty reply"
+    assert "翻译失败，已保留原文" in translated.blocks[1].warnings
+    assert stats["untranslated_units"] == ["empty"]
+    assert stats["review_units"] == [{
+        "id": "english", "issues": ["translation_not_chinese"],
+    }]
 
 
 def test_cancellation_stops_calls_waiting_for_role_limit(monkeypatch):

@@ -274,6 +274,28 @@ def test_reader_data_exposes_only_safe_delivery_summary(db_session, library_env)
     assert payload["blocks"][0]["structured_content"] == {"level": 2}
 
 
+def test_reader_distinguishes_reviewed_translation_from_source_fallback():
+    ir = DocumentIR(
+        "mineru", "1", "f" * 64, 1, [PageIR(0, 100, 100)], [
+            BlockIR(
+                "review", "paragraph", 0, 0, [0, 0, 1, 1],
+                source_content="Pump station", translation="Pump station",
+                translation_status="warning", warnings=["translation_not_chinese"],
+            ),
+            BlockIR(
+                "fallback", "paragraph", 0, 1, [0, 0, 1, 1],
+                source_content="Empty reply", translation="Empty reply",
+                translation_status="warning", warnings=["翻译失败，已保留原文"],
+            ),
+        ],
+    )
+
+    payload = document_api._public_reader_payload(ir)
+
+    assert payload["blocks"][0]["warnings"] == ["该内容可能不完整，请复核"]
+    assert payload["blocks"][1]["warnings"] == ["翻译未完整完成，已保留原文"]
+
+
 def test_library_accepts_utf8_text_and_marks_it_for_common_delivery(db_session, library_env):
     client = _client(db_session, library_env.alice)
 
