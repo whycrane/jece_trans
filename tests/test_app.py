@@ -1,5 +1,6 @@
 from types import SimpleNamespace
 
+import pytest
 from fastapi.testclient import TestClient
 
 import app as app_module
@@ -33,4 +34,17 @@ def test_authenticated_page_displays_release_version(monkeypatch):
 
     assert response.status_code == 200
     assert "版本 <b>1.2.3</b>" in response.text
-    assert app_module._page_ctx("excel")["app_version"] == config.APP_VERSION
+    assert app_module._shared_template_context(None)["app_version"] == config.APP_VERSION
+
+
+@pytest.mark.parametrize("path", ["/documents", "/engineering-excel"])
+def test_primary_pages_display_release_version(path):
+    user = SimpleNamespace(display_name="测试用户", is_admin=False)
+    app_module.app.dependency_overrides[current_user] = lambda: user
+    try:
+        response = TestClient(app_module.app).get(path)
+    finally:
+        app_module.app.dependency_overrides.clear()
+
+    assert response.status_code == 200
+    assert "版本 <b>1.2.3</b>" in response.text

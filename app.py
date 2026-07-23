@@ -142,7 +142,17 @@ if settings.admin_password == "admin" or settings.session_secret == "change-me-p
         "请在 .env 中改成自己的值再部署，或关闭 LOCAL_AUTH。"
     )
 app.mount("/static", StaticFiles(directory=BASE_DIR / "web" / "static"), name="static")
-templates = Jinja2Templates(directory=BASE_DIR / "web" / "templates")
+
+
+def _shared_template_context(_request: Request) -> dict:
+    """Values available to every rendered page, including router-owned pages."""
+    return {"app_version": APP_VERSION}
+
+
+templates = Jinja2Templates(
+    directory=BASE_DIR / "web" / "templates",
+    context_processors=[_shared_template_context],
+)
 app.state.templates = templates
 app.include_router(document_router)
 app.include_router(engineering_excel_router)
@@ -204,7 +214,6 @@ def _page_ctx(active: str) -> dict:
         "mock": cfg["use_mock"],
         "model": cfg["model"],
         "model_status": status,
-        "app_version": APP_VERSION,
         "active": active,
     }
 
