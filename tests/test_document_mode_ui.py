@@ -130,6 +130,7 @@ def test_reader_groups_every_page_and_uses_original_images_only():
     assert "translated_image_url" not in script
     assert "translated_asset_ref" not in script
     assert "imageMode" not in script
+    assert "translated_labels" not in script
 
 
 def test_reader_failed_page_warns_before_original_preview_and_banner_is_safe():
@@ -167,15 +168,18 @@ const reader = require(process.argv[1]);
 const blocks = [
   {id:"late",type:"table",page:0,order:9,source_content:"Late",asset_ref:"assets/table.png",structured_content:{rows:[["Late"]]}},
   {id:"early",type:"title",page:0,order:1,source_content:"Early",structured_content:{}},
+  {id:"image-only",type:"figure",page:1,order:0,asset_ref:"assets/figure.png",
+   structured_content:{image_only_page:true,caption:["Original caption"],translated_caption:["译文图注"],
+     labels:[{text:"PRIVATE LABEL"}],translated_labels:["私有标签"],analysis:"PRIVATE ANALYSIS",translated_analysis:"私有分析"}},
   {id:"fallback",type:"figure",page:2,order:0,asset_ref:"assets/page.png",
    warnings:["本页未提取到有效内容，当前显示原始页面，未翻译"],
    structured_content:{unparsed_page:true}},
 ];
 const data = {
   pages:[
-    {index:0,parse_status:"parsed"},
-    {index:1,parse_status:"parsed"},
-    {index:2,parse_status:"failed"},
+    {index:0,parse_status:"parsed",translation_disposition:"translated"},
+    {index:1,parse_status:"parsed",translation_disposition:"image_only_skipped"},
+    {index:2,parse_status:"failed",translation_disposition:"parse_failed"},
   ],
   blocks,
 };
@@ -194,13 +198,55 @@ assert(html.indexOf('</table>') < html.indexOf('class="reader-source-link"',html
 const warning = "本页未提取到有效内容，当前显示原始页面，未翻译";
 assert.strictEqual(html.split(warning).length - 1, 1);
 assert(html.indexOf(warning) < html.indexOf('/assets/version/assets/page.png'));
+const imageOnlyWarning = "本页仅包含图片内容，按当前文本翻译模式未翻译";
+assert.strictEqual(html.split(imageOnlyWarning).length - 1, 1);
+assert(html.indexOf(imageOnlyWarning) < html.indexOf('/assets/version/assets/figure.png'));
+assert(html.includes("译文图注"));
+assert(html.includes("Original caption"));
+assert(!html.includes("PRIVATE LABEL"));
+assert(!html.includes("私有标签"));
+assert(!html.includes("PRIVATE ANALYSIS"));
+assert(!html.includes("私有分析"));
 assert(html.includes('loading="lazy" decoding="async"'));
-assert.strictEqual((html.match(/class="reader-source-link"/g)||[]).length,3);
+assert.strictEqual((html.match(/class="reader-source-link"/g)||[]).length,4);
 assert(html.includes('<button type="button" class="reader-source-link"'));
 assert(html.includes('aria-label="查看第 1 页原文"'));
 assert(!html.includes('role="button"'));
 assert(!html.includes('tabindex='));
 assert(!html.includes("translated_image_url"));
+
+const visualFallbacks = [
+  {id:"absent",type:"figure",page:0,structured_content:{
+    caption:["Absent <caption>"],footnote:["Absent & footnote"],
+  }},
+  {id:"blank",type:"figure",page:0,structured_content:{
+    caption:["Blank caption"],translated_caption:["   "],
+    footnote:["Blank footnote"],translated_footnote:[""],
+  }},
+  {id:"shorter",type:"figure",page:0,structured_content:{
+    caption:["Caption one","Caption two"],translated_caption:["图注一"],
+    footnote:["Footnote one","Footnote two"],translated_footnote:["脚注一"],
+  }},
+  {id:"non-array",type:"figure",page:0,structured_content:{
+    caption:["Safe caption"],translated_caption:"错误形状",
+    footnote:["Safe footnote"],translated_footnote:{value:"错误形状"},
+  }},
+].map(block=>renderer.renderBlock(block)).join("");
+assert(visualFallbacks.includes('<span class="reader-source-fallback">Absent &lt;caption&gt;</span>'));
+assert(visualFallbacks.includes('<span class="reader-source-fallback">Absent &amp; footnote</span>'));
+assert(visualFallbacks.includes('<span class="reader-source-fallback">Blank caption</span>'));
+assert(visualFallbacks.includes('<span class="reader-source-fallback">Blank footnote</span>'));
+assert(visualFallbacks.includes('<strong><span class="zh">图注一</span><span class="en">Caption one</span></strong>'));
+assert(visualFallbacks.includes('<small><span class="zh">脚注一</span><span class="en">Footnote one</span></small>'));
+assert(visualFallbacks.includes('<span class="reader-source-fallback">Caption two</span>'));
+assert(visualFallbacks.includes('<span class="reader-source-fallback">Footnote two</span>'));
+assert(visualFallbacks.includes('<span class="reader-source-fallback">Safe caption</span>'));
+assert(visualFallbacks.includes('<span class="reader-source-fallback">Safe footnote</span>'));
+assert(!visualFallbacks.includes("错误形状"));
+const englishModeVisible = visualFallbacks.replace(/<span class="zh">.*?<\/span>/g,"");
+assert(englishModeVisible.includes('<span class="reader-source-fallback">Blank caption</span>'));
+assert(englishModeVisible.includes('<span class="reader-source-fallback">Caption two</span>'));
+assert(englishModeVisible.includes('<span class="reader-source-fallback">Footnote two</span>'));
 
 const fallbackPages=new Set();
 assert.strictEqual(reader.shouldHideBlock({confidence_level:"low"},"",true,fallbackPages),false);
