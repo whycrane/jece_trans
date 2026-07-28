@@ -97,6 +97,9 @@ def test_docx_has_single_layout_word_contract_and_pdf_modes_are_grouped():
     assert 'value="reader"' in template
     assert 'value="layout"' in template
     assert 'value="pure"' in template
+    assert 'value="images"' not in template
+    assert "PDF 请使用文档库；图片及图片内文字保持原样" in template
+    assert 'images: "⤓ 翻译图片 ZIP"' not in script
     assert 'endsWith(".docx")' in script
     assert 'pdfModes.hidden = isDocx' in script
     assert 'docxModeNote.hidden = !isDocx' in script

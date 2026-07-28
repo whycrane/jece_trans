@@ -2,7 +2,6 @@
 (function () {
   const VARIANT_LABEL = {
     result: "下载译文 Excel", translated: "⤓ 下载中文 Word", pure: "⤓ 纯中文 PDF", bilingual: "⤓ 并排对照 PDF",
-    images: "⤓ 翻译图片 ZIP",
     viewer: "🖼 打开原版式对照", reader: "📖 打开对照阅读",
   };
   const OPEN_PATH = { viewer: "view", reader: "read" };  // 这两个是打开页面，不是下载

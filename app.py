@@ -35,7 +35,7 @@ from auth import AuthenticationRequired, current_admin, current_user
 from database import get_db, init_db
 from sqlalchemy import select
 from sqlalchemy.orm import Session
-from document_api import router as document_router, workflow_for_request
+from document_api import router as document_router
 from engineering_excel_api import (
     cleanup_engineering_trash,
     cleanup_expired_engineering_excel,
@@ -303,16 +303,15 @@ async def api_excel(file: UploadFile = File(...), user=Depends(current_user)):
 @app.post("/api/document")
 async def api_document(file: UploadFile = File(...), mode: list[str] = Form(["reader"]), user=Depends(current_user)):
     ext = Path(file.filename or "").suffix.lower()
+    modes = mode or ["reader"]
     if ext not in DOC_EXTS:
         raise HTTPException(400, f"支持的格式：{', '.join(sorted(DOC_EXTS))}")
-    if ext == ".pdf" and workflow_for_request(
-        config_store.get(), user.id, "pdf", is_admin=bool(user.is_admin),
-        username=str(user.username or ""),
-    ) == "four_model":
-        raise HTTPException(409, "PDF 请从文档库上传，以确保使用持久任务和生产质量门禁")
-    modes = mode or ["reader"]   # 多选；reader/layout/pure 由 translate_document 按格式归一
-    if ext != ".pdf" and "images" in modes:
-        raise HTTPException(400, "翻译图片仅支持 PDF 文件")
+    if ext == ".pdf" and "images" in modes:
+        raise HTTPException(400, "当前仅保留原始图片，不提供图片文字翻译")
+    if ext == ".pdf":
+        raise HTTPException(409, "PDF 请从文档库上传，以使用文本翻译流程")
+    if "images" in modes:
+        raise HTTPException(400, "图片文字翻译不适用于当前文档格式")
     job_id = jobs.create("document", file.filename or f"input{ext}", user.id)
     src = await _save_upload(file, job_id)
 

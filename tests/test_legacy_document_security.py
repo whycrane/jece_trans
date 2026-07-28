@@ -4,10 +4,56 @@ import asyncio
 import io
 from types import SimpleNamespace
 
-from fastapi import UploadFile
+from fastapi import HTTPException, UploadFile
+import pytest
 
 import app as app_module
 import jobs
+
+
+def _guard_legacy_pdf_work(monkeypatch):
+    async def forbidden_translate(*_args, **_kwargs):
+        raise AssertionError("legacy PDF translation must not run")
+
+    def forbidden_job(*_args, **_kwargs):
+        raise AssertionError("legacy PDF job must not be created")
+
+    monkeypatch.setattr(app_module, "translate_document", forbidden_translate)
+    monkeypatch.setattr(app_module.jobs, "create", forbidden_job)
+
+
+def test_legacy_pdf_reader_request_is_rejected_before_translation(monkeypatch):
+    _guard_legacy_pdf_work(monkeypatch)
+
+    async def run_request():
+        return await app_module.api_document(
+            UploadFile(file=io.BytesIO(b"fake pdf"), filename="source.pdf"),
+            mode=["reader"],
+            user=SimpleNamespace(id="legacy-user"),
+        )
+
+    with pytest.raises(HTTPException) as error:
+        asyncio.run(run_request())
+
+    assert error.value.status_code == 409
+    assert error.value.detail == "PDF 请从文档库上传，以使用文本翻译流程"
+
+
+def test_legacy_pdf_images_request_is_rejected_before_translation(monkeypatch):
+    _guard_legacy_pdf_work(monkeypatch)
+
+    async def run_request():
+        return await app_module.api_document(
+            UploadFile(file=io.BytesIO(b"fake pdf"), filename="source.pdf"),
+            mode=["images"],
+            user=SimpleNamespace(id="legacy-user"),
+        )
+
+    with pytest.raises(HTTPException) as error:
+        asyncio.run(run_request())
+
+    assert error.value.status_code == 400
+    assert error.value.detail == "当前仅保留原始图片，不提供图片文字翻译"
 
 
 def test_legacy_document_failure_is_redacted(tmp_path, monkeypatch, caplog):
