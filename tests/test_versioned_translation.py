@@ -1,5 +1,7 @@
-from core.document_ir import BlockIR, DocumentIR
+from core.document_ir import BlockIR, DocumentIR, PageIR
+import core.versioned_translation as versioned_translation
 from core.versioned_translation import assign_translation, translation_units
+from core.translation_scope import IMAGE_ONLY_SKIPPED_PAGE
 
 
 def test_translation_units_include_figure_caption_and_footnote_and_assign_them():
@@ -61,3 +63,77 @@ def test_assign_translation_keeps_composite_block_warning_after_later_success():
     assert block.structured_content["translated_rows"] == [["Broken", "泵"]]
     assert block.translation_status == "warning"
     assert block.warnings == ["翻译失败，已保留原文"]
+
+
+def test_unit_contexts_exclude_titles_and_paragraphs_from_skipped_pages():
+    allowed_title = BlockIR(
+        "allowed-title",
+        "title",
+        0,
+        0,
+        [0, 0, 1, 1],
+        source_content="Allowed section",
+    )
+    first_body = BlockIR(
+        "first-body",
+        "paragraph",
+        0,
+        1,
+        [0, 0, 1, 1],
+        source_content="Pump station",
+    )
+    excluded_title = BlockIR(
+        "excluded-title",
+        "title",
+        1,
+        0,
+        [0, 0, 1, 1],
+        source_content="EXCLUDED SECRET TITLE",
+    )
+    excluded_ocr = BlockIR(
+        "excluded-ocr",
+        "paragraph",
+        1,
+        1,
+        [0, 0, 1, 1],
+        source_content="EXCLUDED OCR PARAGRAPH",
+    )
+    second_body = BlockIR(
+        "second-body",
+        "paragraph",
+        2,
+        0,
+        [0, 0, 1, 1],
+        source_content="Valve pressure",
+    )
+    ir = DocumentIR(
+        "mineru",
+        "1",
+        "hash",
+        3,
+        pages=[
+            PageIR(0, 612, 792),
+            PageIR(
+                1,
+                612,
+                792,
+                translation_disposition=IMAGE_ONLY_SKIPPED_PAGE,
+            ),
+            PageIR(2, 612, 792),
+        ],
+        blocks=[
+            allowed_title,
+            first_body,
+            excluded_title,
+            excluded_ocr,
+            second_body,
+        ],
+    )
+    _units, slots = translation_units(ir)
+
+    contexts = versioned_translation._unit_contexts(ir, slots)
+    combined = "\n".join(contexts.values())
+
+    assert "Allowed section" in combined
+    assert "EXCLUDED SECRET TITLE" not in combined
+    assert "EXCLUDED OCR PARAGRAPH" not in combined
