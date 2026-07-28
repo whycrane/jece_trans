@@ -12,6 +12,8 @@ def test_translation_units_include_figure_caption_and_footnote_and_assign_them()
         structured_content={
             "caption": ["Figure caption"],
             "footnote": ["Figure footnote"],
+            "labels": [{"text": "INLET"}],
+            "analysis": "A pump diagram analysis",
         },
     )
     ir = DocumentIR("mineru", "1", "hash", 1, blocks=[block])

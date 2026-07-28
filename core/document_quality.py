@@ -5,7 +5,8 @@ import re
 from pathlib import Path
 
 from core.document_fusion import extract_protected_tokens
-from core.document_ir import BlockIR, DocumentIR
+from core.document_ir import DocumentIR
+from core.translation_scope import translation_units
 
 
 _CJK = re.compile(r"[\u3400-\u9fff]")
@@ -147,55 +148,31 @@ def _artifact_ready(path: Path) -> bool:
 
 
 def _translated_units(ir: DocumentIR):
-    for block in ir.blocks:
-        if block.type in {"title", "paragraph", "equation"} and block.source_content.strip():
-            yield block.id, block.source_content, str(block.translation or ""), block
-        elif block.type == "list":
-            sources = block.structured_content.get("items") or []
-            translated = block.structured_content.get("translated_items") or []
-            for index, source in enumerate(sources):
-                if str(source).strip():
-                    yield f"{block.id}:list:{index}", str(source), _at(translated, index), block
-        elif block.type == "table":
-            sources = block.structured_content.get("rows") or []
-            translated = block.structured_content.get("translated_rows") or []
-            for row_index, row in enumerate(sources):
-                for column_index, source in enumerate(row):
-                    if str(source).strip():
-                        target_row = _at(translated, row_index, default=[])
-                        yield (
-                            f"{block.id}:cell:{row_index}:{column_index}",
-                            str(source),
-                            _at(target_row, column_index),
-                            block,
-                        )
-        elif block.type in {"figure", "chart", "drawing"}:
-            captions = block.structured_content.get("caption") or []
-            translated_captions = block.structured_content.get("translated_caption") or []
-            for index, source in enumerate(captions):
-                if str(source).strip():
-                    yield (
-                        f"{block.id}:caption:{index}",
-                        str(source),
-                        _at(translated_captions, index),
-                        block,
-                    )
-            footnotes = block.structured_content.get("footnote") or []
-            translated_footnotes = block.structured_content.get("translated_footnote") or []
-            for index, source in enumerate(footnotes):
-                if str(source).strip():
-                    yield (
-                        f"{block.id}:footnote:{index}",
-                        str(source),
-                        _at(translated_footnotes, index),
-                        block,
-                    )
-            labels = block.structured_content.get("labels") or []
-            translated = block.structured_content.get("translated_labels") or []
-            for index, label in enumerate(labels):
-                source = label.get("text") if isinstance(label, dict) else str(label)
-                if str(source).strip():
-                    yield f"{block.id}:label:{index}", str(source), _at(translated, index), block
+    units, slots = translation_units(ir)
+    for unit_id, source in units.items():
+        slot = slots[unit_id]
+        block = slot[0]
+        yield unit_id, source, _slot_translation(slot), block
+
+
+def _slot_translation(slot: tuple) -> str:
+    block, kind, *indexes = slot
+    if kind == "text":
+        return str(block.translation or "")
+    if kind == "list":
+        translated = block.structured_content.get("translated_items")
+        return str(_at(translated, indexes[0]) or "")
+    if kind == "cell":
+        translated = block.structured_content.get("translated_rows")
+        target_row = _at(translated, indexes[0], default=[])
+        return str(_at(target_row, indexes[1]) or "")
+    if kind == "caption":
+        translated = block.structured_content.get("translated_caption")
+        return str(_at(translated, indexes[0]) or "")
+    if kind == "footnote":
+        translated = block.structured_content.get("translated_footnote")
+        return str(_at(translated, indexes[0]) or "")
+    return ""
 
 
 def _at(values, index: int, default=""):

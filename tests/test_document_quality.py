@@ -1,7 +1,8 @@
 import pytest
 
-from core.document_ir import BlockIR, DocumentIR, FallbackEvent
+from core.document_ir import BlockIR, DocumentIR, FallbackEvent, PageIR
 from core.document_quality import PublicationBlocked, evaluate_release
+from core.translation_scope import IMAGE_ONLY_SKIPPED_PAGE
 
 
 def _ir(rows):
@@ -97,4 +98,83 @@ def test_release_checks_figure_caption_and_footnote_translation():
     result = evaluate_release(ir, required_artifacts={})
 
     assert result["translated_blocks"] == 2
+    assert result["translation_coverage"] == 1.0
+
+
+def test_release_coverage_uses_shared_allowlist_and_skips_image_only_ocr():
+    body = BlockIR(
+        "body",
+        "paragraph",
+        0,
+        0,
+        [0, 0, 1, 1],
+        source_content="Pump station",
+        translation="泵站",
+        locked=True,
+    )
+    figure = BlockIR(
+        "figure",
+        "figure",
+        0,
+        1,
+        [0, 0, 1, 1],
+        locked=False,
+        structured_content={
+            "labels": [{"text": "INLET"}],
+            "translated_labels": [""],
+            "analysis": "pump-diagram analysis",
+            "translated_analysis": "",
+        },
+    )
+    image_ocr = BlockIR(
+        "image-ocr",
+        "paragraph",
+        1,
+        0,
+        [0, 0, 1, 1],
+        source_content="OCR-like pump diagram",
+        locked=False,
+    )
+    ir = DocumentIR(
+        "mineru",
+        "1",
+        "hash",
+        2,
+        pages=[
+            PageIR(0, 612, 792),
+            PageIR(
+                1,
+                612,
+                792,
+                translation_disposition=IMAGE_ONLY_SKIPPED_PAGE,
+            ),
+        ],
+        blocks=[body, figure, image_ocr],
+    )
+
+    result = evaluate_release(ir, required_artifacts={})
+
+    assert result["translated_blocks"] == 1
+    assert result["translation_coverage"] == 1.0
+    assert result["untranslated_blocks"] == []
+
+
+def test_release_checks_table_caption_translation():
+    table = BlockIR(
+        "table",
+        "table",
+        0,
+        0,
+        [0, 0, 1, 1],
+        locked=True,
+        structured_content={
+            "caption": ["Table caption"],
+            "translated_caption": ["表题"],
+        },
+    )
+    ir = DocumentIR("mineru", "1", "hash", 1, blocks=[table])
+
+    result = evaluate_release(ir, required_artifacts={})
+
+    assert result["translated_blocks"] == 1
     assert result["translation_coverage"] == 1.0
