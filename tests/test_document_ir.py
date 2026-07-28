@@ -9,6 +9,7 @@ from core.document_ir import (
     PageIR,
     PageProfile,
 )
+from core.document_ir import IR_SCHEMA_VERSION, PAGE_TRANSLATION_DISPOSITIONS
 from core.mineru_client import normalize_output
 
 
@@ -82,6 +83,13 @@ def test_invalid_page_translation_disposition_normalizes_to_translated():
     page = PageIR(0, 612, 792, "parsed", [], "unknown")
 
     assert page.translation_disposition == "translated"
+
+
+def test_page_translation_disposition_schema_contract():
+    assert IR_SCHEMA_VERSION == 3
+    assert PAGE_TRANSLATION_DISPOSITIONS == {
+        "translated", "image_only_skipped", "parse_failed", "no_translation_required",
+    }
 
 
 def test_document_ir_roundtrip_preserves_fallback_events(tmp_path):

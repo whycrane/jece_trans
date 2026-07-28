@@ -78,6 +78,50 @@ def test_translation_units_exclude_skipped_and_failed_pages():
     assert texts == {}
 
 
+def test_translation_units_exclude_parse_failed_disposition_on_parsed_page():
+    page = PageIR(0, 612, 792, translation_disposition=PARSE_FAILED_PAGE)
+    block = BlockIR("failed", "paragraph", 0, 0, [0, 0, 1, 1], source_content="Skip")
+
+    texts, _ = translation_units(_ir(pages=[page], blocks=[block]))
+
+    assert texts == {}
+
+
+def test_numeric_zero_allowlisted_units_are_collected_and_not_image_only():
+    blocks = [
+        BlockIR("list", "list", 0, 0, [0, 0, 1, 1], structured_content={"items": [0]}),
+        BlockIR(
+            "table", "table", 0, 1, [0, 0, 1, 1], asset_ref="assets/table.png",
+            structured_content={"rows": [[0]]},
+        ),
+    ]
+    ir = _ir(blocks=blocks)
+
+    texts, _ = translation_units(ir)
+    apply_page_translation_dispositions(ir, requires_translation=lambda text: text.startswith("English"))
+
+    assert texts == {"list:list:0": "0", "table:cell:0:0": "0"}
+    assert ir.pages[0].translation_disposition == NO_TRANSLATION_REQUIRED_PAGE
+
+
+def test_profile_image_only_condition_overrides_allowlisted_ocr_text():
+    block = BlockIR("ocr", "paragraph", 0, 0, [0, 0, 1, 1], source_content="English OCR")
+    ir = _ir(blocks=[block], profiles=[PageProfile(0, "image", 0, 0.40)])
+
+    apply_page_translation_dispositions(ir, requires_translation=lambda text: text.startswith("English"))
+
+    assert ir.pages[0].translation_disposition == IMAGE_ONLY_SKIPPED_PAGE
+
+
+def test_asset_image_only_condition_without_allowlisted_text_or_image_heavy_profile():
+    block = BlockIR("visual", "figure", 0, 0, [0, 0, 1, 1], asset_ref="assets/figure.png")
+    ir = _ir(blocks=[block], profiles=[PageProfile(0, "mixed", 12, 0.10)])
+
+    apply_page_translation_dispositions(ir, requires_translation=lambda text: text.startswith("English"))
+
+    assert ir.pages[0].translation_disposition == IMAGE_ONLY_SKIPPED_PAGE
+
+
 def test_apply_page_translation_dispositions_classifies_all_outcomes():
     pages = [PageIR(index, 612, 792) for index in range(4)]
     pages[3].parse_status = "failed"

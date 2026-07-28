@@ -103,7 +103,7 @@ def _collect_annotations(
 def _add_unit(
     texts: dict[str, str], slots: dict[str, tuple], unit_id: str, value: object, slot: tuple
 ) -> None:
-    text = str(value or "")
+    text = "" if value is None else str(value)
     if text.strip():
         texts[unit_id] = text
         slots[unit_id] = slot
