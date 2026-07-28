@@ -29,9 +29,14 @@ def apply_page_translation_dispositions(
 ) -> None:
     """Classify each page without allowing visual content into translation scope."""
     raw_texts, raw_slots = _collect_translation_units(ir, respect_page_disposition=False)
-    unit_pages = {
-        unit_id: slot[0].page
-        for unit_id, slot in raw_slots.items()
+    texts_by_page: dict[int, list[str]] = {}
+    for unit_id, text in raw_texts.items():
+        page = raw_slots[unit_id][0].page
+        texts_by_page.setdefault(page, []).append(text)
+    asset_pages = {
+        block.page
+        for block in ir.blocks
+        if block.type in _VISUAL_OR_TABLE_TYPES and block.asset_ref
     }
     profiles = {profile.page: profile for profile in ir.page_profiles}
 
@@ -40,11 +45,9 @@ def apply_page_translation_dispositions(
             page.translation_disposition = PARSE_FAILED_PAGE
             continue
 
-        page_texts = [
-            text for unit_id, text in raw_texts.items() if unit_pages[unit_id] == page.index
-        ]
+        page_texts = texts_by_page.get(page.index, [])
         profile = profiles.get(page.index)
-        if _is_image_only_page(ir.blocks, page, profile, page_texts):
+        if _is_image_only_page(profile, page_texts, page.index in asset_pages):
             page.translation_disposition = IMAGE_ONLY_SKIPPED_PAGE
         elif any(requires_translation(text) for text in page_texts):
             page.translation_disposition = TRANSLATED_PAGE
@@ -114,13 +117,8 @@ def _sequence(value: object) -> list | tuple:
 
 
 def _is_image_only_page(
-    blocks: list[BlockIR], page: PageIR, profile: PageProfile | None, page_texts: list[str]
+    profile: PageProfile | None, page_texts: list[str], has_visual_or_table_asset: bool
 ) -> bool:
     if profile is not None and profile.text_chars == 0 and profile.image_ratio >= 0.40:
         return True
-    return not page_texts and any(
-        block.page == page.index
-        and block.type in _VISUAL_OR_TABLE_TYPES
-        and bool(block.asset_ref)
-        for block in blocks
-    )
+    return not page_texts and has_visual_or_table_asset

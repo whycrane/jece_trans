@@ -10,12 +10,20 @@ from core.translation_scope import (
 
 
 def _ir(*, pages=None, blocks=None, profiles=None):
+    resolved_pages = [PageIR(0, 612, 792)] if pages is None else pages
     return DocumentIR(
-        "mineru", "3.4", "hash", len(pages or [PageIR(0, 612, 792)]),
-        pages=pages or [PageIR(0, 612, 792)],
+        "mineru", "3.4", "hash", len(resolved_pages),
+        pages=resolved_pages,
         blocks=blocks or [],
         page_profiles=profiles or [],
     )
+
+
+def test_ir_helper_preserves_explicit_empty_pages():
+    ir = _ir(pages=[])
+
+    assert ir.page_count == 0
+    assert ir.pages == []
 
 
 def test_translation_units_collect_only_allowlisted_text_with_stable_slots():
