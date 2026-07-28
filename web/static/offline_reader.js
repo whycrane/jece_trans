@@ -33,16 +33,34 @@
     if (kind === "image_only") return IMAGE_ONLY_WARNING;
     return "";
   };
+  const reviewWarnings = (block, pagesByIndex = new Map()) => {
+    const page = pagesByIndex.get(Number(block?.page)) || {};
+    const values = [
+      ...(Array.isArray(page.warnings) ? page.warnings : []),
+      ...(Array.isArray(block?.warnings) ? block.warnings : []),
+    ];
+    const previewNotice = previewWarning(block, pagesByIndex);
+    return [...new Set(
+      values
+        .map(value => String(value || "").trim())
+        .filter(value => value && value !== previewNotice)
+    )];
+  };
   const isRiskBlock = (block, pagesByIndex = new Map()) => {
     const kind = previewKind(block, pagesByIndex);
     if (kind === "parse_failed") return true;
-    if (kind === "image_only") return false;
-    return (block?.warnings || []).length > 0
+    return reviewWarnings(block, pagesByIndex).length > 0
       || ["low", "failed"].includes(block?.confidence_level);
   };
 
   if (typeof module !== "undefined" && module.exports) {
-    module.exports = {buildPageMap, previewKind, previewWarning, isRiskBlock};
+    module.exports = {
+      buildPageMap,
+      previewKind,
+      previewWarning,
+      reviewWarnings,
+      isRiskBlock,
+    };
     return;
   }
 
@@ -177,6 +195,7 @@
     let visible = 0;
     (data.blocks || []).forEach(block => {
       const kind = previewKind(block, pagesByIndex);
+      const warnings = reviewWarnings(block, pagesByIndex);
       const en = kind ? "" : sourceText(block);
       const zh = kind ? "" : translatedText(block);
       const haystack = `${en}\n${zh}`.toLocaleLowerCase();
@@ -197,8 +216,10 @@
         if (language.value !== "zh" && en) article.append(textNode("div", "source", en, true));
         if (language.value !== "en" && zh) article.append(textNode("div", "translation", zh, true));
       }
-      if (risky && !kind) {
-        article.append(textNode("div", "warning", `需复核：${(block.warnings || []).join("；") || "识别置信度较低"}`));
+      if (warnings.length) {
+        article.append(textNode("div", "warning", `需复核：${warnings.join("；")}`));
+      } else if (risky && !kind) {
+        article.append(textNode("div", "warning", "需复核：识别置信度较低"));
       }
       root.append(article);
     });

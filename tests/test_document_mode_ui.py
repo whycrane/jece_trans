@@ -172,6 +172,11 @@ const pages = reader.buildPageMap([
   {index:3,parse_status:"parsed",translation_disposition:"parse_failed"},
 ]);
 const pageOnlySkip = {page:1,warnings:["scope"],confidence_level:"high",structured_content:{}};
+const scopeOnlySkip = {page:1,warnings:["本页仅包含图片内容，按当前文本翻译模式未翻译"],confidence_level:"high",structured_content:{}};
+const missingPreview = {page:1,warnings:[
+  "本页仅包含图片内容，按当前文本翻译模式未翻译",
+  "原始图片资源不可用，已省略图片预览",
+],confidence_level:"high",structured_content:{}};
 const conflict = {page:2,warnings:["scope"],confidence_level:"high",structured_content:{image_only_page:true}};
 const dispositionFailure = {page:3,warnings:[],confidence_level:"high",structured_content:{}};
 const blockFailure = {page:1,warnings:[],confidence_level:"high",structured_content:{unparsed_page:true}};
@@ -181,7 +186,10 @@ assert.strictEqual(reader.previewKind(dispositionFailure,pages),"parse_failed");
 assert.strictEqual(reader.previewKind(blockFailure,pages),"parse_failed");
 assert(reader.previewWarning(pageOnlySkip,pages).includes("仅包含图片内容"));
 assert(reader.previewWarning(conflict,pages).includes("未提取到有效内容"));
-assert.strictEqual(reader.isRiskBlock(pageOnlySkip,pages),false);
+assert.strictEqual(reader.isRiskBlock(scopeOnlySkip,pages),false);
+assert.deepStrictEqual(reader.reviewWarnings(scopeOnlySkip,pages),[]);
+assert.strictEqual(reader.isRiskBlock(missingPreview,pages),true);
+assert.deepStrictEqual(reader.reviewWarnings(missingPreview,pages),["原始图片资源不可用，已省略图片预览"]);
 assert.strictEqual(reader.isRiskBlock(conflict,pages),true);
 '''
     result = subprocess.run(
