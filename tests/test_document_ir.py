@@ -54,6 +54,36 @@ def test_invalid_page_parse_status_normalizes_to_parsed():
     assert page.parse_status == "parsed"
 
 
+def test_page_ir_roundtrip_preserves_translation_disposition(tmp_path):
+    ir = DocumentIR(
+        "mineru", "3.4", "hash", 1,
+        pages=[PageIR(0, 612, 792, "parsed", [], "image_only_skipped")],
+    )
+    path = tmp_path / "page-disposition.json"
+
+    ir.save(path)
+
+    assert DocumentIR.load(path).pages[0].translation_disposition == "image_only_skipped"
+
+
+def test_old_page_ir_json_defaults_translation_disposition_to_translated():
+    loaded = DocumentIR.from_dict({
+        "parser_name": "mineru",
+        "source_hash": "hash",
+        "page_count": 1,
+        "pages": [{"index": 0, "width": 612, "height": 792}],
+        "blocks": [],
+    })
+
+    assert loaded.pages[0].translation_disposition == "translated"
+
+
+def test_invalid_page_translation_disposition_normalizes_to_translated():
+    page = PageIR(0, 612, 792, "parsed", [], "unknown")
+
+    assert page.translation_disposition == "translated"
+
+
 def test_document_ir_roundtrip_preserves_fallback_events(tmp_path):
     ir = DocumentIR(
         "pymupdf-fallback", "1", "hash", 0,

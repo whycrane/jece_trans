@@ -1,0 +1,96 @@
+from core.document_ir import BlockIR, DocumentIR, PageIR, PageProfile
+from core.translation_scope import (
+    IMAGE_ONLY_SKIPPED_PAGE,
+    NO_TRANSLATION_REQUIRED_PAGE,
+    PARSE_FAILED_PAGE,
+    TRANSLATED_PAGE,
+    apply_page_translation_dispositions,
+    translation_units,
+)
+
+
+def _ir(*, pages=None, blocks=None, profiles=None):
+    return DocumentIR(
+        "mineru", "3.4", "hash", len(pages or [PageIR(0, 612, 792)]),
+        pages=pages or [PageIR(0, 612, 792)],
+        blocks=blocks or [],
+        page_profiles=profiles or [],
+    )
+
+
+def test_translation_units_collect_only_allowlisted_text_with_stable_slots():
+    blocks = [
+        BlockIR("title", "title", 0, 0, [0, 0, 1, 1], source_content="Title"),
+        BlockIR("paragraph", "paragraph", 0, 1, [0, 0, 1, 1], source_content="Body"),
+        BlockIR("equation", "equation", 0, 2, [0, 0, 1, 1], source_content="x = y"),
+        BlockIR("list", "list", 0, 3, [0, 0, 1, 1], structured_content={"items": ["One"]}),
+        BlockIR("table", "table", 0, 4, [0, 0, 1, 1], structured_content={
+            "rows": [["A", "B"]], "caption": ["Table caption"],
+        }),
+        BlockIR("figure", "figure", 0, 5, [0, 0, 1, 1], structured_content={
+            "caption": ["Figure caption"], "footnote": ["Figure note"],
+        }),
+        BlockIR("chart", "chart", 0, 6, [0, 0, 1, 1], structured_content={"caption": ["Chart caption"]}),
+        BlockIR("drawing", "drawing", 0, 7, [0, 0, 1, 1], structured_content={"footnote": ["Drawing note"]}),
+    ]
+
+    texts, slots = translation_units(_ir(blocks=blocks))
+
+    assert texts == {
+        "title": "Title", "paragraph": "Body", "equation": "x = y", "list:list:0": "One",
+        "table:cell:0:0": "A", "table:cell:0:1": "B", "table:caption:0": "Table caption",
+        "figure:caption:0": "Figure caption", "figure:footnote:0": "Figure note",
+        "chart:caption:0": "Chart caption", "drawing:footnote:0": "Drawing note",
+    }
+    assert slots["title"] == (blocks[0], "text")
+    assert slots["list:list:0"] == (blocks[3], "list", 0)
+    assert slots["table:cell:0:1"] == (blocks[4], "cell", 0, 1)
+    assert slots["table:caption:0"] == (blocks[4], "caption", 0)
+    assert slots["figure:footnote:0"] == (blocks[5], "footnote", 0)
+
+
+def test_translation_units_default_deny_visual_text_and_unknown_fields():
+    block = BlockIR("figure", "figure", 0, 0, [0, 0, 1, 1], structured_content={
+        "labels": [{"text": "Valve V-101"}], "analysis": "A process diagram",
+        "translated_labels": ["阀门 V-101"], "translated_analysis": "流程图",
+        "caption": ["Figure 1"], "unknown": ["must not translate"],
+    })
+
+    texts, _ = translation_units(_ir(blocks=[block]))
+
+    assert texts == {"figure:caption:0": "Figure 1"}
+
+
+def test_translation_units_exclude_skipped_and_failed_pages():
+    pages = [
+        PageIR(0, 612, 792, translation_disposition=IMAGE_ONLY_SKIPPED_PAGE),
+        PageIR(1, 612, 792, translation_disposition=NO_TRANSLATION_REQUIRED_PAGE),
+        PageIR(2, 612, 792, parse_status="failed"),
+    ]
+    blocks = [
+        BlockIR("image", "paragraph", 0, 0, [0, 0, 1, 1], source_content="Skip"),
+        BlockIR("none", "paragraph", 1, 0, [0, 0, 1, 1], source_content="Skip"),
+        BlockIR("failed", "paragraph", 2, 0, [0, 0, 1, 1], source_content="Skip"),
+    ]
+
+    texts, _ = translation_units(_ir(pages=pages, blocks=blocks))
+
+    assert texts == {}
+
+
+def test_apply_page_translation_dispositions_classifies_all_outcomes():
+    pages = [PageIR(index, 612, 792) for index in range(4)]
+    pages[3].parse_status = "failed"
+    blocks = [
+        BlockIR("text", "paragraph", 0, 0, [0, 0, 1, 1], source_content="English text"),
+        BlockIR("image", "figure", 1, 0, [0, 0, 1, 1], asset_ref="assets/figure.png"),
+        BlockIR("chinese", "paragraph", 2, 0, [0, 0, 1, 1], source_content="中文"),
+        BlockIR("failed", "paragraph", 3, 0, [0, 0, 1, 1], source_content="English text"),
+    ]
+    ir = _ir(pages=pages, blocks=blocks, profiles=[PageProfile(1, "image", 0, 0.5)])
+
+    apply_page_translation_dispositions(ir, requires_translation=lambda text: text.startswith("English"))
+
+    assert [page.translation_disposition for page in ir.pages] == [
+        TRANSLATED_PAGE, IMAGE_ONLY_SKIPPED_PAGE, NO_TRANSLATION_REQUIRED_PAGE, PARSE_FAILED_PAGE,
+    ]

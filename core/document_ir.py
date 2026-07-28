@@ -8,9 +8,12 @@ from typing import Any
 
 
 BLOCK_TYPES = {"title", "paragraph", "list", "table", "figure", "chart", "equation", "drawing"}
-IR_SCHEMA_VERSION = 2
+IR_SCHEMA_VERSION = 3
 CONFIDENCE_LEVELS = {"high", "medium", "low", "failed"}
 PAGE_PARSE_STATUSES = {"parsed", "partial", "failed"}
+PAGE_TRANSLATION_DISPOSITIONS = {
+    "translated", "image_only_skipped", "parse_failed", "no_translation_required",
+}
 
 
 @dataclass
@@ -20,11 +23,14 @@ class PageIR:
     height: float
     parse_status: str = "parsed"
     warnings: list[str] = field(default_factory=list)
+    translation_disposition: str = "translated"
 
     def __post_init__(self):
         if self.parse_status not in PAGE_PARSE_STATUSES:
             self.parse_status = "parsed"
         self.warnings = [str(value) for value in (self.warnings or [])]
+        if self.translation_disposition not in PAGE_TRANSLATION_DISPOSITIONS:
+            self.translation_disposition = "translated"
 
 
 @dataclass
