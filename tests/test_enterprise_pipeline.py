@@ -57,22 +57,49 @@ def test_export_never_emits_untrusted_mineru_html(tmp_path: Path):
 
 def test_reader_exports_render_figure_footnote_immediately_after_caption(tmp_path: Path):
     ir = DocumentIR("mineru", "1", "hash", 1, [PageIR(0, 100, 100)], [
-        BlockIR("f", "figure", 0, 0, [0, 0, 1, 1], structured_content={
-            "caption": ["Source caption"], "translated_caption": ["中文图注"],
-            "footnote": ["Source note"], "translated_footnote": ["中文脚注"],
-        })
+        BlockIR(
+            "f", "figure", 0, 0, [0, 0, 1, 1],
+            source_content="PRIVATE VISUAL SOURCE",
+            structured_content={
+                "caption": ["Source caption"], "translated_caption": ["中文图注"],
+                "footnote": ["Source note"], "translated_footnote": ["中文脚注"],
+                "labels": [{"text": "PRIVATE LABEL"}],
+                "translated_labels": ["私有标签"],
+                "analysis": "PRIVATE ANALYSIS",
+                "translated_analysis": "私有分析",
+            },
+        )
     ])
 
     rendered = render_html(ir, base_dir=tmp_path)
     assert rendered.index("中文图注") < rendered.index("中文脚注")
+    assert "PRIVATE VISUAL SOURCE" not in rendered
+    assert "PRIVATE LABEL" not in rendered
+    assert "私有标签" not in rendered
+    assert "PRIVATE ANALYSIS" not in rendered
+    assert "私有分析" not in rendered
     docx = export_editable_docx(ir, tmp_path / "reader.docx", base_dir=tmp_path)
-    paragraphs = [paragraph.text for paragraph in Document(docx).paragraphs]
+    document = Document(docx)
+    paragraphs = [paragraph.text for paragraph in document.paragraphs]
     assert paragraphs.index("中文脚注") == paragraphs.index("中文图注") + 1
+    docx_text = "\n".join(paragraphs + [
+        cell.text for table in document.tables for row in table.rows for cell in row.cells
+    ])
+    assert "PRIVATE VISUAL SOURCE" not in docx_text
+    assert "PRIVATE LABEL" not in docx_text
+    assert "私有标签" not in docx_text
+    assert "PRIVATE ANALYSIS" not in docx_text
+    assert "私有分析" not in docx_text
     pdf_path = tmp_path / "reader.pdf"
     _export_reader_pdf_fitz(ir, pdf_path, base_dir=tmp_path)
     with fitz.open(pdf_path) as pdf:
         text = "".join(page.get_text() for page in pdf)
     assert text.index("中文图注") < text.index("中文脚注")
+    assert "PRIVATE VISUAL SOURCE" not in text
+    assert "PRIVATE LABEL" not in text
+    assert "私有标签" not in text
+    assert "PRIVATE ANALYSIS" not in text
+    assert "私有分析" not in text
 
 
 def test_unparsed_page_reader_shows_original_preview_and_warning(tmp_path: Path):
@@ -124,6 +151,71 @@ def test_fixed_layout_leaves_entire_failed_source_page_untouched(tmp_path: Path)
         exported_pix = exported[0].get_pixmap(alpha=False)
         assert exported[0].get_text() == original[0].get_text()
         assert exported_pix.samples == original_pix.samples
+
+
+def test_image_only_page_exports_original_preview_with_scope_warning_only(tmp_path: Path):
+    source = _sample_pdf(tmp_path / "image-only-source.pdf", "Original image-only page")
+    preview = tmp_path / "assets" / "image-only.png"
+    preview.parent.mkdir()
+    pix = fitz.Pixmap(fitz.csRGB, fitz.IRect(0, 0, 600, 400), False)
+    pix.clear_with(255)
+    pix.save(preview)
+    warning = "本页仅包含图片内容，按当前文本翻译模式未翻译"
+    ir = DocumentIR(
+        "mineru", "1", "hash", 1,
+        [PageIR(0, 300, 200, "parsed", [warning], "image_only_skipped")],
+        [
+            BlockIR(
+                "fallback", "figure", 0, 0, [0, 0, 1000, 1000],
+                asset_ref="assets/image-only.png",
+                structured_content={
+                    "image_only_page": True,
+                    "caption": ["PRIVATE CAPTION"],
+                    "translated_caption": ["私有图注"],
+                    "footnote": ["PRIVATE FOOTNOTE"],
+                    "translated_footnote": ["私有脚注"],
+                },
+                warnings=[warning],
+            ),
+        ],
+    )
+
+    rendered = render_html(ir, base_dir=tmp_path)
+    assert warning in rendered
+    assert rendered.index(warning) < rendered.index(preview.resolve().as_uri())
+    assert "PRIVATE CAPTION" not in rendered
+    assert "私有图注" not in rendered
+    assert "PRIVATE FOOTNOTE" not in rendered
+    assert "私有脚注" not in rendered
+
+    docx_path = export_editable_docx(
+        ir,
+        tmp_path / "image-only.docx",
+        base_dir=tmp_path,
+    )
+    image_only_docx = Document(docx_path)
+    docx_text = "\n".join(paragraph.text for paragraph in image_only_docx.paragraphs)
+    assert "PRIVATE CAPTION" not in docx_text
+    assert "私有图注" not in docx_text
+    assert "PRIVATE FOOTNOTE" not in docx_text
+    assert "私有脚注" not in docx_text
+    assert any(warning in comment.text for comment in image_only_docx.comments)
+
+    reader_path = tmp_path / "image-only-reader.pdf"
+    _export_reader_pdf_fitz(ir, reader_path, base_dir=tmp_path)
+    with fitz.open(reader_path) as reader:
+        text = "".join(page.get_text() for page in reader)
+        assert warning in text
+        assert reader[0].get_images(full=True)
+    assert "PRIVATE CAPTION" not in text
+    assert "私有图注" not in text
+    assert "PRIVATE FOOTNOTE" not in text
+    assert "私有脚注" not in text
+
+    fixed = export_fixed_layout_pdf(ir, source, tmp_path / "image-only-fixed.pdf")
+    with fitz.open(source) as original, fitz.open(fixed.path) as exported:
+        assert exported[0].get_text() == original[0].get_text()
+        assert exported[0].get_pixmap(alpha=False).samples == original[0].get_pixmap(alpha=False).samples
 
 
 def test_translation_failure_is_counted_instead_of_succeeding_silently(monkeypatch):

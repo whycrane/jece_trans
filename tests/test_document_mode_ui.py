@@ -1,8 +1,10 @@
 import asyncio
+import inspect
 from pathlib import Path
 import subprocess
 
 import core.doc_translator as doc_translator
+import core.document_export as document_export
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -131,6 +133,32 @@ def test_reader_groups_every_page_and_uses_original_images_only():
     assert "translated_asset_ref" not in script
     assert "imageMode" not in script
     assert "translated_labels" not in script
+
+
+def test_active_exports_and_offline_reader_have_no_visual_translation_modes():
+    export_renderers = "\n".join(
+        inspect.getsource(renderer)
+        for renderer in (
+            document_export.render_html,
+            document_export._append_docx_block,
+            document_export._export_reader_pdf_fitz,
+        )
+    )
+    script = (ROOT / "web/static/offline_reader.js").read_text(encoding="utf-8")
+    html = (ROOT / "web/static/offline_reader.html").read_text(encoding="utf-8")
+
+    for derived_field in (
+        "translated_asset_ref",
+        "translated_labels",
+        "translated_analysis",
+    ):
+        assert derived_field not in script
+    assert 'id="image-mode"' not in html
+    assert 'value="translated"' not in html
+    assert 'value="labels"' not in html
+    assert "原图" in html
+    assert "translated_labels" not in export_renderers
+    assert "translated_analysis" not in export_renderers
 
 
 def test_reader_failed_page_warns_before_original_preview_and_banner_is_safe():

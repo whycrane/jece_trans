@@ -168,6 +168,44 @@ def test_offline_reader_payload_preserves_duplicate_image_identity_and_marks_mis
     assert ir.blocks[2].asset_ref == "assets/missing.png"
 
 
+def test_offline_reader_payload_strips_visual_labels_analysis_and_translated_asset(tmp_path):
+    asset = tmp_path / "assets" / "drawing.png"
+    asset.parent.mkdir()
+    asset.write_bytes(b"original-image")
+    ir = _ir(BlockIR(
+        "visual", "drawing", 0, 0, [0, 0, 1, 1],
+        source_content="PRIVATE VISUAL SOURCE",
+        asset_ref="assets/drawing.png",
+        structured_content={
+            "translated_asset_ref": "assets/translated-drawing.png",
+            "labels": [{"text": "PRIVATE LABEL"}],
+            "translated_labels": ["私有标签"],
+            "analysis": "PRIVATE ANALYSIS",
+            "translated_analysis": "私有分析",
+            "caption": ["Source caption"],
+            "translated_caption": ["中文图注"],
+            "footnote": ["Source footnote"],
+            "translated_footnote": ["中文脚注"],
+        },
+    ))
+
+    index = export_bilingual_web(ir, tmp_path / "offline", base_dir=tmp_path)
+    payload = json.loads(re.search(
+        r"window\.__DOCUMENT__ = (.*);</script>", index.read_text(encoding="utf-8")
+    ).group(1))
+    visual = payload["blocks"][0]
+
+    assert visual["asset_ref"].startswith("assets/")
+    assert (index.parent / visual["asset_ref"]).read_bytes() == b"original-image"
+    assert visual["structured_content"] == {
+        "caption": ["Source caption"],
+        "translated_caption": ["中文图注"],
+        "footnote": ["Source footnote"],
+        "translated_footnote": ["中文脚注"],
+    }
+    assert ir.blocks[0].structured_content["translated_labels"] == ["私有标签"]
+
+
 def test_asset_backed_table_is_copied_into_offline_reader_and_markdown(tmp_path):
     asset = tmp_path / "assets" / "table scan.png"
     asset.parent.mkdir()

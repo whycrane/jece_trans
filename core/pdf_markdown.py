@@ -10,6 +10,7 @@ from core.document_ir import DocumentIR
 
 _VISUAL_TYPES = {"figure", "chart", "drawing"}
 _TEXT_TYPES = {"paragraph", "equation"}
+_IMAGE_ONLY_PAGE_WARNING = "本页仅包含图片内容，按当前文本翻译模式未翻译"
 
 
 def export_translated_markdown(ir: DocumentIR, destination: Path) -> Path:
@@ -25,7 +26,7 @@ def export_translated_markdown(ir: DocumentIR, destination: Path) -> Path:
         number = page.index + 1
         lines.extend([f"<!-- page:{number} -->", "", f"## 第 {number} 页", ""])
         for block in blocks_by_page.get(page.index, []):
-            lines.extend(_render_block(block, page.warnings, image_names.get(block.id, "")))
+            lines.extend(_render_block(block, page, image_names.get(block.id, "")))
         while lines and lines[-1] == "":
             lines.pop()
         lines.extend(["", ""])
@@ -39,10 +40,21 @@ def _write_lines(destination: Path, lines: list[str]) -> Path:
     return destination
 
 
-def _render_block(block, page_warnings=None, image_name: str = "") -> list[str]:
+def _render_block(block, page=None, image_name: str = "") -> list[str]:
     raw_warnings = list(block.warnings)
+    page_warnings = list(getattr(page, "warnings", []) or [])
+    image_only_page = bool(
+        block.structured_content.get("image_only_page")
+        or getattr(page, "translation_disposition", "") == "image_only_skipped"
+    )
     if block.structured_content.get("unparsed_page"):
-        raw_warnings = list(dict.fromkeys([*(page_warnings or []), *raw_warnings]))
+        raw_warnings = list(dict.fromkeys([*page_warnings, *raw_warnings]))
+    elif image_only_page:
+        raw_warnings = list(dict.fromkeys([
+            _IMAGE_ONLY_PAGE_WARNING,
+            *page_warnings,
+            *raw_warnings,
+        ]))
     if block.type not in {"title", "paragraph", "equation", "list", "table", *_VISUAL_TYPES}:
         warnings = _warning_lines(raw_warnings)
         return [*warnings, ""] if warnings else []
@@ -58,14 +70,15 @@ def _render_block(block, page_warnings=None, image_name: str = "") -> list[str]:
         if asset_ref and image_name:
             packaged_ref = f"../images/original/{image_name}"
             content.extend([f"![原始图片]({quote(packaged_ref, safe='/')})", ""])
-        content.extend(_text_lines(
-            block.structured_content.get("translated_caption")
-            or block.structured_content.get("caption")
-        ))
-        content.extend(_text_lines(
-            block.structured_content.get("translated_footnote")
-            or block.structured_content.get("footnote")
-        ))
+        if not image_only_page:
+            content.extend(_text_lines(
+                block.structured_content.get("translated_caption")
+                or block.structured_content.get("caption")
+            ))
+            content.extend(_text_lines(
+                block.structured_content.get("translated_footnote")
+                or block.structured_content.get("footnote")
+            ))
         # Failed-page notices must precede the original page preview.
         return [*warnings, "", *content] if warnings else content
 

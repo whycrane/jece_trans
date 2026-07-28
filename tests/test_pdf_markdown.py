@@ -54,6 +54,68 @@ def test_markdown_renders_images_failed_page_warnings_and_footnotes(tmp_path: Pa
     assert "中文脚注" in content
 
 
+def test_markdown_visual_renders_original_image_and_surrounding_text_only(tmp_path: Path):
+    visual = BlockIR(
+        "visual", "drawing", 0, 0, [0, 0, 1, 1],
+        source_content="PRIVATE VISUAL SOURCE",
+        asset_ref="assets/drawing.png",
+        structured_content={
+            "caption": ["Source caption"],
+            "translated_caption": ["中文图注"],
+            "footnote": ["Source footnote"],
+            "translated_footnote": ["中文脚注"],
+            "labels": [{"text": "PRIVATE LABEL"}],
+            "translated_labels": ["私有标签"],
+            "analysis": "PRIVATE ANALYSIS",
+            "translated_analysis": "私有分析",
+            "unknown_visual_field": "PRIVATE UNKNOWN",
+        },
+    )
+
+    content = export_translated_markdown(_ir(visual), tmp_path / "out.md").read_text(encoding="utf-8")
+
+    assert "![原始图片](../images/original/drawing.png)" in content
+    assert "中文图注" in content
+    assert "中文脚注" in content
+    assert "PRIVATE VISUAL SOURCE" not in content
+    assert "PRIVATE LABEL" not in content
+    assert "私有标签" not in content
+    assert "PRIVATE ANALYSIS" not in content
+    assert "私有分析" not in content
+    assert "PRIVATE UNKNOWN" not in content
+
+
+def test_markdown_image_only_page_uses_scope_warning_and_no_overlay_text(tmp_path: Path):
+    scope_warning = "本页仅包含图片内容，按当前文本翻译模式未翻译"
+    visual = BlockIR(
+        "image-only", "figure", 0, 0, [0, 0, 1000, 1000],
+        asset_ref="assets/page.png",
+        structured_content={
+            "image_only_page": True,
+            "caption": ["PRIVATE CAPTION"],
+            "translated_caption": ["私有图注"],
+            "footnote": ["PRIVATE FOOTNOTE"],
+            "translated_footnote": ["私有脚注"],
+        },
+    )
+
+    content = export_translated_markdown(
+        _ir(
+            visual,
+            pages=[PageIR(0, 100, 100, "parsed", [], "image_only_skipped")],
+        ),
+        tmp_path / "out.md",
+    ).read_text(encoding="utf-8")
+
+    assert f"> ⚠ {scope_warning}" in content
+    assert content.index(scope_warning) < content.index("![原始图片]")
+    assert "未提取到有效内容" not in content
+    assert "PRIVATE CAPTION" not in content
+    assert "私有图注" not in content
+    assert "PRIVATE FOOTNOTE" not in content
+    assert "私有脚注" not in content
+
+
 def test_markdown_table_is_rectangular_and_escapes_pipe_and_newline(tmp_path: Path):
     table = BlockIR(
         "table", "table", 0, 0, [0, 0, 1, 1],

@@ -3,15 +3,46 @@
   const data = window.__DOCUMENT__ || {blocks: []};
   const root = document.querySelector("#document");
   const language = document.querySelector("#language-mode");
-  const imageMode = document.querySelector("#image-mode");
   const search = document.querySelector("#search");
   const riskOnly = document.querySelector("#risk-only");
   const count = document.querySelector("#count");
 
-  const sourceText = block => String(block.source_content || "");
+  const visualTypes = new Set(["figure", "chart", "drawing"]);
+  const listText = value => (Array.isArray(value) ? value : []).flat().map(String).join(" ");
+  const sourceText = block => {
+    const structured = block.structured_content || {};
+    if (visualTypes.has(block.type)) {
+      return listText([
+        structured.caption || [],
+        structured.footnote || [],
+      ]);
+    }
+    if (block.type === "table") {
+      return listText([
+        structured.caption || [],
+        structured.rows || [],
+        structured.footnote || [],
+      ]);
+    }
+    if (block.type === "list") return listText(structured.items);
+    return String(block.source_content || "");
+  };
   const translatedText = block => {
-    if (block.type === "table") return (block.structured_content.translated_rows || []).flat().join(" ");
-    if (block.type === "list") return (block.structured_content.translated_items || []).join(" ");
+    const structured = block.structured_content || {};
+    if (block.type === "table") {
+      return listText([
+        structured.translated_caption || [],
+        structured.translated_rows || structured.rows || [],
+        structured.translated_footnote || [],
+      ]);
+    }
+    if (block.type === "list") return listText(structured.translated_items || structured.items);
+    if (visualTypes.has(block.type)) {
+      return listText([
+        structured.translated_caption || [],
+        structured.translated_footnote || [],
+      ]);
+    }
     return String(block.translation || "");
   };
   const risky = block => (block.warnings || []).length > 0 || ["low", "failed"].includes(block.confidence_level);
@@ -46,34 +77,54 @@
   }
 
   function renderVisual(block, article) {
-    const figure = document.createElement("figure");
-    const asset = String(block.asset_ref || "");
-    if (asset && imageMode.value !== "labels") {
-      const translated = block.structured_content.translated_asset_ref;
-      const source = normalizeAssetUrl(imageMode.value === "translated" && translated ? translated : asset);
-      if (source) {
-        const img = document.createElement("img");
-        img.src = source;
-        img.alt = sourceText(block) || block.type;
-        figure.append(img);
-      }
+    const structured = block.structured_content || {};
+    const imageOnlyPage = Boolean(structured.image_only_page);
+    if (imageOnlyPage) {
+      article.append(textNode(
+        "div",
+        "warning",
+        "本页仅包含图片内容，按当前文本翻译模式未翻译"
+      ));
     }
-    const originals = block.structured_content.labels || [];
-    const translations = block.structured_content.translated_labels || [];
-    if (imageMode.value === "labels" && originals.length) {
-      const table = document.createElement("table");
-      const heading = document.createElement("tr");
-      heading.append(textNode("th", "", "原文标注"), textNode("th", "", "中文"));
-      table.append(heading);
-      originals.forEach((raw, index) => {
-        const row = document.createElement("tr");
-        row.append(
-          textNode("td", "", String(raw.text || raw), true),
-          textNode("td", "", String(translations[index] || raw.text || raw), true)
-        );
-        table.append(row);
-      });
-      figure.append(table);
+    const figure = document.createElement("figure");
+    const source = normalizeAssetUrl(block.asset_ref);
+    if (source) {
+      const img = document.createElement("img");
+      img.src = source;
+      img.alt = "原始图片";
+      figure.append(img);
+    }
+    if (!imageOnlyPage) {
+      const addSurroundingText = (tag, className, sourceValues, translatedValues) => {
+        const originals = Array.isArray(sourceValues) ? sourceValues : [];
+        const translations = Array.isArray(translatedValues) ? translatedValues : [];
+        const length = Math.max(originals.length, translations.length);
+        Array.from({length}).forEach((_, index) => {
+          const original = originals[index];
+          const translated = String(translations[index] || "").trim();
+          if (language.value !== "en" && translated) {
+            figure.append(textNode(tag, className, translated, true));
+          }
+          if (language.value !== "zh" && String(original || "").trim()) {
+            figure.append(textNode(tag, `${className} source`, String(original), true));
+          }
+          if (language.value === "zh" && !translated && String(original || "").trim()) {
+            figure.append(textNode(tag, `${className} source`, String(original), true));
+          }
+        });
+      };
+      addSurroundingText(
+        "figcaption",
+        "caption",
+        structured.caption,
+        structured.translated_caption
+      );
+      addSurroundingText(
+        "small",
+        "footnote",
+        structured.footnote,
+        structured.translated_footnote
+      );
     }
     article.append(figure);
   }
@@ -85,7 +136,7 @@
     (data.blocks || []).forEach(block => {
       const en = sourceText(block);
       const zh = translatedText(block);
-      const haystack = `${en}\n${zh}\n${JSON.stringify(block.structured_content || {})}`.toLocaleLowerCase();
+      const haystack = `${en}\n${zh}`.toLocaleLowerCase();
       if (query && !haystack.includes(query)) return;
       if (riskOnly.checked && !risky(block)) return;
       visible += 1;
@@ -102,14 +153,16 @@
         if (language.value !== "zh" && en) article.append(textNode("div", "source", en, true));
         if (language.value !== "en" && zh) article.append(textNode("div", "translation", zh, true));
       }
-      if (risky(block)) article.append(textNode("div", "warning", `需复核：${(block.warnings || []).join("；") || "识别置信度较低"}`));
+      if (risky(block) && !block.structured_content?.image_only_page) {
+        article.append(textNode("div", "warning", `需复核：${(block.warnings || []).join("；") || "识别置信度较低"}`));
+      }
       root.append(article);
     });
     if (!visible) root.append(document.querySelector("#empty").content.cloneNode(true));
     count.textContent = `${visible} 个内容单元`;
   }
 
-  [language, imageMode, riskOnly].forEach(control => control.addEventListener("change", render));
+  [language, riskOnly].forEach(control => control.addEventListener("change", render));
   search.addEventListener("input", render);
   render();
 })();
