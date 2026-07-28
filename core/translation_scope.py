@@ -63,6 +63,8 @@ def _collect_translation_units(
     pages = {page.index: page for page in ir.pages}
 
     for block in ir.blocks:
+        if block.structured_content.get("unparsed_page"):
+            continue
         page = pages.get(block.page)
         if respect_page_disposition and _page_is_excluded(page):
             continue

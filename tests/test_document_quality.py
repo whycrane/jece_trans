@@ -135,6 +135,18 @@ def test_release_coverage_uses_shared_allowlist_and_skips_image_only_ocr():
         source_content="OCR-like pump diagram",
         locked=False,
     )
+    compatibility_fallback = BlockIR(
+        "compatibility-fallback",
+        "figure",
+        0,
+        2,
+        [0, 0, 1, 1],
+        locked=False,
+        structured_content={
+            "unparsed_page": True,
+            "caption": ["Page one failed"],
+        },
+    )
     ir = DocumentIR(
         "mineru",
         "1",
@@ -149,7 +161,7 @@ def test_release_coverage_uses_shared_allowlist_and_skips_image_only_ocr():
                 translation_disposition=IMAGE_ONLY_SKIPPED_PAGE,
             ),
         ],
-        blocks=[body, figure, image_ocr],
+        blocks=[body, figure, compatibility_fallback, image_ocr],
     )
 
     result = evaluate_release(ir, required_artifacts={})

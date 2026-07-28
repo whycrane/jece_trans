@@ -95,6 +95,26 @@ def test_translation_units_exclude_parse_failed_disposition_on_parsed_page():
     assert texts == {}
 
 
+def test_translation_units_exclude_unparsed_compatibility_block_on_default_page():
+    page = PageIR(0, 612, 792)
+    block = BlockIR(
+        "fallback",
+        "figure",
+        0,
+        0,
+        [0, 0, 1, 1],
+        structured_content={
+            "unparsed_page": True,
+            "caption": ["Page one failed"],
+        },
+    )
+
+    texts, slots = translation_units(_ir(pages=[page], blocks=[block]))
+
+    assert texts == {}
+    assert slots == {}
+
+
 def test_numeric_zero_allowlisted_units_are_collected_and_not_image_only():
     blocks = [
         BlockIR("list", "list", 0, 0, [0, 0, 1, 1], structured_content={"items": [0]}),
