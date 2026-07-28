@@ -262,7 +262,9 @@ def test_reader_data_exposes_only_safe_delivery_summary(db_session, library_env)
         assert private_value not in serialized
     payload = response.json()
     assert set(payload) == {"page_count", "pages", "blocks", "delivery_summary"}
-    assert set(payload["pages"][0]) == {"index", "width", "height", "parse_status", "warnings"}
+    assert set(payload["pages"][0]) == {
+        "index", "width", "height", "parse_status", "translation_disposition", "warnings",
+    }
     assert payload["pages"][0]["warnings"] == ["本页包含需复核内容"]
     assert set(payload["blocks"][0]) == {
         "id", "type", "page", "order", "bbox", "source_content", "translation",
@@ -272,6 +274,39 @@ def test_reader_data_exposes_only_safe_delivery_summary(db_session, library_env)
     assert payload["blocks"][0]["warnings"] == ["该内容可能不完整，请复核"]
     assert payload["blocks"][0]["asset_ref"] == ""
     assert payload["blocks"][0]["structured_content"] == {"level": 2}
+
+
+def test_reader_exposes_image_only_scope_without_visual_analysis():
+    ir = DocumentIR(
+        "mineru", "1", "f" * 64, 1,
+        [PageIR(
+            0, 100, 100, "parsed",
+            translation_disposition="image_only_skipped",
+        )],
+        [BlockIR(
+            "figure", "figure", 0, 0, [0, 0, 100, 100],
+            source_content="Original engineering figure",
+            structured_content={
+                "image_only_page": True,
+                "labels": [{"text": "P-101"}],
+                "translated_labels": ["泵-101"],
+                "analysis": "private visual analysis",
+                "translated_analysis": "私有视觉分析",
+            },
+        )],
+    )
+
+    payload = document_api._public_reader_payload(ir)
+
+    assert payload["pages"][0]["translation_disposition"] == "image_only_skipped"
+    assert payload["pages"][0]["warnings"] == [
+        "本页仅包含图片内容，按当前文本翻译模式未翻译",
+    ]
+    assert payload["blocks"][0]["structured_content"] == {"image_only_page": True}
+    assert all(
+        key not in payload["blocks"][0]["structured_content"]
+        for key in ("labels", "translated_labels", "analysis", "translated_analysis")
+    )
 
 
 def test_reader_distinguishes_reviewed_translation_from_source_fallback():

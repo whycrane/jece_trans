@@ -4,7 +4,7 @@
 <div id="document-library-app">
   <div class="content-head">
     <h1>文档库与翻译</h1>
-    <p>上传英文 PDF、DOCX、TXT 或 Markdown 后长期保存。相同文件自动复用已有结果，也可以创建新的翻译版本。</p>
+    <p>上传英文 PDF、DOCX、TXT 或 Markdown 后长期保存。相同文件只复用底层存储；每次翻译创建新版本。</p>
   </div>
   <section id="document-taskbar" class="document-taskbar" hidden>
     <div class="document-task-head">
@@ -25,7 +25,7 @@
     </div>
     <ol class="document-task-stages" aria-label="翻译流程阶段">
       <li data-stage-index="0">准备</li>
-      <li data-stage-index="1">解析 / OCR</li>
+      <li data-stage-index="1">结构解析</li>
       <li data-stage-index="2">翻译</li>
       <li data-stage-index="3">生成</li>
       <li data-stage-index="4">核验</li>
@@ -40,7 +40,7 @@
     <section class="card upload-card">
       <label class="drop" id="library-drop">
         <span class="up-ic">⬆</span><span class="drop-text">选择或拖入文档</span>
-        <span class="hint">支持 PDF、DOCX、UTF-8 TXT 与 Markdown，上传过程按文件哈希安全去重</span>
+        <span class="hint">支持 PDF、DOCX、UTF-8 TXT 与 Markdown；翻译正文、结构化表格和图注；图片及图片内文字保持原样</span>
         <input id="library-file" type="file" accept=".pdf,.docx,.txt,.md,.markdown">
       </label>
       <button id="library-upload" class="btn" disabled>上传并检查已有结果</button>

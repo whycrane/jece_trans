@@ -21,7 +21,7 @@ from sqlalchemy.orm import Session
 import config_store
 from config import OUTPUT_DIR, PARSE_DIR, settings
 from auth import authenticate, current_admin, current_user, find_directory_user, normalize_username
-from core.document_ir import DocumentIR
+from core.document_ir import DocumentIR, PAGE_TRANSLATION_DISPOSITIONS
 from core.formula_display import normalize_formula_payload
 from core.local_document_ir import (
     LOCAL_DOCUMENT_PIPELINE_VERSION, LOCAL_DOCUMENT_PROMPT_VERSION,
@@ -422,7 +422,16 @@ def _public_reader_payload(ir: DocumentIR) -> dict:
     pages = []
     for page in ir.pages:
         status = page.parse_status if page.parse_status in {"parsed", "partial", "failed"} else "parsed"
-        if status == "failed":
+        raw_disposition = getattr(page, "translation_disposition", "")
+        disposition = (
+            raw_disposition
+            if isinstance(raw_disposition, str)
+            and raw_disposition in PAGE_TRANSLATION_DISPOSITIONS
+            else "translated"
+        )
+        if disposition == "image_only_skipped":
+            warnings = ["本页仅包含图片内容，按当前文本翻译模式未翻译"]
+        elif status == "failed" or disposition == "parse_failed":
             warnings = ["本页未提取到有效内容，当前显示原始页面，未翻译"]
         elif status == "partial":
             warnings = ["本页未完整解析，部分内容已保留原文"]
@@ -435,6 +444,7 @@ def _public_reader_payload(ir: DocumentIR) -> dict:
             "width": _reader_number(page.width),
             "height": _reader_number(page.height),
             "parse_status": status,
+            "translation_disposition": disposition,
             "warnings": warnings,
         })
 
@@ -535,19 +545,10 @@ def _public_reader_structured(value) -> dict:
             _reader_text_list(row) for row in rows
             if isinstance(row, (list, tuple))
         ] if isinstance(rows, (list, tuple)) else []
-    for key in ("labels", "translated_labels"):
-        if key not in source:
-            continue
-        labels = source.get(key)
-        if key == "labels":
-            result[key] = [
-                {"text": _reader_text(item.get("text"))}
-                for item in labels if isinstance(item, dict)
-            ] if isinstance(labels, (list, tuple)) else []
-        else:
-            result[key] = _reader_text_list(labels)
     if "unparsed_page" in source:
         result["unparsed_page"] = bool(source.get("unparsed_page"))
+    if "image_only_page" in source:
+        result["image_only_page"] = bool(source.get("image_only_page"))
     if "level" in source:
         result["level"] = min(9, max(1, _reader_int(source.get("level")) or 1))
     return result

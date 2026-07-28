@@ -3,7 +3,7 @@
 
   const TASK_ID = /^[0-9a-f]{32}$/;
   const ACTIVE_STATES = new Set(["queued", "running"]);
-  const DOCUMENT_STAGES = ["准备", "解析 / OCR", "翻译", "生成", "核验"];
+  const DOCUMENT_STAGES = ["准备", "结构解析", "翻译", "生成", "核验"];
   const STAGE_RULES = [
     {index: 0, words: ["排队", "准备", "检查服务能力"]},
     {index: 4, words: ["版式检查", "核验", "打包", "发布", "完成"]},

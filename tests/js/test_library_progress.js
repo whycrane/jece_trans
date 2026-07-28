@@ -19,7 +19,7 @@ const parsed = DocumentProgressModel.view({
   done: 12, total: 28, percent: 42,
 }, 0);
 assert.equal(parsed.stageIndex, 1);
-assert.equal(parsed.stageLabel, "解析 / OCR");
+assert.equal(parsed.stageLabel, "结构解析");
 assert.equal(parsed.determinate, true);
 assert.equal(parsed.percent, 42);
 assert.equal(parsed.countText, "12/28");
