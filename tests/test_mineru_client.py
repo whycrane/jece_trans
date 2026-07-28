@@ -1,6 +1,7 @@
 import asyncio
 import io
 import json
+import re
 import zipfile
 
 import httpx
@@ -167,7 +168,17 @@ def test_parse_document_sends_selected_http_backend_and_server_url(tmp_path, bac
     assert b"http://vlm:8000/v1" in captured["body"]
 
 
-def test_parse_document_sends_explicit_medium_effort(tmp_path):
+def _multipart_text_field(body: bytes, name: str) -> bytes:
+    match = re.search(
+        rb'Content-Disposition: form-data; name="' + re.escape(name.encode())
+        + rb'"\r\n\r\n([^\r\n]*)\r\n',
+        body,
+    )
+    assert match, f"missing multipart field: {name}"
+    return match.group(1)
+
+
+def test_parse_document_uses_text_only_medium_contract_by_default(tmp_path):
     source = tmp_path / "sample.pdf"
     source.write_bytes(b"%PDF-test")
     captured = {}
@@ -182,11 +193,14 @@ def test_parse_document_sends_explicit_medium_effort(tmp_path):
         tmp_path / "out",
         "hash",
         cfg,
-        effort="medium",
         transport=httpx.MockTransport(handler),
     ))
 
-    assert b'medium' in captured["body"]
+    assert _multipart_text_field(captured["body"], "effort") == b"medium"
+    assert _multipart_text_field(captured["body"], "image_analysis") == b"false"
+    assert _multipart_text_field(captured["body"], "formula_enable") == b"true"
+    assert _multipart_text_field(captured["body"], "table_enable") == b"true"
+    assert _multipart_text_field(captured["body"], "return_md") == b"false"
 
 
 def test_parse_document_wraps_empty_read_timeout_with_actionable_detail(tmp_path):

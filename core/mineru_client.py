@@ -161,7 +161,7 @@ async def parse_document(
     source_hash: str,
     cfg: dict | None = None,
     *,
-    effort: str = "high",
+    effort: str = "medium",
     transport=None,
     cancelled: Callable[[], bool] | None = None,
 ) -> DocumentIR:
@@ -175,8 +175,8 @@ async def parse_document(
     url = api["base_url"].rstrip("/") + "/file_parse"
     data = {
         "parse_method": "auto", "method": "auto", "effort": effort,
-        "formula_enable": "true", "table_enable": "true", "image_analysis": "true",
-        "return_md": "true", "return_middle_json": "true", "return_content_list": "true",
+        "formula_enable": "true", "table_enable": "true", "image_analysis": "false",
+        "return_md": "false", "return_middle_json": "true", "return_content_list": "true",
         "response_format_zip": "true",
     }
     backend = str(api.get("backend") or "service-default").strip()
