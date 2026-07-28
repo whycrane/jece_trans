@@ -16,7 +16,7 @@ from core.document_export import (
 )
 from core.document_images import export_image_pairs
 from core.document_images import export_original_images
-from core.document_ir import BlockIR, DocumentIR, PageIR
+from core.document_ir import BlockCandidate, BlockIR, DocumentIR, PageIR
 from core.document_package import PackageInput, build_package, verify_manifest
 from core.pdf_markdown import export_translated_markdown
 
@@ -175,17 +175,32 @@ def test_offline_reader_payload_strips_visual_labels_analysis_and_translated_ass
     ir = _ir(BlockIR(
         "visual", "drawing", 0, 0, [0, 0, 1, 1],
         source_content="PRIVATE VISUAL SOURCE",
+        final_source="PRIVATE FINAL SOURCE",
+        translation="PRIVATE BLOCK TRANSLATION",
         asset_ref="assets/drawing.png",
+        warnings=["PUBLIC WARNING"],
+        translation_status="not_required",
+        confidence_level="high",
+        candidates=[BlockCandidate(
+            service="PRIVATE CANDIDATE SERVICE",
+            content="PRIVATE CANDIDATE CONTENT",
+            structured_content={"private": "PRIVATE CANDIDATE DIAGNOSTIC"},
+        )],
         structured_content={
             "translated_asset_ref": "assets/translated-drawing.png",
             "labels": [{"text": "PRIVATE LABEL"}],
             "translated_labels": ["私有标签"],
             "analysis": "PRIVATE ANALYSIS",
             "translated_analysis": "私有分析",
+            "unknown_visual_diagnostic": {
+                "nested": ["PRIVATE UNKNOWN DIAGNOSTIC"],
+            },
             "caption": ["Source caption"],
             "translated_caption": ["中文图注"],
             "footnote": ["Source footnote"],
             "translated_footnote": ["中文脚注"],
+            "image_only_page": False,
+            "unparsed_page": False,
         },
     ))
 
@@ -202,7 +217,28 @@ def test_offline_reader_payload_strips_visual_labels_analysis_and_translated_ass
         "translated_caption": ["中文图注"],
         "footnote": ["Source footnote"],
         "translated_footnote": ["中文脚注"],
+        "image_only_page": False,
+        "unparsed_page": False,
     }
+    assert visual["warnings"] == ["PUBLIC WARNING"]
+    assert visual["translation_status"] == "not_required"
+    assert visual["confidence_level"] == "high"
+    public_artifact = json.dumps(visual, ensure_ascii=False, sort_keys=True)
+    for private_value in (
+        "PRIVATE VISUAL SOURCE",
+        "PRIVATE FINAL SOURCE",
+        "PRIVATE BLOCK TRANSLATION",
+        "PRIVATE CANDIDATE SERVICE",
+        "PRIVATE CANDIDATE CONTENT",
+        "PRIVATE CANDIDATE DIAGNOSTIC",
+        "PRIVATE LABEL",
+        "私有标签",
+        "PRIVATE ANALYSIS",
+        "私有分析",
+        "PRIVATE UNKNOWN DIAGNOSTIC",
+        "translated-drawing.png",
+    ):
+        assert private_value not in public_artifact
     assert ir.blocks[0].structured_content["translated_labels"] == ["私有标签"]
 
 

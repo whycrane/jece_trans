@@ -128,3 +128,76 @@ Expected: pass.
 - [ ] **Step 4: Commit clean task-owned changes**
 
 Stage only task-owned files that do not overlap unrelated user edits. Commit with message `test: lock text-only PDF contract`. Leave overlapping pre-existing changes unstaged and report them.
+
+### Task 5: Apply quality-review hardening
+
+**Files:**
+- Modify: `core/document_export.py`
+- Modify: `web/static/offline_reader.js`
+- Modify: `tests/test_document_package.py`
+- Modify: `tests/test_document_mode_ui.py`
+- Modify: `tests/test_enterprise_pipeline.py`
+
+- [ ] **Step 1: Lock the offline visual payload to an explicit public projection**
+
+Construct a visual `BlockIR` whose `source_content`, `translation`, `final_source`, candidates, labels, analysis, and unknown diagnostic fields contain unique sentinel strings. After `export_bilingual_web`, recursively serialize the public visual block and assert every sentinel is absent while captions, footnotes, original asset, page flags, warnings, status, and confidence remain.
+
+- [ ] **Step 2: Run the projection test and confirm it fails**
+
+Run: `.venv/bin/python -m pytest -q tests/test_document_package.py -k offline_reader_payload`
+
+Expected: failure because the copied block still exposes private top-level visual fields and unknown structured diagnostics.
+
+- [ ] **Step 3: Implement a visual public projection**
+
+For visual blocks, replace `structured_content` with a new dictionary copied only from:
+
+```python
+(
+    "caption", "translated_caption",
+    "footnote", "translated_footnote",
+    "image_only_page", "unparsed_page",
+)
+```
+
+Clear `source_content`, `translation`, `final_source`, and `candidates` on the copied IR while leaving common status, confidence, warnings, identity, page, order, and original asset fields intact.
+
+- [ ] **Step 4: Lock offline preview precedence and page-level fixed-layout exclusion**
+
+Add tests with page metadata conflicts. Parse failure (`unparsed_page`, `parse_status=failed`, or `translation_disposition=parse_failed`) must win over image-only signals; otherwise block/page image-only signals produce the scope warning. Add a fixed-layout test where only page metadata says `image_only_skipped` and assert the source page remains byte-for-byte visually unchanged.
+
+- [ ] **Step 5: Run the preview tests and confirm they fail**
+
+Run: `.venv/bin/python -m pytest -q tests/test_document_mode_ui.py tests/test_enterprise_pipeline.py -k 'preview or image_only or offline'`
+
+Expected: failure because the offline reader has no page map/preview helper and fixed-layout exclusion is derived only while iterating visual blocks.
+
+- [ ] **Step 6: Implement the shared offline preview helper and page map**
+
+Build `pagesByIndex` once from `data.pages`. Return `"parse_failed"` before `"image_only"` from a helper that checks block flags and page metadata. Use the helper consistently for the warning text, original-page image behavior, and risk classification.
+
+- [ ] **Step 7: Expand fixed-layout source-preview pages**
+
+Union block-derived preview page numbers with:
+
+```python
+{
+    page.index
+    for page in ir.pages
+    if page.translation_disposition == "image_only_skipped"
+}
+```
+
+Then remove every render block on those pages before calling the layout exporter.
+
+- [ ] **Step 8: Verify and commit**
+
+Run: `node --check web/static/offline_reader.js`
+
+Run: `.venv/bin/python -m pytest -q tests/test_enterprise_pipeline.py tests/test_document_package.py tests/test_document_mode_ui.py`
+
+Run: `.venv/bin/python -m compileall -q .`
+
+Run: `.venv/bin/python -m pytest -q`
+
+Expected: all pass. Commit clean task-owned files and selectively exclude pre-existing hunks from overlapping test files.

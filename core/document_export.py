@@ -244,9 +244,25 @@ def _copy_web_assets(ir: DocumentIR, dst_dir: Path, base_dir: Path) -> DocumentI
     assets = dst_dir / "assets"
     for block in web_ir.blocks:
         if block.type in {"figure", "chart", "drawing"}:
-            for field in ("labels", "translated_labels", "analysis", "translated_analysis"):
-                block.structured_content.pop(field, None)
-        block.structured_content.pop("translated_asset_ref", None)
+            public_fields = (
+                "caption",
+                "translated_caption",
+                "footnote",
+                "translated_footnote",
+                "image_only_page",
+                "unparsed_page",
+            )
+            block.structured_content = {
+                field: block.structured_content[field]
+                for field in public_fields
+                if field in block.structured_content
+            }
+            block.source_content = ""
+            block.translation = ""
+            block.final_source = ""
+            block.candidates = []
+        else:
+            block.structured_content.pop("translated_asset_ref", None)
         if not block.asset_ref:
             continue
         try:
@@ -275,6 +291,11 @@ def export_fixed_layout_pdf(ir: DocumentIR, source: Path, dst: Path) -> FixedLay
         if block.type in {"figure", "chart", "drawing"}
         and _page_preview_kind(ir, block)
     }
+    source_preview_pages.update(
+        page.index
+        for page in ir.pages
+        if page.translation_disposition == "image_only_skipped"
+    )
     render_ir = DocumentIR.from_dict(ir.to_dict())
     render_ir.blocks = [
         block for block in render_ir.blocks

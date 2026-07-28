@@ -218,6 +218,27 @@ def test_image_only_page_exports_original_preview_with_scope_warning_only(tmp_pa
         assert exported[0].get_pixmap(alpha=False).samples == original[0].get_pixmap(alpha=False).samples
 
 
+def test_fixed_layout_uses_page_level_image_only_disposition_without_preview_block(tmp_path: Path):
+    source = _sample_pdf(tmp_path / "page-level-image-only.pdf", "Original source page")
+    ir = DocumentIR(
+        "mineru", "1", "hash", 1,
+        [PageIR(0, 300, 200, "parsed", [], "image_only_skipped")],
+        [
+            BlockIR(
+                "unexpected-text", "paragraph", 0, 0, [20, 20, 250, 60],
+                source_content="Original source page",
+                translation="不应覆盖",
+            ),
+        ],
+    )
+
+    result = export_fixed_layout_pdf(ir, source, tmp_path / "page-level-fixed.pdf")
+
+    with fitz.open(source) as original, fitz.open(result.path) as exported:
+        assert exported[0].get_text() == original[0].get_text()
+        assert exported[0].get_pixmap(alpha=False).samples == original[0].get_pixmap(alpha=False).samples
+
+
 def test_translation_failure_is_counted_instead_of_succeeding_silently(monkeypatch):
     ir = DocumentIR("mineru", "1", "hash", 1, [PageIR(0, 100, 100)], [
         BlockIR("p0-b0", "paragraph", 0, 0, [0, 0, 100, 20], source_content="control valve")

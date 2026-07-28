@@ -161,6 +161,39 @@ def test_active_exports_and_offline_reader_have_no_visual_translation_modes():
     assert "translated_analysis" not in export_renderers
 
 
+def test_offline_reader_preview_kind_uses_page_state_and_parse_failure_precedence():
+    script_path = ROOT / "web/static/offline_reader.js"
+    harness = r'''
+const assert = require("assert");
+const reader = require(process.argv[1]);
+const pages = reader.buildPageMap([
+  {index:1,parse_status:"parsed",translation_disposition:"image_only_skipped"},
+  {index:2,parse_status:"failed",translation_disposition:"image_only_skipped"},
+  {index:3,parse_status:"parsed",translation_disposition:"parse_failed"},
+]);
+const pageOnlySkip = {page:1,warnings:["scope"],confidence_level:"high",structured_content:{}};
+const conflict = {page:2,warnings:["scope"],confidence_level:"high",structured_content:{image_only_page:true}};
+const dispositionFailure = {page:3,warnings:[],confidence_level:"high",structured_content:{}};
+const blockFailure = {page:1,warnings:[],confidence_level:"high",structured_content:{unparsed_page:true}};
+assert.strictEqual(reader.previewKind(pageOnlySkip,pages),"image_only");
+assert.strictEqual(reader.previewKind(conflict,pages),"parse_failed");
+assert.strictEqual(reader.previewKind(dispositionFailure,pages),"parse_failed");
+assert.strictEqual(reader.previewKind(blockFailure,pages),"parse_failed");
+assert(reader.previewWarning(pageOnlySkip,pages).includes("仅包含图片内容"));
+assert(reader.previewWarning(conflict,pages).includes("未提取到有效内容"));
+assert.strictEqual(reader.isRiskBlock(pageOnlySkip,pages),false);
+assert.strictEqual(reader.isRiskBlock(conflict,pages),true);
+'''
+    result = subprocess.run(
+        ["node", "-e", harness, str(script_path)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stderr
+
+
 def test_reader_failed_page_warns_before_original_preview_and_banner_is_safe():
     script = (ROOT / "web/static/library_reader.js").read_text(encoding="utf-8")
 
