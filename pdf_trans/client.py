@@ -23,6 +23,7 @@ SUPPORTED_MINERU_BACKENDS = (
 )
 POLL_INTERVAL_SECONDS = 2.0
 TASK_TIMEOUT_SECONDS = 30 * 60
+MAX_SAFE_SERVER_FIELD_CHARS = 160
 
 BASE_PARSE_FORM = MappingProxyType(
     {
@@ -191,10 +192,14 @@ class MinerUClient:
             )
 
     @staticmethod
-    def _safe_status_detail(value: Any) -> str | None:
-        if not isinstance(value, str):
+    def _safe_server_field(value: Any) -> str | None:
+        if value is None:
             return None
-        normalized = " ".join(value.split())
+        raw = value if isinstance(value, str) else str(value)
+        without_controls = "".join(
+            character for character in raw if character.isprintable()
+        )
+        normalized = " ".join(without_controls.split())
         if not normalized:
             return None
         lowered = normalized.casefold()
@@ -210,8 +215,10 @@ class MinerUClient:
                 "token",
             )
         ):
-            return None
-        return normalized[:200]
+            return "[已隐藏]"
+        if len(normalized) <= MAX_SAFE_SERVER_FIELD_CHARS:
+            return normalized
+        return normalized[: MAX_SAFE_SERVER_FIELD_CHARS - 3] + "..."
 
     def submit(self, pdf_path: Path) -> TaskSubmission:
         self._check_cancelled()
@@ -228,6 +235,7 @@ class MinerUClient:
                         )
                     },
                     headers=self._headers,
+                    follow_redirects=False,
                 )
         except (OSError, httpx.HTTPError) as exc:
             raise MinerUClientError(
@@ -253,6 +261,7 @@ class MinerUClient:
                 response = self._http.get(
                     self._trusted_url(submission.status_url),
                     headers=self._headers,
+                    follow_redirects=False,
                 )
             except httpx.HTTPError as exc:
                 raise MinerUClientError(
@@ -274,13 +283,17 @@ class MinerUClient:
                     self._status_callback(status)
                 return
             if status == "failed":
-                detail = self._safe_status_detail(payload.get("error"))
+                detail = self._safe_server_field(payload.get("error"))
                 suffix = f"：{detail}" if detail else ""
                 raise MinerUClientError(f"MinerU 任务失败{suffix}")
-            raise MinerUClientError(f"MinerU 返回未知任务状态：{status!r}")
+            safe_status = self._safe_server_field(status) or "unknown"
+            raise MinerUClientError(
+                f"MinerU 返回未知任务状态：{safe_status}"
+            )
 
+        safe_task_id = self._safe_server_field(submission.task_id) or "unknown"
         raise MinerUClientError(
-            f"等待任务超时：{submission.task_id}，超过 "
+            f"等待任务超时：{safe_task_id}，超过 "
             f"{self._task_timeout_seconds} 秒"
         )
 
@@ -290,6 +303,7 @@ class MinerUClient:
             response = self._http.get(
                 self._trusted_url(submission.result_url),
                 headers=self._headers,
+                follow_redirects=False,
             )
         except httpx.HTTPError as exc:
             raise MinerUClientError(
@@ -297,9 +311,14 @@ class MinerUClient:
             ) from exc
         self._require_status(response, 200, "下载 MinerU 结果")
         content_type = response.headers.get("content-type", "")
-        if "application/zip" not in content_type.lower():
+        media_type = content_type.split(";", 1)[0].strip().lower()
+        if media_type != "application/zip":
+            safe_content_type = (
+                self._safe_server_field(content_type) or "unknown"
+            )
             raise MinerUClientError(
-                f"MinerU 结果不是 ZIP：content-type={content_type or 'unknown'}"
+                "MinerU 结果不是 ZIP："
+                f"content-type={safe_content_type}"
             )
         return response.content
 

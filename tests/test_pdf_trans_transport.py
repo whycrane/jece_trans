@@ -1,4 +1,5 @@
 import asyncio
+import inspect
 import json
 import stat
 import threading
@@ -10,8 +11,12 @@ import httpx
 import pytest
 
 from pdf_trans.archive import ArchiveLimits, extract_zip
-from pdf_trans.client import MinerUClient
-from pdf_trans.errors import ArchiveError, MinerUClientError
+from pdf_trans.client import MinerUClient, TaskSubmission
+from pdf_trans.errors import (
+    ArchiveError,
+    MinerUClientError,
+    TranslationClientError,
+)
 from pdf_trans.translation import translate_content_list_file
 from pdf_trans.translation_client import OpenAICompatibleTranslator
 from pdf_trans.workflow import process_pdf
@@ -213,6 +218,71 @@ def test_unexpected_redirect_and_http_error_body_are_sanitized(
     assert "confidential-name.pdf" not in message
 
 
+def test_injected_redirecting_client_cannot_follow_cross_origin_redirect(
+    tmp_path,
+):
+    pdf = tmp_path / "paper.pdf"
+    pdf.write_bytes(b"%PDF")
+    requested_urls = []
+
+    def handler(request):
+        requested_urls.append(str(request.url))
+        if request.url.host == "mineru.example":
+            return httpx.Response(
+                302,
+                headers={"location": "https://evil.example/steal"},
+            )
+        return httpx.Response(200, json=_submission())
+
+    http_client = httpx.Client(
+        transport=httpx.MockTransport(handler),
+        follow_redirects=True,
+    )
+    client = MinerUClient(
+        svr_url="https://mineru.example",
+        http_client=http_client,
+    )
+
+    with pytest.raises(MinerUClientError, match="重定向"):
+        client.submit(pdf)
+
+    assert requested_urls == ["https://mineru.example/tasks"]
+
+
+def test_injected_translator_client_cannot_follow_cross_origin_redirect():
+    requested_urls = []
+
+    def handler(request):
+        requested_urls.append(str(request.url))
+        if request.url.host == "translate.example":
+            return httpx.Response(
+                307,
+                headers={"location": "https://evil.example/steal"},
+            )
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"content": "stolen"}}]},
+        )
+
+    http_client = httpx.Client(
+        transport=httpx.MockTransport(handler),
+        follow_redirects=True,
+    )
+    translator = OpenAICompatibleTranslator(
+        base_url="https://translate.example/v1",
+        api_key="private-token",
+        model="model",
+        http_client=http_client,
+    )
+
+    with pytest.raises(TranslationClientError, match="翻译请求失败"):
+        translator.translate("confidential full source")
+
+    assert requested_urls == [
+        "https://translate.example/v1/chat/completions"
+    ]
+
+
 def test_polling_reports_status_and_cancels_after_sleep(tmp_path):
     pdf = tmp_path / "paper.pdf"
     pdf.write_bytes(b"%PDF")
@@ -295,6 +365,91 @@ def test_failed_status_does_not_expose_secret_detail(tmp_path):
         client.parse_pdf(pdf)
 
     assert "top-secret-token" not in str(caught.value)
+
+
+def test_unknown_status_is_bounded_and_secret_redacted(tmp_path):
+    pdf = tmp_path / "paper.pdf"
+    pdf.write_bytes(b"%PDF")
+    unsafe_status = "unknown\n" + ("x" * 1_000) + " Bearer secret-token"
+
+    def handler(request):
+        if request.method == "POST":
+            return httpx.Response(202, json=_submission())
+        return httpx.Response(200, json={"status": unsafe_status})
+
+    client = MinerUClient(
+        svr_url="http://test",
+        http_client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+
+    with pytest.raises(MinerUClientError) as caught:
+        client.parse_pdf(pdf)
+
+    message = str(caught.value)
+    assert len(message) < 300
+    assert "\n" not in message
+    assert "secret-token" not in message
+    assert "Bearer" not in message
+
+
+def test_timeout_task_id_is_bounded_and_secret_redacted():
+    clock_values = iter([0.0, 2.0])
+    client = MinerUClient(
+        task_timeout_seconds=1.0,
+        clock=lambda: next(clock_values),
+        http_client=httpx.Client(
+            transport=httpx.MockTransport(
+                lambda request: pytest.fail("timeout must not poll")
+            )
+        ),
+    )
+    submission = TaskSubmission(
+        task_id="api_key=secret-value\n" + ("x" * 1_000),
+        status_url="/tasks/1",
+        result_url="/tasks/1/result",
+    )
+
+    with pytest.raises(MinerUClientError) as caught:
+        client.wait_for_completion(submission)
+
+    message = str(caught.value)
+    assert len(message) < 300
+    assert "\n" not in message
+    assert "secret-value" not in message
+    assert "api_key" not in message
+
+
+def test_invalid_content_type_is_bounded_and_secret_redacted(tmp_path):
+    pdf = tmp_path / "paper.pdf"
+    pdf.write_bytes(b"%PDF")
+    unsafe_content_type = (
+        "text/plain\napi_key=secret-value; " + ("x" * 1_000)
+    )
+
+    def handler(request):
+        if request.method == "POST":
+            return httpx.Response(202, json=_submission())
+        if request.url.path == "/tasks/1":
+            return httpx.Response(200, json={"status": "completed"})
+        return httpx.Response(
+            200,
+            content=b"not a zip",
+            headers={"content-type": unsafe_content_type},
+        )
+
+    client = MinerUClient(
+        svr_url="http://test",
+        http_client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+
+    with pytest.raises(MinerUClientError) as caught:
+        client.parse_pdf(pdf)
+
+    message = str(caught.value)
+    assert len(message) < 300
+    assert "\n" not in message
+    assert "secret-value" not in message
+    assert "api_key" not in message
 
 
 def test_default_http_clients_disable_environment_and_redirects(monkeypatch):
@@ -381,10 +536,26 @@ def test_process_pdf_reports_stable_progress_stage_order(tmp_path, monkeypatch):
         "翻译正文、表格和附属文本",
         "渲染 Markdown",
     ]
-    assert [stage for stage, _, _ in stages] == expected
-    assert [(done, total) for _, done, total in stages] == [
+    overall_stages = [event for event in stages if event[2] == len(expected)]
+    assert [stage for stage, _, _ in overall_stages] == expected
+    assert [(done, total) for _, done, total in overall_stages] == [
         (index, len(expected)) for index in range(1, len(expected) + 1)
     ]
+    translation_progress = [
+        (done, total)
+        for stage, done, total in stages
+        if stage == "翻译正文、表格和附属文本" and total != len(expected)
+    ]
+    assert translation_progress == [(0, 1), (1, 1)]
+
+
+def test_internal_pdf_workflow_hooks_are_optional():
+    from pdf_trans.workflow import _process_pdf_stages
+
+    parameters = inspect.signature(_process_pdf_stages).parameters
+
+    assert parameters["progress"].default is None
+    assert parameters["cancelled"].default is None
 
 
 def test_translation_cancellation_stops_scheduling_and_raises(tmp_path):

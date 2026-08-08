@@ -288,8 +288,8 @@ def _process_pdf_stages(
     translator: TextTranslator | None,
     translation_max_retries: int | None,
     translation_concurrency: int | None,
-    progress: ProgressCallback | None,
-    cancelled: CancelledCallback | None,
+    progress: ProgressCallback | None = None,
+    cancelled: CancelledCallback | None = None,
 ) -> WorkflowResult:
     _check_cancelled(cancelled)
     with logged_stage(
@@ -424,6 +424,7 @@ def _process_pdf_stages(
             translator=translator,
             max_retries=translation_max_retries,
             concurrency=translation_concurrency,
+            progress=progress,
             cancelled=cancelled,
         )
         stage.set_result(
