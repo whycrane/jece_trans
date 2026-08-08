@@ -8,7 +8,7 @@ Import date: 2026-08-08
 
 Included from the upstream snapshot: the root `src/pdf_trans` core package files and formula runtime resources `src/pdf_trans/web/static/reader.js` plus the complete `src/pdf_trans/web/static/vendor/katex` directory.
 
-Excluded from this import: the upstream Web application, database, routes, templates, and task queue.
+Excluded from this import: the upstream Web application, database, routes, templates, task queue, CLI, and task diagnostics.
 
 Allowed local changes are security hooks required by this host project; no such changes are included in this snapshot unless separately documented.
 
