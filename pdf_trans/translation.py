@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import copy
 import json
 import logging
@@ -8,7 +9,7 @@ import re
 import tempfile
 import time
 from collections import Counter
-from concurrent.futures import Future, ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Literal, Protocol
@@ -203,6 +204,13 @@ class AuxiliaryTranslationOutcome:
 
 
 CheckpointWriter = Callable[[Path, list[dict[str, Any]]], None]
+ProgressCallback = Callable[[str, int, int], None]
+CancelledCallback = Callable[[], bool]
+
+
+def _check_cancelled(cancelled: CancelledCallback | None) -> None:
+    if cancelled is not None and cancelled():
+        raise asyncio.CancelledError
 
 
 def write_json_atomic(output: Path, items: list[dict[str, Any]]) -> None:
@@ -463,6 +471,7 @@ def _translate_formula_split(
     translator: TextTranslator,
     started: float,
     model_call_count: int,
+    cancelled: CancelledCallback | None = None,
 ) -> TranslationOutcome:
     segments = _build_formula_split_segments(context, protected)
     if not segments:
@@ -502,7 +511,9 @@ def _translate_formula_split(
             formula_ids=body_ids,
         )
         try:
+            _check_cancelled(cancelled)
             translated = _call_text_translator(translator, model_body)
+            _check_cancelled(cancelled)
             model_call_count += 1
             if not isinstance(translated, str) or not translated.strip():
                 raise ValueError("模型返回空译文")
@@ -953,6 +964,7 @@ def _translate_one(
     max_retries: int,
     unit_name: str = "段",
     page_idx: Any = None,
+    cancelled: CancelledCallback | None = None,
 ) -> TranslationOutcome:
     started = time.perf_counter()
     log_label = (
@@ -992,11 +1004,13 @@ def _translate_one(
             total_attempts,
         )
         try:
+            _check_cancelled(cancelled)
             translated = _call_text_translator(
                 translator,
                 protected.model_text,
                 formula_retry=isinstance(last_error, FormulaPlaceholderError),
             )
+            _check_cancelled(cancelled)
             if not isinstance(translated, str) or not translated.strip():
                 raise ValueError("模型返回空译文")
             translated = formula_context.restore(translated, protected)
@@ -1058,6 +1072,7 @@ def _translate_one(
             translator=translator,
             started=started,
             model_call_count=total_attempts,
+            cancelled=cancelled,
         )
 
     elapsed = time.perf_counter() - started
@@ -1091,6 +1106,7 @@ def _translate_auxiliary_one(
     text: str,
     translator: TextTranslator,
     max_retries: int,
+    cancelled: CancelledCallback | None = None,
 ) -> AuxiliaryTranslationOutcome:
     outcome = _translate_one(
         index,
@@ -1099,6 +1115,7 @@ def _translate_auxiliary_one(
         translator,
         max_retries,
         unit_name="附属文本",
+        cancelled=cancelled,
     )
     return AuxiliaryTranslationOutcome(
         index=index,
@@ -1146,6 +1163,7 @@ def _translate_table_one(
     item: dict[str, Any],
     translator: TextTranslator,
     max_retries: int,
+    cancelled: CancelledCallback | None = None,
 ) -> TableTranslationOutcome:
     started = time.perf_counter()
     if _is_empty_table_placeholder(item):
@@ -1217,10 +1235,12 @@ def _translate_table_one(
                 len(batch.items),
             )
             try:
+                _check_cancelled(cancelled)
                 response = translator.translate(
                     batch.build_request(),
                     response_format=batch.build_response_format(),
                 )
+                _check_cancelled(cancelled)
                 if not isinstance(response, str) or not response.strip():
                     raise TableTranslationError(
                         "模型返回空表格翻译结果"
@@ -1474,6 +1494,8 @@ def translate_content_list_file(
     max_retries: int = 1,
     concurrency: int = DEFAULT_TRANSLATION_CONCURRENCY,
     checkpoint_writer: CheckpointWriter | None = None,
+    progress: ProgressCallback | None = None,
+    cancelled: CancelledCallback | None = None,
 ) -> TranslationStats:
     if max_retries < 0:
         raise TranslationContentError("max_retries 不能为负数")
@@ -1481,6 +1503,7 @@ def translate_content_list_file(
         raise TranslationContentError("concurrency 必须是大于 0 的整数")
     source = Path(source)
     output = Path(output)
+    _check_cancelled(cancelled)
     checkpoint_action = (
         "校验已有 translated_content_list.json"
         if output.exists()
@@ -1509,6 +1532,7 @@ def translate_content_list_file(
             skipped_auxiliary_success = 0
 
         writer = checkpoint_writer or write_json_atomic
+        _check_cancelled(cancelled)
         writer(output, items)
         text_count = sum(item.get("type") == "text" for item in items)
         table_count = sum(item.get("type") == "table" for item in items)
@@ -1528,6 +1552,9 @@ def translate_content_list_file(
     work = _collect_translation_work(items)
     table_work = _collect_table_translation_work(items)
     auxiliary_work = _collect_auxiliary_translation_work(items)
+    total_work = len(work) + len(table_work) + len(auxiliary_work)
+    if progress is not None:
+        progress("翻译正文、表格和附属文本", 0, total_work)
     LOGGER.info(
         "准备并发翻译：待处理 %d 段、%d 张表、%d 条附属文本，并发数 %d",
         len(work),
@@ -1543,61 +1570,94 @@ def translate_content_list_file(
         max_workers=concurrency,
         thread_name_prefix="pdf-trans",
     )
-    futures: list[Future[Any]] = [
-        executor.submit(
+    jobs: list[tuple[Callable[..., Any], tuple[Any, ...], dict[str, Any]]] = []
+    jobs.extend(
+        (
             _translate_one,
-            index,
-            section_number,
-            text,
-            translator,
-            max_retries,
-            page_idx=page_idx,
+            (index, section_number, text, translator, max_retries),
+            {"page_idx": page_idx, "cancelled": cancelled},
         )
         for index, section_number, page_idx, text in work
-    ]
-    futures.extend(
-        executor.submit(
+    )
+    jobs.extend(
+        (
             _translate_table_one,
-            index,
-            table_number,
-            item,
-            translator,
-            max_retries,
+            (index, table_number, item, translator, max_retries),
+            {"cancelled": cancelled},
         )
         for index, table_number, item in table_work
     )
-    futures.extend(
-        executor.submit(
+    jobs.extend(
+        (
             _translate_auxiliary_one,
-            index,
-            field,
-            item_index,
-            auxiliary_number,
-            text,
-            translator,
-            max_retries,
+            (
+                index,
+                field,
+                item_index,
+                auxiliary_number,
+                text,
+                translator,
+                max_retries,
+            ),
+            {"cancelled": cancelled},
         )
         for index, field, item_index, auxiliary_number, text in auxiliary_work
     )
+    pending: set[Future[Any]] = set()
+    next_job = 0
+    completed_work = 0
+
+    def schedule_available() -> None:
+        nonlocal next_job
+        while len(pending) < concurrency and next_job < len(jobs):
+            _check_cancelled(cancelled)
+            function, arguments, keywords = jobs[next_job]
+            next_job += 1
+            pending.add(executor.submit(function, *arguments, **keywords))
+
     try:
-        for future in as_completed(futures):
-            outcome = future.result()
-            if isinstance(outcome, TableTranslationOutcome):
-                _apply_table_outcome(items[outcome.index], outcome)
-            elif isinstance(outcome, AuxiliaryTranslationOutcome):
-                _apply_auxiliary_outcome(items[outcome.index], outcome)
-            else:
-                _apply_outcome(items[outcome.index], outcome)
-            model_calls += outcome.model_call_count
-            if isinstance(outcome, TableTranslationOutcome):
-                table_model_calls += outcome.model_call_count
-            elif isinstance(outcome, AuxiliaryTranslationOutcome):
-                auxiliary_model_calls += outcome.model_call_count
-            else:
-                text_model_calls += outcome.model_call_count
-            writer(output, items)
+        schedule_available()
+        while pending:
+            _check_cancelled(cancelled)
+            completed, _ = wait(
+                pending,
+                timeout=0.1,
+                return_when=FIRST_COMPLETED,
+            )
+            _check_cancelled(cancelled)
+            for future in completed:
+                pending.remove(future)
+                outcome = future.result()
+                if isinstance(outcome, TableTranslationOutcome):
+                    _apply_table_outcome(items[outcome.index], outcome)
+                elif isinstance(outcome, AuxiliaryTranslationOutcome):
+                    _apply_auxiliary_outcome(items[outcome.index], outcome)
+                else:
+                    _apply_outcome(items[outcome.index], outcome)
+                model_calls += outcome.model_call_count
+                if isinstance(outcome, TableTranslationOutcome):
+                    table_model_calls += outcome.model_call_count
+                elif isinstance(outcome, AuxiliaryTranslationOutcome):
+                    auxiliary_model_calls += outcome.model_call_count
+                else:
+                    text_model_calls += outcome.model_call_count
+                _check_cancelled(cancelled)
+                writer(output, items)
+                completed_work += 1
+                if progress is not None:
+                    progress(
+                        "翻译正文、表格和附属文本",
+                        completed_work,
+                        total_work,
+                    )
+            schedule_available()
+    except asyncio.CancelledError:
+        for future in pending:
+            future.cancel()
+        executor.shutdown(wait=False, cancel_futures=True)
+        raise
     except BaseException:
-        for future in futures:
+        for future in pending:
             future.cancel()
         executor.shutdown(wait=True, cancel_futures=True)
         raise
@@ -1647,7 +1707,7 @@ def translate_content_list_file(
             and item.get("translation_status") == "success"
         )
     ]
-    return TranslationStats(
+    result = TranslationStats(
         text_count=text_counts.total(),
         model_call_count=model_calls,
         skipped_success_count=skipped_success,
@@ -1681,3 +1741,5 @@ def translate_content_list_file(
         auxiliary_pending_count=auxiliary_counts.get("pending", 0),
         auxiliary_model_call_count=auxiliary_model_calls,
     )
+    _check_cancelled(cancelled)
+    return result

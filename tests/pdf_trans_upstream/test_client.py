@@ -24,8 +24,10 @@ def test_parse_pdf_submits_polls_and_downloads_zip(tmp_path):
                 202,
                 json={
                     "task_id": "task-1",
-                    "status_url": "http://127.0.0.1:7100/tasks/task-1",
-                    "result_url": "http://127.0.0.1:7100/tasks/task-1/result",
+                    "status_url": "http://mineru.example:7200/tasks/task-1",
+                    "result_url": (
+                        "http://mineru.example:7200/tasks/task-1/result"
+                    ),
                 },
             )
         if request.url.path == "/tasks/task-1":
@@ -81,8 +83,12 @@ def test_submit_uses_remote_hybrid_backend_and_server_url(tmp_path):
             202,
             json={
                 "task_id": "remote-1",
-                "status_url": "http://test/tasks/remote-1",
-                "result_url": "http://test/tasks/remote-1/result",
+                "status_url": (
+                    "http://127.0.0.1:7100/tasks/remote-1"
+                ),
+                "result_url": (
+                    "http://127.0.0.1:7100/tasks/remote-1/result"
+                ),
             },
         )
 
@@ -137,8 +143,10 @@ def test_parse_pdf_reports_failed_task(tmp_path):
                 202,
                 json={
                     "task_id": "task-2",
-                    "status_url": "http://test/tasks/task-2",
-                    "result_url": "http://test/tasks/task-2/result",
+                    "status_url": "http://127.0.0.1:7100/tasks/task-2",
+                    "result_url": (
+                        "http://127.0.0.1:7100/tasks/task-2/result"
+                    ),
                 },
             )
         return httpx.Response(
@@ -166,8 +174,10 @@ def test_wait_for_completion_times_out_without_polling(tmp_path):
                 202,
                 json={
                     "task_id": "task-3",
-                    "status_url": "http://test/tasks/task-3",
-                    "result_url": "http://test/tasks/task-3/result",
+                    "status_url": "http://127.0.0.1:7100/tasks/task-3",
+                    "result_url": (
+                        "http://127.0.0.1:7100/tasks/task-3/result"
+                    ),
                 },
             )
         raise AssertionError("deadline expired before status request")
@@ -204,8 +214,10 @@ def test_wait_for_completion_rejects_unknown_status(tmp_path):
                 202,
                 json={
                     "task_id": "task-4",
-                    "status_url": "http://test/tasks/task-4",
-                    "result_url": "http://test/tasks/task-4/result",
+                    "status_url": "http://127.0.0.1:7100/tasks/task-4",
+                    "result_url": (
+                        "http://127.0.0.1:7100/tasks/task-4/result"
+                    ),
                 },
             )
         return httpx.Response(200, json={"status": "mystery"})
@@ -228,8 +240,10 @@ def test_download_rejects_non_zip_result(tmp_path):
                 202,
                 json={
                     "task_id": "task-5",
-                    "status_url": "http://test/tasks/task-5",
-                    "result_url": "http://test/tasks/task-5/result",
+                    "status_url": "http://127.0.0.1:7100/tasks/task-5",
+                    "result_url": (
+                        "http://127.0.0.1:7100/tasks/task-5/result"
+                    ),
                 },
             )
         if request.url.path == "/tasks/task-5":

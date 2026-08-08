@@ -10,7 +10,12 @@ Included from the upstream snapshot: the root `src/pdf_trans` core package files
 
 Excluded from this import: the upstream Web application, database, routes, templates, task queue, CLI, and task diagnostics.
 
-Allowed local changes are security hooks required by this host project; no such changes are included in this snapshot unless separately documented.
+Allowed local changes are security hooks required by this host project. This
+host snapshot adds bounded, metadata-first ZIP extraction; same-origin MinerU
+task URL validation; redirect and environment-proxy rejection; sanitized HTTP
+errors; and cooperative progress/cancellation hooks. Copied MinerU client test
+fixtures use callback URLs on their configured mock origin so they exercise the
+hardened same-origin contract rather than the upstream cross-origin assumption.
 
 The vendored KaTeX files retain their upstream MIT license in `web/static/vendor/katex/LICENSE.txt`.
 

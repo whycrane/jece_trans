@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
@@ -44,6 +46,36 @@ LOGGER = logging.getLogger(__name__)
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_DATA_DIR = PROJECT_ROOT / "data"
+ProgressCallback = Callable[[str, int, int], None]
+CancelledCallback = Callable[[], bool]
+PDF_PROGRESS_STAGES = (
+    "校验 PDF",
+    "调用 MinerU",
+    "解压解析结果",
+    "公式审计",
+    "清洗数据",
+    "检测跨页段落",
+    "合并跨页段落",
+    "翻译正文、表格和附属文本",
+    "渲染 Markdown",
+)
+
+
+def _check_cancelled(cancelled: CancelledCallback | None) -> None:
+    if cancelled is not None and cancelled():
+        raise asyncio.CancelledError
+
+
+def _report_stage(
+    progress: ProgressCallback | None,
+    stage_index: int,
+) -> None:
+    if progress is not None:
+        progress(
+            PDF_PROGRESS_STAGES[stage_index],
+            stage_index + 1,
+            len(PDF_PROGRESS_STAGES),
+        )
 
 
 class PDFParser(Protocol):
@@ -103,8 +135,16 @@ def _run_translation(
     translator: TextTranslator | None,
     max_retries: int | None,
     concurrency: int | None,
+    progress: ProgressCallback | None = None,
+    cancelled: CancelledCallback | None = None,
 ) -> TranslationFileResult:
+    _check_cancelled(cancelled)
     translated_path = normalized_path.parent / "translated_content_list.json"
+    hook_options = {}
+    if progress is not None:
+        hook_options["progress"] = progress
+    if cancelled is not None:
+        hook_options["cancelled"] = cancelled
     if translator is None:
         with OpenAICompatibleTranslator.from_env() as translation_client:
             retries = (
@@ -123,6 +163,7 @@ def _run_translation(
                 translation_client,
                 max_retries=retries,
                 concurrency=workers,
+                **hook_options,
             )
     else:
         stats = translate_content_list_file(
@@ -139,7 +180,9 @@ def _run_translation(
                 if concurrency is None
                 else concurrency
             ),
+            **hook_options,
         )
+    _check_cancelled(cancelled)
     return TranslationFileResult(
         normalized_path=normalized_path.resolve(),
         translated_path=translated_path.resolve(),
@@ -153,7 +196,10 @@ def process_translation_file(
     translator: TextTranslator | None = None,
     max_retries: int | None = None,
     concurrency: int | None = None,
+    progress: ProgressCallback | None = None,
+    cancelled: CancelledCallback | None = None,
 ) -> TranslationFileResult:
+    _check_cancelled(cancelled)
     with logged_stage(
         LOGGER,
             "仅翻译工作流",
@@ -166,6 +212,9 @@ def process_translation_file(
         ) as validation_stage:
             resolved = validate_normalized_path(normalized_path)
             validation_stage.set_result(f"输入文件 {resolved}")
+        _check_cancelled(cancelled)
+        if progress is not None:
+            progress("校验规范化文件", 1, 2)
         with logged_stage(
             LOGGER,
             "翻译正文、表格和附属文本",
@@ -176,11 +225,14 @@ def process_translation_file(
                 translator=translator,
                 max_retries=max_retries,
                 concurrency=concurrency,
+                progress=progress,
+                cancelled=cancelled,
             )
             translation_stage.set_result(
                 format_translation_stats(result.stats)
             )
         workflow_stage.set_result(f"输出翻译文件 {result.translated_path}")
+        _check_cancelled(cancelled)
         return result
 
 
@@ -236,7 +288,10 @@ def _process_pdf_stages(
     translator: TextTranslator | None,
     translation_max_retries: int | None,
     translation_concurrency: int | None,
+    progress: ProgressCallback | None,
+    cancelled: CancelledCallback | None,
 ) -> WorkflowResult:
+    _check_cancelled(cancelled)
     with logged_stage(
         LOGGER,
         "校验 PDF",
@@ -244,27 +299,37 @@ def _process_pdf_stages(
     ) as stage:
         resolved_pdf = validate_pdf_path(pdf_path)
         stage.set_result(f"输入文件 {resolved_pdf}")
+    _report_stage(progress, 0)
 
     output_root = (data_dir or DEFAULT_DATA_DIR).resolve()
+    _check_cancelled(cancelled)
     with logged_stage(
         LOGGER,
         "调用 MinerU",
         "上传 PDF、轮询解析状态并下载 ZIP",
     ) as stage:
         if client is None:
+            client_options = {
+                "svr_url": svr_url,
+                "backend": mineru_backend,
+                "server_url": mineru_server_url,
+            }
+            if cancelled is not None:
+                client_options["cancelled"] = cancelled
             with MinerUClient(
-                svr_url=svr_url,
-                backend=mineru_backend,
-                server_url=mineru_server_url,
+                **client_options,
             ) as mineru_client:
                 archive_bytes = mineru_client.parse_pdf(resolved_pdf)
         else:
             archive_bytes = client.parse_pdf(resolved_pdf)
         stage.set_result(f"收到 {len(archive_bytes)} 字节 ZIP 数据")
+    _report_stage(progress, 1)
 
     archive_path = output_root / "mineru_result.zip"
+    _check_cancelled(cancelled)
     _write_bytes_atomic(archive_path, archive_bytes)
 
+    _check_cancelled(cancelled)
     with logged_stage(
         LOGGER,
         "解压解析结果",
@@ -279,8 +344,10 @@ def _process_pdf_stages(
         stage.set_result(
             f"解压 {len(extracted_paths)} 个文件，content list 为 {source_path}"
         )
+    _report_stage(progress, 2)
 
     formula_audit_path = source_path.parent / "formula_audit.json"
+    _check_cancelled(cancelled)
     with logged_stage(
         LOGGER,
         "公式审计",
@@ -296,8 +363,10 @@ def _process_pdf_stages(
             f"可疑 {audit_report.stats.suspicious_count}，"
             f"报告 {formula_audit_path.resolve()}"
         )
+    _report_stage(progress, 3)
 
     output_path = source_path.parent / "cleaned_content_list.json"
+    _check_cancelled(cancelled)
     with logged_stage(
         LOGGER,
         "清洗数据",
@@ -311,8 +380,10 @@ def _process_pdf_stages(
             f"输入 {stats.before_count} 项，过滤 {stats.filtered_count} 项，"
             f"保留 {stats.after_count} 项"
         )
+    _report_stage(progress, 4)
 
     candidates_path = output_path.parent / "cross_page_candidates.json"
+    _check_cancelled(cancelled)
     with logged_stage(
         LOGGER,
         "检测跨页段落",
@@ -322,8 +393,10 @@ def _process_pdf_stages(
         _log_cross_page_candidates(cleaned_items, candidates)
         write_cross_page_candidates_file(candidates, candidates_path)
         stage.set_result(f"发现 {len(candidates)} 个候选")
+    _report_stage(progress, 5)
 
     normalized_path = output_path.parent / "normalized_content_list.json"
+    _check_cancelled(cancelled)
     with logged_stage(
         LOGGER,
         "合并跨页段落",
@@ -338,7 +411,9 @@ def _process_pdf_stages(
             normalized_path,
         )
         stage.set_result(f"写出 {len(normalized_items)} 个对象")
+    _report_stage(progress, 6)
 
+    _check_cancelled(cancelled)
     with logged_stage(
         LOGGER,
         "翻译正文、表格和附属文本",
@@ -349,12 +424,15 @@ def _process_pdf_stages(
             translator=translator,
             max_retries=translation_max_retries,
             concurrency=translation_concurrency,
+            cancelled=cancelled,
         )
         stage.set_result(
             format_translation_stats(translation_result.stats)
         )
+    _report_stage(progress, 7)
 
     markdown_path = output_path.parent / "rendered.md"
+    _check_cancelled(cancelled)
     with logged_stage(
         LOGGER,
         "渲染 Markdown",
@@ -366,7 +444,9 @@ def _process_pdf_stages(
             formula_audit=audit_report,
         )
         stage.set_result(f"输出文件 {markdown_path.resolve()}")
+    _report_stage(progress, 8)
 
+    _check_cancelled(cancelled)
     return WorkflowResult(
         source_path=source_path,
         output_path=output_path.resolve(),
@@ -395,7 +475,10 @@ def process_pdf(
     translator: TextTranslator | None = None,
     translation_max_retries: int | None = None,
     translation_concurrency: int | None = None,
+    progress: ProgressCallback | None = None,
+    cancelled: CancelledCallback | None = None,
 ) -> WorkflowResult:
+    _check_cancelled(cancelled)
     with logged_stage(
         LOGGER,
         "完整 PDF 工作流",
@@ -411,6 +494,9 @@ def process_pdf(
             translator=translator,
             translation_max_retries=translation_max_retries,
             translation_concurrency=translation_concurrency,
+            progress=progress,
+            cancelled=cancelled,
         )
         workflow_stage.set_result(f"输出翻译文件 {result.translated_path}")
+        _check_cancelled(cancelled)
         return result

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import inspect
 import math
 import os
 from typing import Any
@@ -122,7 +123,23 @@ class OpenAICompatibleTranslator:
         self.enable_thinking = enable_thinking
         self._api_key = api_key
         self._owns_client = http_client is None
-        self._http = http_client or httpx.Client(timeout=timeout_seconds)
+        if http_client is None:
+            client_parameters = inspect.signature(httpx.Client).parameters
+            accepts_keyword_options = any(
+                parameter.kind is inspect.Parameter.VAR_KEYWORD
+                for parameter in client_parameters.values()
+            )
+            client_options: dict[str, Any] = {"timeout": timeout_seconds}
+            if accepts_keyword_options or "trust_env" in client_parameters:
+                client_options["trust_env"] = False
+            if (
+                accepts_keyword_options
+                or "follow_redirects" in client_parameters
+            ):
+                client_options["follow_redirects"] = False
+            self._http = httpx.Client(**client_options)
+        else:
+            self._http = http_client
 
     @classmethod
     def from_env(cls) -> "OpenAICompatibleTranslator":
