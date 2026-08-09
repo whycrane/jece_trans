@@ -46,11 +46,52 @@
         button.setAttribute("aria-selected",String(selected));
         button.tabIndex=selected?0:-1;
       }
-      if(!isMobile())return;
+      if(!isMobile()){
+        if(source){source.hidden=false;source.setAttribute?.("aria-hidden","false");}
+        if(translation){translation.hidden=false;translation.setAttribute?.("aria-hidden","false");}
+        return;
+      }
       if(source)source.hidden=pane!=="source";
       if(translation)translation.hidden=pane!=="translation";
+      if(source)source.setAttribute?.("aria-hidden",String(source.hidden));
+      if(translation)translation.setAttribute?.("aria-hidden",String(translation.hidden));
     }
     return {select};
+  }
+
+  function renderComparisonDom(flow,manifest,blocks,doc,version){
+    flow.replaceChildren();
+    const byPage=new Map();
+    for(const block of blocks){const page=Number(block.page)||0;if(!byPage.has(page))byPage.set(page,[]);byPage.get(page).push(block);}
+    const assetPrefix=`/api/documents/${encodeURIComponent(doc)}/assets/${encodeURIComponent(version)}/`;
+    const pair=(parent,translated,source,failed=false)=>{
+      const zh=document.createElement("span"),en=document.createElement("span");zh.className="zh";en.className="en";
+      zh.textContent=failed?"":String(translated||"");en.textContent=String(source||"");parent.append(zh,en);
+      if(failed){const warning=document.createElement("small");warning.className="ir-warning";warning.textContent="翻译失败，未提供译文";parent.append(warning);}
+    };
+    for(let page=0;page<Number(manifest.page_count||0);page+=1){
+      const section=document.createElement("section"),heading=document.createElement("h2");section.className="reader-page";section.dataset.page=String(page);heading.className="reader-page-heading";heading.textContent=`第 ${page+1} 页`;section.append(heading);
+      if((manifest.failed_pages||[]).includes(page+1)){const warning=document.createElement("div");warning.className="reader-page-warning";warning.textContent="本页未提取到有效内容，当前显示原始页面，未翻译";section.append(warning);}
+      for(const block of byPage.get(page)||[]){
+        const item=document.createElement("section"),failed=block.translation_status!=="success",data=structured(block);
+        item.className="ir-block";item.id=String(block.id||"");item.dataset.blockId=String(block.id||"");item.dataset.page=String(page);item.dataset.sourcePages=(block.source_pages||[page+1]).join(",");
+        if(block.type==="table"){
+          const sourceRows=data.source_rows||[],translatedRows=failed?[]:(data.translated_rows||[]);
+          const table=document.createElement("table");for(let row=0;row<Math.max(sourceRows.length,translatedRows.length);row+=1){const tr=document.createElement("tr"),cells=Math.max((sourceRows[row]||[]).length,(translatedRows[row]||[]).length);for(let cell=0;cell<cells;cell+=1){const td=document.createElement("td");pair(td,translatedRows[row]?.[cell],sourceRows[row]?.[cell],failed);tr.append(td);}table.append(tr);}item.append(table);
+        }else if(["image","figure","chart"].includes(block.type)){
+          if(typeof block.asset_ref==="string"&&block.asset_ref.startsWith(assetPrefix)&&!block.asset_ref.split("/").includes("..")){const image=document.createElement("img");image.src=block.asset_ref;image.alt=String(block.source_content||"原始图片");image.loading="lazy";item.append(image);}pair(item,block.translation,block.source_content,failed);
+        }else {pair(item,block.translation,block.source_content,failed);}
+        const button=document.createElement("button");button.type="button";button.className="reader-source-link";button.textContent="查看原页";item.append(button);section.append(item);
+      }
+      flow.append(section);
+    }
+  }
+
+  function renderOutlineDom(outline,blocks){
+    outline.replaceChildren();
+    for(const block of blocks.filter(item=>item.type==="title")){
+      const link=document.createElement("a");link.href=`#${String(block.id||"")}`;link.textContent=String(block.translation||block.source_content||"");outline.append(link);
+    }
   }
 
   function banner(summary={}){
@@ -92,6 +133,8 @@
     function originalImage(b){
       const data=structured(b),packaged=safeOriginalImageUrl(data.original_image_url);
       if(packaged)return packaged;
+      const manifest=`/api/documents/${encodeURIComponent(doc)}/assets/${encodeURIComponent(version)}/`;
+      if(typeof b.asset_ref==="string"&&b.asset_ref.startsWith(manifest)&&!b.asset_ref.includes("\\")&&!b.asset_ref.split("/").includes(".."))return b.asset_ref;
       const asset=safeAssetRef(b.asset_ref);
       return asset?`/api/documents/${encodeURIComponent(doc)}/assets/${encodeURIComponent(version)}/${asset}`:"";
     }
@@ -100,7 +143,7 @@
     const blockShell=(b,content,extraClass="")=>`<section ${blockAttrs(b,extraClass)}>${content}${warnings(b)}${sourceLink(b)}</section>`;
     function textBlock(b,tag="p"){
       const failed=b.translation_status==="failed";
-      const translation=failed?"":b.translation;
+      const translation=failed&&Array.isArray(b.source_pages)?"":(b.translation||b.source_content);
       const failure=failed?'<small class="ir-warning">翻译失败，未提供译文</small>':"";
       return blockShell(b,`<${tag}><span class="zh">${fmt(translation)}</span><span class="en">${fmt(b.source_content)}</span></${tag}>${failure}`);
     }
@@ -113,7 +156,8 @@
         return blockShell(b,`<ul>${z.map((x,i)=>`<li><span class="zh">${fmt(x)}</span><span class="en">${fmt(e[i])}</span></li>`).join("")}</ul>`);
       }
       if(b.type==="table"){
-        const z=b.translation_status==="success"?(data.translated_rows||[]):[],e=data.rows||[],cap=b.translation_status==="success"?(data.translated_caption||[]):[];
+        const manifestUnit=Array.isArray(b.source_pages),successful=b.translation_status==="success"||!manifestUnit;
+        const sourceRows=data.source_rows||data.rows||[],z=successful?(data.translated_rows||data.rows||[]):[],e=sourceRows,cap=successful?(data.translated_caption||data.caption||[]):[];
         const original=originalImage(b);
         const preview=original?`<figure><img src="${esc(original)}" alt="${esc(b.source_content||"原始表格图片")}" loading="lazy" decoding="async"></figure>`:"";
         return blockShell(b,`${preview}${cap.map(x=>`<h3>${fmt(x)}</h3>`).join("")}<table>${z.map((r,ri)=>`<tr>${r.map((c,ci)=>`<td><span class="zh">${fmt(c)}</span><span class="en">${fmt(e[ri]?.[ci])}</span></td>`).join("")}</tr>`).join("")}</table>`,"ir-table");
@@ -128,7 +172,8 @@
             :`<${tag}><span class="reader-source-fallback">${fmt(sourceValue)}</span></${tag}>`;
         }).join("");
       };
-      return blockShell(b,`<figure>${original?`<img src="${esc(original)}" alt="${esc(b.source_content||b.type||"原页图片")}" loading="lazy" decoding="async">`:""}<figcaption class="image-labels">${paired(data.translated_caption,data.caption,"strong")}${paired(data.translated_footnote,data.footnote,"small")}</figcaption></figure>`);
+      const failed=b.translation_status==="failed",failure=failed?'<small class="ir-warning">翻译失败，未提供译文</small>':"";
+      return blockShell(b,`<figure>${original?`<img src="${esc(original)}" alt="${esc(b.source_content||b.type||"原页图片")}" loading="lazy" decoding="async">`:""}<figcaption class="image-labels">${failure}${paired(data.translated_caption,data.caption,"strong")}${paired(data.translated_footnote,data.footnote,"small")}</figcaption></figure>`);
     }
     function pageWarning(page,pageBlocks){
       if(page.translation_disposition==="image_only_skipped")return "本页仅包含图片内容，按当前文本翻译模式未翻译";
@@ -157,7 +202,8 @@
       page=Number(page);if(!sourcePdf||!Number.isInteger(page)||page<0)return;
       const load=()=>{pdfTimer=null;pendingPdfPage=null;if(currentPdfPage===page)return;sourcePdf.src=`/api/documents/${doc}/source#page=${page+1}`;currentPdfPage=page;};
       if(immediate){timerApi.clearTimeout(pdfTimer);pdfTimer=null;pendingPdfPage=null;load();return;}
-      if(currentPdfPage===page||pendingPdfPage===page)return;
+      if(currentPdfPage===page){timerApi.clearTimeout(pdfTimer);pdfTimer=null;pendingPdfPage=null;return;}
+      if(pendingPdfPage===page)return;
       timerApi.clearTimeout(pdfTimer);pendingPdfPage=page;
       pdfTimer=timerApi.setTimeout(load,200);
     }
@@ -183,9 +229,9 @@
   function bindBlockClicks(flow,showPdfPage){
     flow.querySelectorAll(".ir-block").forEach(el=>{
       const activate=()=>{
-        const page=String(el.dataset.sourcePages||"").split(",").map(Number).find(value=>Number.isInteger(value)&&value>0);
-        showPdfPage((page||Number(el.dataset.page||0)+1)-1,true);
-        flow.querySelectorAll(".ir-block.linked").forEach(x=>x.classList.remove("linked"));el.classList.add("linked");
+        if(!el.dataset.sourcePages){showPdfPage(Number(el.dataset.page||0),true);}
+        else {const page=String(el.dataset.sourcePages).split(",").map(Number).find(value=>Number.isInteger(value)&&value>0);showPdfPage((page||Number(el.dataset.page||0)+1)-1,true);}
+        flow.querySelectorAll(".ir-block.linked").forEach(x=>x.classList.remove?.("linked"));el.classList.add("linked");
       };
       el.addEventListener("click",event=>{
         if(event.target?.closest?.(".reader-source-link"))return;
@@ -224,14 +270,16 @@
   setReaderPane("translation");
   addEventListener("resize",()=>setReaderPane(body.dataset.readerPane||"translation"));
   fetch(`/api/documents/${doc}/read/${version}`).then(r=>{if(!r.ok)throw new Error("阅读数据加载失败");return r.json();}).then(data=>{
-    if(data?.source_kind==="pdf"&&Array.isArray(data?.units))data=comparisonAsReaderData(data);
+    const comparison=data?.source_kind==="pdf"&&Array.isArray(data?.units);const manifest=comparison?data:null;
+    if(comparison)data=comparisonAsReaderData(data);
     blocks=Array.isArray(data.blocks)?data.blocks:[];blockById=new Map(blocks.map(block=>[String(block.id),block]));
     const summary=data.delivery_summary&&typeof data.delivery_summary==="object"?data.delivery_summary:{};
     const pages=summary.page_summary&&typeof summary.page_summary==="object"?summary.page_summary:{};
     fallbackPages=new Set([...(Array.isArray(pages.failed)?pages.failed:[]),...(Array.isArray(pages.partial)?pages.partial:[])].map(x=>Number(x)-1).filter(Number.isInteger));
     const renderer=createRenderer({doc,version,format:s=>window.JcecFormula?.html(s)??esc(s),isRisk});
-    flow.innerHTML=banner(summary)+renderer.renderPages(data,blocks);
-    outline.innerHTML=blocks.filter(b=>b.type==="title").map(b=>`<a href="#${esc(b.id)}">${esc(b.translation||b.source_content)}</a>`).join("");
+    if(manifest)renderComparisonDom(flow,manifest,blocks,doc,version);
+    else flow.innerHTML=banner(summary)+renderer.renderPages(data,blocks);
+    renderOutlineDom(outline,blocks);
     bindBlockClicks(flow,pdfSync.showPdfPage);
     connectPageSync(flow,pdfSync.showPdfPage,window.IntersectionObserver);
     restore();

@@ -19,7 +19,7 @@
   <button type="button" role="tab" data-reader-pane="translation" aria-controls="reader-flow" aria-selected="true">译文</button>
 </div>
 <main class="reader-shell"><aside id="reader-outline"></aside>
-  <section class="reader-source" id="reader-source-pane"><iframe id="source-pdf" title="PDF原页" src="/api/documents/{{ document_id }}/source#page=1"></iframe></section>
-  <article id="reader-flow"><p>正在加载…</p><noscript><p>请启用 JavaScript 以加载安全的译文对照；原始 PDF 仍可在原文面板查看和下载。</p></noscript></article>
+  <section class="reader-source" id="reader-source-pane" role="tabpanel" aria-hidden="false"><iframe id="source-pdf" title="PDF原页" src="/api/documents/{{ document_id }}/source#page=1"></iframe></section>
+  <article id="reader-flow" role="tabpanel" aria-hidden="false"><p>正在加载…</p><noscript><p>请启用 JavaScript 以加载安全的译文对照；原始 PDF 仍可在原文面板查看和下载。</p></noscript></article>
 </main>
 <script src="/static/formula_renderer.js?v=formula-20260717-2"></script><script src="/static/library_reader.js?v=page-sync-20260723-1"></script></body></html>

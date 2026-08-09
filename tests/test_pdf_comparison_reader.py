@@ -86,6 +86,26 @@ def test_manifest_name_must_be_a_single_relative_file_name():
     assert document_api._manifest_artifact_name("nested/comparison_manifest.json") == ""
 
 
+def test_present_but_invalid_manifest_pointer_does_not_fall_back_to_ir(db_session, library_env):
+    client, doc, version, _ = _completed_pdf(db_session, library_env)
+    version.stats = {"comparison_manifest": "../private.json"}; db_session.commit()
+    assert client.get(f"/api/documents/{doc.id}/read/{version.id}").status_code == 404
+
+
+def test_manifest_schema_bool_and_failed_structured_translations_are_rejected_or_cleared(tmp_path):
+    root = tmp_path / "version"; root.mkdir(); path = root / "comparison_manifest.json"
+    bad = _manifest(); bad["schema_version"] = True
+    path.write_text(json.dumps(bad), encoding="utf-8")
+    with pytest.raises(document_api.HTTPException):
+        document_api.public_comparison_manifest(path, "doc", "version")
+    failed = _manifest(); unit = failed["units"][0]; unit["translation_status"] = "failed"
+    unit["structured_content"].update({"translated_rows": [["秘密译文"]], "translated_caption": ["秘密"], "translated_footnote": ["秘密"]})
+    path.write_text(json.dumps(failed), encoding="utf-8")
+    projected = document_api.public_comparison_manifest(path, "doc", "version")["units"][0]
+    assert projected["translated_content"] == ""
+    assert not any(key.startswith("translated_") for key in projected["structured_content"])
+
+
 def test_manifest_rejects_oversize_malformed_nonfinite_and_secret_payloads(tmp_path):
     root = tmp_path / "version"; root.mkdir()
     path = root / "comparison_manifest.json"

@@ -20,6 +20,24 @@ test("mobile tabs only change pane visibility and do not reload the source ifram
   assert.equal(source.hidden, true);
   assert.equal(translation.hidden, false);
   assert.equal(source.src, "/api/documents/doc/source#page=3");
+  controller.select("source");
+  const desktop = createPaneController(source, translation, [button("source"), button("translation")], () => false);
+  desktop.select("translation");
+  assert.equal(source.hidden, false);
+  assert.equal(translation.hidden, false);
+});
+
+test("new PDF target cancels a stale debounced target", () => {
+  const pending = [];
+  const timers = {setTimeout: fn => (pending.push(fn), pending.length), clearTimeout: () => { pending.length = 0; }};
+  const iframe = {src: "/api/documents/doc/source#page=1"};
+  const sync = createPdfSynchronizer(iframe, "doc", timers);
+  sync.showPdfPage(4);
+  sync.showPdfPage(1);
+  for (const callback of pending.splice(0)) callback();
+  assert.equal(iframe.src, "/api/documents/doc/source#page=2");
+  sync.showPdfPage(1);
+  assert.equal(pending.length, 0);
 });
 
 test("right-side navigation writes a PDF fragment once and has no reverse driver", () => {

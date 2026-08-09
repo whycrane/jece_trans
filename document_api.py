@@ -396,11 +396,17 @@ async def reader_data(document_id: str, version_id: str, db: Session = Depends(g
     if not version or version.asset_id != doc.asset_id or version.status != "done" or version.deleted_at is not None or not version.translated_ir_path:
         raise HTTPException(404, "阅读数据不存在")
     stats = version.stats if isinstance(version.stats, dict) else {}
-    manifest_name = stats.get("comparison_manifest")
-    if isinstance(manifest_name, str) and _manifest_artifact_name(manifest_name) and doc.filename.lower().endswith(".pdf"):
-        root = _trusted_version_root(version.translated_ir_path)
-        manifest_path = trusted_version_artifact(root, manifest_name)
-        return JSONResponse(public_comparison_manifest(manifest_path, doc.id, version.id))
+    if doc.filename.lower().endswith(".pdf") and "comparison_manifest" in stats:
+        manifest_name = stats.get("comparison_manifest")
+        # Historical producers may have written an empty placeholder. Any other
+        # present value is a manifest contract and must fail closed.
+        if manifest_name not in (None, ""):
+            manifest_name = _manifest_artifact_name(manifest_name)
+            if not manifest_name:
+                raise _reader_not_found()
+            root = _trusted_version_root(version.translated_ir_path)
+            manifest_path = trusted_version_artifact(root, manifest_name)
+            return JSONResponse(public_comparison_manifest(manifest_path, doc.id, version.id))
     payload = _public_reader_payload(DocumentIR.load(Path(version.translated_ir_path)))
     _attach_image_urls(payload, version, doc.id)
     payload = normalize_formula_payload(payload)
@@ -462,19 +468,16 @@ def _assert_no_symlink_segments(root: Path, target: Path) -> None:
 def _trusted_version_root(translated_ir_path: str) -> Path:
     if not translated_ir_path:
         raise _reader_not_found()
-    candidate = Path(translated_ir_path).parent
     try:
-        root = candidate.resolve(strict=True)
-        ir = Path(translated_ir_path).resolve(strict=True)
-        if not ir.is_file() or ir.parent != root:
-            raise ValueError
-        allowed = [Path(config.DATA_DIR).resolve(strict=True), Path(PARSE_DIR).resolve(strict=True), Path(OUTPUT_DIR).resolve(strict=True)]
-        base = next((value for value in allowed if root.is_relative_to(value)), None)
+        ir = Path(os.path.abspath(translated_ir_path))
+        root = ir.parent
+        allowed = [Path(os.path.abspath(value)) for value in (config.DATA_DIR, PARSE_DIR, OUTPUT_DIR)]
+        base = next((value for value in allowed if ir.is_relative_to(value)), None)
         if base is None:
             raise ValueError
-        # Check the original path components as well as their resolved targets.
-        _assert_no_symlink_segments(base, candidate.absolute())
-        _assert_no_symlink_segments(root, ir)
+        _assert_no_symlink_segments(base, ir)
+        if not stat.S_ISREG(os.lstat(ir).st_mode):
+            raise ValueError
         return root
     except (OSError, ValueError):
         raise _reader_not_found() from None
@@ -578,7 +581,7 @@ def public_comparison_manifest(path: Path, document_id: str, version_id: str) ->
             raise ValueError
         raw = Path(path).read_text(encoding="utf-8")
         data = json.loads(raw, parse_constant=lambda _value: (_ for _ in ()).throw(ValueError()))
-        if not isinstance(data, dict) or data.get("schema_version") != 1:
+        if not isinstance(data, dict) or type(data.get("schema_version")) is not int or data["schema_version"] != 1:
             raise ValueError
         engine = _manifest_string(data.get("engine"), maximum=64)
         source_kind = _manifest_string(data.get("source_kind"), maximum=16)
@@ -608,6 +611,10 @@ def public_comparison_manifest(path: Path, document_id: str, version_id: str) ->
             if status != "success":
                 translated = ""
             asset = _safe_relative_path(item.get("asset_ref"))
+            structured = _manifest_structured(item.get("structured_content"), page_count)
+            if status != "success":
+                for key in ("translated_rows", "translated_caption", "translated_footnote"):
+                    structured.pop(key, None)
             unit = {
                 "id": _manifest_string(item.get("id"), maximum=256), "type": unit_type,
                 "order": item["order"], "source_pages": _manifest_pages(item.get("source_pages"), page_count),
@@ -617,7 +624,7 @@ def public_comparison_manifest(path: Path, document_id: str, version_id: str) ->
                     f"/api/documents/{quote(document_id, safe='')}/assets/{quote(version_id, safe='')}/{quote(asset, safe='/')}"
                     if asset else ""
                 ),
-                "structured_content": _manifest_structured(item.get("structured_content"), page_count),
+                "structured_content": structured,
             }
             units.append(unit)
         return {
