@@ -120,6 +120,50 @@ def test_public_admin_config_exposes_only_active_service_profiles_and_statuses(t
     assert "ocr_api_key" not in public
 
 
+def test_runtime_profile_settings_preserve_secrets_and_expose_remote_mineru_url(tmp_path, monkeypatch):
+    _use_store(tmp_path, monkeypatch)
+    cfg = config_store.get()
+    cfg["model_profiles"]["mineru_api"].update(
+        enabled=True,
+        base_url="http://mineru.internal:7100",
+        api_key="mineru-secret",
+        backend="hybrid-http-client",
+        server_url="http://gpu.internal:8000/",
+    )
+    cfg["model_profiles"]["translation_model"].update(enable_thinking=False)
+    saved = config_store.save({"model_profiles": cfg["model_profiles"]})
+
+    body = app_module._masked(saved)
+    assert body["model_profiles"]["mineru_api"]["api_key"] == "********"
+    assert body["model_profiles"]["mineru_api"]["server_url"] == "http://gpu.internal:8000"
+    assert body["model_profiles"]["translation_model"]["enable_thinking"] is False
+
+    preserved = config_store.save({"model_profiles": {
+        "mineru_api": {"api_key": "********", "server_url": "http://gpu.internal:8000"},
+    }})
+    assert preserved["model_profiles"]["mineru_api"]["api_key"] == "mineru-secret"
+
+
+@pytest.mark.parametrize(
+    ("mineru_patch", "translation_patch"),
+    [
+        ({"backend": "unsupported"}, {}),
+        ({"enabled": True, "backend": "hybrid-http-client", "server_url": ""}, {}),
+        ({}, {"enable_thinking": "false"}),
+    ],
+)
+def test_runtime_profile_settings_are_strictly_validated(
+    tmp_path, monkeypatch, mineru_patch, translation_patch,
+):
+    _use_store(tmp_path, monkeypatch)
+    cfg = config_store.get()
+    cfg["model_profiles"]["mineru_api"].update(mineru_patch)
+    cfg["model_profiles"]["translation_model"].update(translation_patch)
+
+    with pytest.raises(ValueError):
+        config_store.save({"model_profiles": cfg["model_profiles"]})
+
+
 def test_resolve_ignores_legacy_mineru_vlm_profile(tmp_path, monkeypatch):
     _use_store(tmp_path, monkeypatch)
 
@@ -291,7 +335,6 @@ def test_translation_service_results_are_invalidated_by_all_capability_inputs(
         == "unverified"
     )
     mutations = [
-        {**profile, "api_key": "secret-b"},
         {**profile, "temperature": 0.3},
         {**profile, "json_mode": True},
         {**profile, "use_mock": True},
@@ -303,6 +346,9 @@ def test_translation_service_results_are_invalidated_by_all_capability_inputs(
     )
     stored = path.read_text(encoding="utf-8")
     assert "secret-a" not in stored.split('"service_test_results"', 1)[1]
+    assert config_store.service_test_view(
+        "translation_model", {**profile, "api_key": "secret-b"},
+    )["status"] == "connected"
 
 
 def test_required_services_use_same_enriched_fingerprint_as_admin_status(
@@ -525,6 +571,9 @@ def test_admin_page_exposes_generic_translation_model_and_ordered_capabilities(d
     assert "测试真实 PDF 解析" in html
     assert 'id="mineru-health-test"' in html
     assert 'id="mineru-health-result"' in html
+    assert 'id="mineru-backend"' in html
+    assert 'id="mineru-server-url"' in html
+    assert 'id="enable-thinking"' in html
     assert 'id="general-vision-model"' not in html
     assert "四模型生产自动验收" not in html
     assert html.index('data-capability="connectivity"') < html.index('data-capability="translation"')
@@ -572,8 +621,8 @@ function node(id="") {
 
 const ids = [
   "model-service-console", "msg", "service-overview", "openai-url", "openai-key",
-  "translation-model", "temperature", "json-mode", "use-mock", "mineru-enabled",
-  "mineru-url", "mineru-key", "mineru-timeout", "mineru-concurrency", "btn-test-all",
+  "translation-model", "enable-thinking", "temperature", "json-mode", "use-mock", "mineru-enabled",
+  "mineru-url", "mineru-key", "mineru-backend", "mineru-server-url", "mineru-timeout", "mineru-concurrency", "btn-test-all",
   "btn-models", "btn-save",
 ];
 const elements = Object.fromEntries(ids.map(id => [id, node(id)]));
@@ -611,8 +660,8 @@ global.document = {
 const config = {
   temperature:0.2, json_mode:false, use_mock:false,
   model_profiles:{
-    translation_model:{enabled:true,base_url:"http://llm/v1",api_key:"********",model:"translation",timeout:60,concurrency:2},
-    mineru_api:{enabled:true,base_url:"http://mineru:8000",api_key:"",model:"",timeout:7200,concurrency:1},
+    translation_model:{enabled:true,base_url:"http://llm/v1",api_key:"********",model:"translation",timeout:60,concurrency:2,enable_thinking:null},
+    mineru_api:{enabled:true,base_url:"http://mineru:8000",api_key:"",model:"",backend:"hybrid-engine",server_url:"",timeout:1800,concurrency:1},
   },
   service_statuses:{translation_model:{status:"connected"},mineru_api:{status:"connected"}},
 };

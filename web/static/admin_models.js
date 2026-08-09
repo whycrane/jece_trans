@@ -45,6 +45,10 @@
 
   function value(id) { return byId(id).value.trim(); }
   function numberValue(id, fallback) { return Number(byId(id).value) || fallback; }
+  function optionalBoolean(id) {
+    const selected = byId(id).value;
+    return selected === "" ? null : selected === "true";
+  }
   function profile(role) { return (activeConfig.model_profiles || {})[role] || {}; }
   function keepKey(id) { return byId(id).value || "********"; }
 
@@ -61,6 +65,7 @@
           base_url: value("openai-url"),
           api_key: keepKey("openai-key"),
           model: value("translation-model"),
+          enable_thinking: optionalBoolean("enable-thinking"),
         },
         mineru_api: {
           ...profile("mineru_api"),
@@ -68,7 +73,9 @@
           base_url: value("mineru-url"),
           api_key: keepKey("mineru-key"),
           model: "",
-          timeout: numberValue("mineru-timeout", 7200),
+          backend: value("mineru-backend") || "hybrid-engine",
+          server_url: value("mineru-server-url"),
+          timeout: numberValue("mineru-timeout", 1800),
           concurrency: numberValue("mineru-concurrency", 1),
         },
       },
@@ -85,6 +92,7 @@
         model: item.model || "",
         timeout: Number(item.timeout) || 0,
         concurrency: Number(item.concurrency) || 1,
+        enable_thinking: item.enable_thinking,
         temperature: Number(config.temperature ?? 0.2),
         json_mode: !!config.json_mode,
         use_mock: !!config.use_mock,
@@ -96,6 +104,8 @@
       base_url: item.base_url || "",
       api_key: item.api_key || "",
       model: item.model || "",
+      backend: item.backend || "hybrid-engine",
+      server_url: item.server_url || "",
       timeout: Number(item.timeout) || 0,
       concurrency: Number(item.concurrency) || 1,
     });
@@ -157,6 +167,14 @@
     }).join("");
   }
 
+  function updateMineruBackendFields() {
+    const remote = value("mineru-backend") === "hybrid-http-client";
+    const serverUrl = byId("mineru-server-url");
+    serverUrl.required = remote;
+    serverUrl.disabled = !remote;
+    serverUrl.placeholder = remote ? "http://gpu-inference:8000（必填）" : "hybrid-engine 不需要此地址";
+  }
+
   function applyConfig(config, models) {
     activeConfig = config || activeConfig;
     const translation = profile("translation_model");
@@ -164,14 +182,18 @@
     byId("openai-url").value = translation.base_url || "";
     setKeyPlaceholder("openai-key", !!translation.api_key);
     setSelect("translation-model", translation.model || "", models);
+    byId("enable-thinking").value = translation.enable_thinking === true ? "true" : translation.enable_thinking === false ? "false" : "";
     byId("temperature").value = activeConfig.temperature ?? 0.2;
     byId("json-mode").checked = !!activeConfig.json_mode;
     byId("use-mock").checked = !!activeConfig.use_mock;
     byId("mineru-enabled").checked = !!mineru.enabled;
     byId("mineru-url").value = mineru.base_url || "";
     setKeyPlaceholder("mineru-key", !!mineru.api_key);
-    byId("mineru-timeout").value = mineru.timeout || 7200;
+    byId("mineru-backend").value = mineru.backend || "hybrid-engine";
+    byId("mineru-server-url").value = mineru.server_url || "";
+    byId("mineru-timeout").value = mineru.timeout || 1800;
     byId("mineru-concurrency").value = mineru.concurrency || 1;
+    updateMineruBackendFields();
     renderStatuses(activeConfig);
   }
 
@@ -232,13 +254,14 @@
     });
   };
   invalidateOnEdit(
-    ["openai-url", "openai-key", "translation-model", "temperature", "json-mode", "use-mock"],
+    ["openai-url", "openai-key", "translation-model", "enable-thinking", "temperature", "json-mode", "use-mock"],
     "openai",
   );
   invalidateOnEdit(
-    ["mineru-enabled", "mineru-url", "mineru-key", "mineru-timeout", "mineru-concurrency"],
+    ["mineru-enabled", "mineru-url", "mineru-key", "mineru-backend", "mineru-server-url", "mineru-timeout", "mineru-concurrency"],
     "mineru",
   );
+  byId("mineru-backend").addEventListener("change", updateMineruBackendFields);
 
   byId("btn-test-all").addEventListener("click", async () => {
     const enabled = { openai: true, mineru: byId("mineru-enabled").checked };

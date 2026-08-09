@@ -50,6 +50,17 @@ def _bool(name: str, default: bool) -> bool:
     return os.getenv(name, str(default)).strip().lower() in {"1", "true", "yes", "on"}
 
 
+def _optional_bool(name: str) -> bool | None:
+    value = os.getenv(name, "").strip().lower()
+    if not value:
+        return None
+    if value in {"1", "true", "yes", "on"}:
+        return True
+    if value in {"0", "false", "no", "off"}:
+        return False
+    raise ValueError(f"{name} 只能是 true、false 或不配置")
+
+
 def _csv(name: str, default: str = "") -> tuple[str, ...]:
     return tuple(value.strip().lower() for value in os.getenv(name, default).split(",") if value.strip())
 
@@ -107,7 +118,24 @@ LLM_DEFAULTS: dict = {
     "connected_at": "",
     "service_test_results": {},
     "model_profiles": {
-        "mineru_api": {"enabled": _bool("MINERU_ENABLED", False), "base_url": os.getenv("MINERU_API_URL", ""), "api_key": os.getenv("MINERU_API_KEY", ""), "model": "", "timeout": 7200, "concurrency": 1},
-        "translation_model": {"enabled": True, "base_url": os.getenv("LLM_BASE_URL", ""), "api_key": os.getenv("LLM_API_KEY", ""), "model": os.getenv("LLM_MODEL", "")},
+        "mineru_api": {
+            "enabled": _bool("MINERU_ENABLED", False),
+            "base_url": os.getenv("MINERU_API_URL", ""),
+            "api_key": os.getenv("MINERU_API_KEY", ""),
+            "model": "",
+            "backend": os.getenv("MINERU_BACKEND", "hybrid-engine"),
+            "server_url": os.getenv("MINERU_SERVER_URL", ""),
+            "timeout": 1800,
+            "concurrency": 1,
+        },
+        "translation_model": {
+            "enabled": True,
+            "base_url": os.getenv("LLM_BASE_URL", ""),
+            "api_key": os.getenv("LLM_API_KEY", ""),
+            "model": os.getenv("LLM_MODEL", ""),
+            "timeout": float(os.getenv("TRANSLATION_TIMEOUT_SECONDS", "120")),
+            "concurrency": int(os.getenv("TRANSLATION_CONCURRENCY", "5")),
+            "enable_thinking": _optional_bool("TRANSLATION_ENABLE_THINKING"),
+        },
     },
 }

@@ -1,4 +1,6 @@
 import asyncio
+from io import BytesIO
+from zipfile import ZipFile
 
 import pytest
 
@@ -200,6 +202,52 @@ def test_mineru_health_dispatches_official_client(monkeypatch):
     assert result.status == "connected"
     assert "协议" in result.summary
     assert observed["base_url"] == "http://service"
+
+
+def test_mineru_parse_uses_vendored_tasks_client_with_saved_remote_backend(monkeypatch):
+    observed = {}
+    archive = BytesIO()
+    with ZipFile(archive, "w") as result:
+        result.writestr("result_content_list.json", "[]")
+
+    class TasksClient:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            observed["closed"] = True
+
+        def parse_pdf(self, source):
+            observed["source"] = source
+            return archive.getvalue()
+
+    def build(runtime, *, cancelled, status_callback):
+        observed["runtime"] = runtime
+        observed["cancelled"] = cancelled
+        observed["status_callback"] = status_callback
+        return TasksClient()
+
+    monkeypatch.setattr(capability_module, "build_mineru_client", build)
+    cfg = _cfg()
+    cfg["model_profiles"]["mineru_api"].update(
+        base_url="http://mineru-api:7100",
+        backend="hybrid-http-client",
+        server_url="http://gpu-inference:8000",
+        timeout=1800,
+        concurrency=1,
+    )
+    cfg["model_profiles"]["translation_model"].update(
+        timeout=120, concurrency=2, enable_thinking=None,
+    )
+
+    result = asyncio.run(run_capability("mineru", "parse", cfg))
+
+    assert result.ok is True
+    assert "1 个 content list" in result.summary
+    assert observed["runtime"].mineru_base_url == "http://mineru-api:7100"
+    assert observed["runtime"].mineru_server_url == "http://gpu-inference:8000"
+    assert observed["closed"] is True
+    assert not hasattr(capability_module, "parse_mineru_document")
 
 
 def test_capability_failure_is_safe_and_bounded(monkeypatch):

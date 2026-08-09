@@ -501,6 +501,8 @@ def _resolve(body: dict) -> dict:
                 item["api_key"] = old.get("api_key", "")
             if item.get("base_url"):
                 item["base_url"] = _normalize_profile_url(role, item["base_url"])
+            if role == "mineru_api" and item.get("server_url"):
+                item["server_url"] = str(item["server_url"]).strip().rstrip("/")
             merged[role] = item
         cfg["model_profiles"] = merged
     resolved = config_store.normalize_runtime(cfg)

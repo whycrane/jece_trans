@@ -20,6 +20,34 @@ def test_profile_secret_is_masked():
     assert public_profiles(cfg)["translation_model"]["api_key"] == "********"
 
 
+def test_model_fingerprint_includes_runtime_settings_but_not_api_keys():
+    cfg = {"model_profiles": {
+        "mineru_api": {
+            "enabled": True, "base_url": "http://mineru", "api_key": "mineru-a",
+            "backend": "hybrid-http-client", "server_url": "http://gpu-a",
+        },
+        "translation_model": {
+            "enabled": True, "base_url": "http://llm/v1", "api_key": "llm-a",
+            "model": "qwen", "enable_thinking": False,
+        },
+    }}
+
+    from core.versioned_translation import model_fingerprint
+
+    assert model_fingerprint({**cfg, "model_profiles": {
+        **cfg["model_profiles"],
+        "mineru_api": {**cfg["model_profiles"]["mineru_api"], "api_key": "mineru-b"},
+    }}) == model_fingerprint(cfg)
+    assert model_fingerprint({**cfg, "model_profiles": {
+        **cfg["model_profiles"],
+        "mineru_api": {**cfg["model_profiles"]["mineru_api"], "server_url": "http://gpu-b"},
+    }}) != model_fingerprint(cfg)
+    assert model_fingerprint({**cfg, "model_profiles": {
+        **cfg["model_profiles"],
+        "translation_model": {**cfg["model_profiles"]["translation_model"], "enable_thinking": True},
+    }}) != model_fingerprint(cfg)
+
+
 def test_disabled_translation_profile_does_not_fall_back_to_legacy_connection_fields():
     cfg = {
         "use_mock": False,

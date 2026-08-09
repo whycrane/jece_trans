@@ -20,8 +20,8 @@ _lock = threading.Lock()
 _cache: dict | None = None
 _cache_mtime_ns: int | None = None
 _TEST_FIELDS = (
-    "enabled", "service_kind", "engine", "backend", "base_url", "api_key", "model",
-    "timeout", "concurrency", "temperature", "json_mode", "use_mock",
+    "enabled", "service_kind", "engine", "backend", "server_url", "base_url", "model",
+    "timeout", "concurrency", "enable_thinking", "temperature", "json_mode", "use_mock",
 )
 _REQUIRED_CAPABILITIES = {
     "mineru_api": ("health", "parse"),
@@ -76,7 +76,21 @@ def save(patch: dict) -> dict:
         old = deepcopy(current)
         for k, v in patch.items():
             if k in _ALLOWED and v is not None:
-                current[k] = v
+                if k == "model_profiles" and isinstance(v, dict):
+                    previous_profiles = current.get("model_profiles") or {}
+                    merged_profiles = {}
+                    for role, default in LLM_DEFAULTS.get("model_profiles", {}).items():
+                        old_profile = previous_profiles.get(role)
+                        old_profile = old_profile if isinstance(old_profile, dict) else {}
+                        supplied = v.get(role)
+                        supplied = supplied if isinstance(supplied, dict) else {}
+                        profile = {**old_profile, **supplied}
+                        if supplied.get("api_key") in {"", "********", None}:
+                            profile["api_key"] = old_profile.get("api_key", "")
+                        merged_profiles[role] = profile
+                    current[k] = merged_profiles
+                else:
+                    current[k] = v
         current = {k: current.get(k, LLM_DEFAULTS[k]) for k in _ALLOWED}
         current["temperature"] = float(current["temperature"])
         current["json_mode"] = bool(current["json_mode"])
@@ -131,6 +145,26 @@ def _normalize(cfg: dict) -> None:
         item["enabled"] = bool(item.get("enabled"))
         item["timeout"] = float(item.get("timeout", 600 if "ocr" in role else 60))
         item["concurrency"] = max(1, int(item.get("concurrency", 1)))
+        if role == "mineru_api":
+            backend = item.get("backend", "hybrid-engine")
+            if backend not in {"hybrid-engine", "hybrid-http-client"}:
+                raise ValueError("MinerU backend 仅支持 hybrid-engine 或 hybrid-http-client")
+            item["backend"] = backend
+            server_url = item.get("server_url")
+            item["server_url"] = str(server_url or "").strip().rstrip("/")
+            if (
+                item["enabled"]
+                and backend == "hybrid-http-client"
+                and not item["server_url"]
+            ):
+                raise ValueError("hybrid-http-client 模式下必须填写 MinerU server_url")
+            if backend == "hybrid-engine":
+                item["server_url"] = ""
+        if role == "translation_model":
+            thinking = item.get("enable_thinking")
+            if thinking is not None and type(thinking) is not bool:
+                raise ValueError("enable_thinking 只能是 true、false 或空值")
+            item["enable_thinking"] = thinking
         merged_profiles[role] = item
     cfg["model_profiles"] = merged_profiles
     if not isinstance(cfg.get("service_test_results"), dict):

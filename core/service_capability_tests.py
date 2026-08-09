@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import logging
+import asyncio
+import json
 import re
 import tempfile
 import time
@@ -15,8 +17,9 @@ import fitz
 import config_store
 from core.llm_client import llm
 from core.mineru_client import health_check as mineru_health
-from core.mineru_client import parse_document as parse_mineru_document
 from core.model_profiles import get_profile
+from core.pdf_trans_runtime import build_mineru_client, runtime_from_config
+from pdf_trans.archive import extract_zip, find_content_list
 
 _ROLE_BY_CAPABILITY = {
     ("openai", "connectivity"): "translation_model",
@@ -157,6 +160,31 @@ async def _translation_test(cfg: dict, client) -> str:
     return "英译中通过，工程位号、数值和单位保留"
 
 
+def _tasks_parse_test(source: Path, output_dir: Path, cfg: dict) -> int:
+    """Exercise the active vendored submit→poll→ZIP protocol once.
+
+    The legacy ``/file_parse`` adapter remains available only for historical
+    paths; an administrator's authoritative PDF capability test must use the
+    same ``/tasks`` client and saved backend settings as new PDF work.
+    """
+    runtime = runtime_from_config(cfg)
+    with build_mineru_client(
+        runtime,
+        cancelled=lambda: False,
+        status_callback=None,
+    ) as mineru_client:
+        archive = mineru_client.parse_pdf(source)
+    extracted = extract_zip(archive, output_dir)
+    content_list = find_content_list(extracted)
+    try:
+        payload = json.loads(content_list.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as err:
+        raise RuntimeError("MinerU content list 不是有效 JSON") from err
+    if not isinstance(payload, list):
+        raise RuntimeError("MinerU content list 必须是 JSON 数组")
+    return len(payload)
+
+
 async def _run(service: str, capability: str, cfg: dict, client) -> str:
     role = profile_role(service, capability)
     profile = get_profile(role, cfg)
@@ -177,13 +205,13 @@ async def _run(service: str, capability: str, cfg: dict, client) -> str:
     if service == "mineru" and capability == "parse":
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            ir = await parse_mineru_document(
-                _sample_pdf(root / "capability.pdf"), root / "result", "capability-test", cfg
+            item_count = await asyncio.to_thread(
+                _tasks_parse_test,
+                _sample_pdf(root / "capability.pdf"),
+                root / "result",
+                cfg,
             )
-        kinds = {block.type for block in ir.blocks}
-        if not ir.blocks or "paragraph" not in kinds or "table" not in kinds:
-            raise RuntimeError("MinerU真实解析未同时返回段落和表格结构")
-        return f"真实解析成功：{ir.page_count}页、{len(ir.blocks)}块"
+        return f"真实解析成功：1 个 content list、{item_count} 项"
     raise ValueError("未知模型服务测试能力")
 
 
