@@ -4,6 +4,7 @@ from collections.abc import Iterable
 from typing import Any
 
 MAX_SAFE_ERROR_CHARS = 160
+MIN_SAFE_ERROR_CHARS = 8
 _SENSITIVE_MARKERS = (
     "authorization",
     "api_key",
@@ -23,6 +24,24 @@ def _printable_text(value: Any) -> str:
     return " ".join(without_controls.split())
 
 
+def _contains_sensitive_value(normalized: str, sensitive: str) -> bool:
+    lowered = normalized.casefold()
+    sensitive_lowered = sensitive.casefold()
+    if len(sensitive_lowered) != 1:
+        return sensitive_lowered in lowered
+
+    start = 0
+    while (index := lowered.find(sensitive_lowered, start)) >= 0:
+        end = index + 1
+        if (
+            (index == 0 or not lowered[index - 1].isalnum())
+            and (end == len(lowered) or not lowered[end].isalnum())
+        ):
+            return True
+        start = end
+    return False
+
+
 def sanitize_error_detail(
     value: Any,
     *,
@@ -31,19 +50,22 @@ def sanitize_error_detail(
     max_chars: int = MAX_SAFE_ERROR_CHARS,
 ) -> str:
     """Return one bounded detail safe for logs, errors, and persistence."""
-    normalized = _printable_text(value) or fallback
+    if type(max_chars) is not int or max_chars < MIN_SAFE_ERROR_CHARS:
+        raise ValueError(
+            f"max_chars 必须是不小于 {MIN_SAFE_ERROR_CHARS} 的整数"
+        )
+    normalized = _printable_text(value)
+    if not normalized:
+        normalized = _printable_text(fallback) or "unknown"
     lowered = normalized.casefold()
     normalized_sensitive_values = tuple(
-        _printable_text(sensitive)
+        normalized_sensitive
         for sensitive in sensitive_values
-        if isinstance(sensitive, str) and sensitive
+        if isinstance(sensitive, str)
+        and (normalized_sensitive := _printable_text(sensitive))
     )
     if any(marker in lowered for marker in _SENSITIVE_MARKERS) or any(
-        sensitive in normalized
-        or (
-            len(sensitive) >= 8
-            and sensitive.casefold() in lowered
-        )
+        _contains_sensitive_value(normalized, sensitive)
         for sensitive in normalized_sensitive_values
     ):
         return "[已隐藏]"

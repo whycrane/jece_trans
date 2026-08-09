@@ -20,6 +20,7 @@ from pdf_trans.errors import (
     MinerUClientError,
     MinerUConfigError,
     TranslationClientError,
+    sanitize_error_detail,
 )
 from pdf_trans.formula_protection import FormulaPlaceholderError
 from pdf_trans.translation import (
@@ -188,6 +189,43 @@ def test_archive_commit_failure_restores_preexisting_targets(
     assert not list(tmp_path.glob(".pdf-trans-extract-*"))
 
 
+def test_archive_extracts_into_missing_nested_output_directory(tmp_path):
+    ancestor = tmp_path / "preexisting"
+    ancestor.mkdir()
+    output = ancestor / "missing" / "nested" / "out"
+
+    extracted = extract_zip(_zip_bytes([("result.txt", b"result")]), output)
+
+    assert extracted == (output / "result.txt",)
+    assert (output / "result.txt").read_bytes() == b"result"
+
+
+def test_archive_commit_failure_removes_new_nested_output_directories(
+    tmp_path, monkeypatch
+):
+    from pdf_trans import archive as archive_module
+
+    ancestor = tmp_path / "preexisting"
+    ancestor.mkdir()
+    (ancestor / "keep.txt").write_text("keep", encoding="utf-8")
+    output = ancestor / "missing" / "nested" / "out"
+    real_replace = archive_module.os.replace
+
+    def fail_install(source, target):
+        if Path(target) == output / "result.txt":
+            raise OSError("disk failure")
+        real_replace(source, target)
+
+    monkeypatch.setattr(archive_module.os, "replace", fail_install)
+
+    with pytest.raises(ArchiveError):
+        extract_zip(_zip_bytes([("result.txt", b"result")]), output)
+
+    assert (ancestor / "keep.txt").read_text(encoding="utf-8") == "keep"
+    assert not (ancestor / "missing").exists()
+    assert not list(ancestor.glob(".pdf-trans-extract-*"))
+
+
 @pytest.mark.parametrize(
     "kwargs",
     [
@@ -228,6 +266,42 @@ def test_archive_error_sanitizes_corrupt_member_name(tmp_path):
     assert "\n" not in message
     assert "secret-token" not in message
     assert "Bearer" not in message
+
+
+@pytest.mark.parametrize(
+    "max_chars",
+    [True, False, 0, 1, 2, 7, -1, 8.0, "8"],
+)
+def test_sanitize_error_detail_rejects_invalid_max_chars(max_chars):
+    with pytest.raises(ValueError):
+        sanitize_error_detail("detail", max_chars=max_chars)
+
+
+@pytest.mark.parametrize(
+    ("value", "kwargs"),
+    [
+        ("x" * 80, {"max_chars": 8}),
+        ("\r\n", {"fallback": "  fallback\nvalue  ", "max_chars": 8}),
+        ("Bearer token", {"max_chars": 8}),
+        ("prefix AbC suffix", {"sensitive_values": ("aBc",), "max_chars": 8}),
+    ],
+)
+def test_sanitize_error_detail_bounds_valid_results(value, kwargs):
+    result = sanitize_error_detail(value, **kwargs)
+
+    assert len(result) <= kwargs["max_chars"]
+
+
+def test_sanitize_error_detail_redacts_short_case_insensitive_secrets():
+    assert sanitize_error_detail(
+        "abc", sensitive_values=("ABC",)
+    ) == "[已隐藏]"
+    assert sanitize_error_detail(
+        "failure: xYz leaked", sensitive_values=("XyZ",)
+    ) == "[已隐藏]"
+    assert sanitize_error_detail(
+        "\n", fallback="Bearer short-secret\r\n", max_chars=8
+    ) == "[已隐藏]"
 
 
 @pytest.mark.parametrize(

@@ -139,6 +139,15 @@ def _commit_staged_files(
         backups.append((target, backup))
 
     try:
+        missing_parents: list[Path] = []
+        parent = output_root.parent
+        while not parent.exists():
+            missing_parents.append(parent)
+            parent = parent.parent
+        for directory in reversed(missing_parents):
+            directory.mkdir()
+            created_directories.append(directory)
+
         for relative in sorted(
             relative_directories,
             key=lambda value: len(value.parts),
@@ -164,7 +173,7 @@ def _commit_staged_files(
         for directory in reversed(created_directories):
             try:
                 directory.rmdir()
-            except FileNotFoundError:
+            except OSError:
                 pass
         for target, backup in reversed(backups):
             if target.exists() or target.is_symlink():
