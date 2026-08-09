@@ -14,7 +14,7 @@ PDF ──→ pinned pdf_trans `/tasks` ──→ `status_url` ──→ `result
 DOCX/TXT/MD ──→ 现有本地 DocumentIR 路径 ──→ 翻译模型（纯文本英译中）
 ```
 
-生产流程只有 `mineru_api` 与 `translation_model` 两个激活角色。新 PDF 任务每次翻译请求都创建全新的解析与翻译版本，不检查或复用历史译文，也不共享 PDF 解析缓存；`translated_content_list.json` 是权威译文，`DocumentIR` 仅为导出兼容投影。本地 PyMuPDF 只读取页数、尺寸并生成失败页预览与对比导航，不校正或替换 MinerU 文本，也不参与翻译输入。原始图片只展示、不翻译；Markdown、页面状态和页码近似对齐，右侧译文单向同步到左侧 PDF。失败页显示“本页未提取到有效内容，当前显示原始页面，未翻译”，其他页面继续处理。MinerU `base_url` 必须支持 `/tasks`；`hybrid-engine` 不需要 `server_url`，只有 `hybrid-http-client` 使用独立 `server_url`；管理员固定小 PDF 验证 `/tasks`；镜像内置 Node.js 与本地 KaTeX，不依赖运行时 npm 或公网。
+生产流程只有 `mineru_api` 与 `translation_model` 两个激活角色：`mineru_api` 每次整篇解析 PDF；`translation_model` 只处理英译中纯文本，不读取图片、不负责 PDF 解析。新 PDF 任务每次翻译请求都创建全新的解析与翻译版本，不检查或复用历史译文，也不共享 PDF 解析缓存；`translated_content_list.json` 是权威译文，`DocumentIR` 仅为导出兼容投影。本地 PyMuPDF 只读取页数、尺寸并生成失败页预览与对比导航，不校正或替换 MinerU 文本，也不参与翻译输入。原始图片只展示、不翻译；Markdown、页面状态和页码近似对齐，右侧译文单向同步到左侧 PDF。失败页显示“本页未提取到有效内容，当前显示原始页面，未翻译”，其他页面继续处理。MinerU `base_url` 必须支持 `/tasks`；`hybrid-engine` 不需要 `server_url`，只有 `hybrid-http-client` 使用独立 `server_url`；管理员固定小 PDF 验证 `/tasks`；镜像内置 Node.js 与本地 KaTeX，不依赖运行时 npm 或公网。
 
 ## 部署
 

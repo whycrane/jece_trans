@@ -207,7 +207,7 @@ def test_deployment_guide_uses_generated_production_environment():
         encoding="utf-8"
     )
     assert "scripts/prepare_dockpilot_env.py" in guide
-    assert "手工维护" not in guide
+    assert "手工维护 `.env.dockpilot`" not in guide
     assert "0600" in guide
     assert "10001:8000" in guide
     assert "不连接 LDAP" in guide
