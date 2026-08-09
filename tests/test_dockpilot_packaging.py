@@ -1,6 +1,7 @@
+import hashlib
+import shutil
 import subprocess
 import sys
-import shutil
 from pathlib import Path
 
 import pytest
@@ -296,8 +297,51 @@ def test_dockpilot_env_generator_enforces_secure_ldap_transport(tmp_path):
         "ldap://ldap.test.example:0",
         "ldap://ldap.test.example:389/?query=yes",
         "http://ldap.test.example:389",
+        "ldap://exa mple.test:389",
+        "ldap://ldap.test.example\\evil:389",
+        "ldap://ldap.test.example:99999",
+        "ldap://[::1",
+        "ldap://-bad-host.test:389",
+        "ldap://bad..host.test:389",
+        " ldap://ldap.test.example:389",
+        "ldap://ldap.test.example:389 ",
+        "ldap://ldap.test.example:\u0085",
+        "ldap://ldap.test.example/\u00a0",
     ):
-        assert _run_generator(output, ldap_url=invalid_url).returncode != 0
+        result = _run_generator(output, ldap_url=invalid_url)
+        assert result.returncode != 0
+        assert invalid_url not in result.stdout
+        assert invalid_url not in result.stderr
+
+
+@pytest.mark.parametrize(
+    "invalid_url",
+    (
+        "https://",
+        "https:///v1",
+        "https://user@example.test/v1",
+        "https://example.test/v1?token=x",
+        "https://example.test/v1#fragment",
+        "https://example.test/v1?",
+        "https://example.test/v1#",
+        "https://example.test/v1?#",
+        "https://example.test:0/v1",
+        "https://example.test:65536/v1",
+        "https://exa mple.test/v1",
+        "https://example.test\\evil/v1",
+        "https://example.test/\u2003v1",
+        "https://example.test/\u0085v1",
+        "https://bad..host.test/v1",
+        "https://_bad.test/v1",
+        "ftp://example.test/v1",
+    ),
+)
+def test_dockpilot_env_generator_rejects_malformed_model_urls(invalid_url):
+    with pytest.raises(ValueError) as error:
+        prepare_dockpilot_env._validate_service_url(
+            invalid_url, "MODEL_URL", {"http", "https"}
+        )
+    assert invalid_url not in str(error.value)
 
 
 def test_dockpilot_env_generator_is_atomic_private_and_redacts_output(tmp_path):
@@ -306,8 +350,8 @@ def test_dockpilot_env_generator_is_atomic_private_and_redacts_output(tmp_path):
     assert result.returncode == 0, result.stderr
     assert output.stat().st_mode & 0o777 == 0o600
     content = output.read_text(encoding="utf-8")
-    assert "LDAP_VALIDATE_CERT='true'" in content
-    assert "SESSION_HTTPS_ONLY='true'" in content
+    assert 'LDAP_VALIDATE_CERT="true"' in content
+    assert 'SESSION_HTTPS_ONLY="true"' in content
     for secret in ("safe-test-ldap-password", "safe-test-translation-key", "safe-test-mineru-key"):
         assert secret in content
         assert secret not in result.stdout
@@ -319,31 +363,90 @@ def test_dockpilot_env_generator_is_atomic_private_and_redacts_output(tmp_path):
 def test_dockpilot_env_generator_uses_single_secret_file_and_compose_literal_values(tmp_path):
     output = tmp_path / ".env"
     args = _generator_args(output)
-    for secret in ("safe-test-ldap-password", "safe-test-translation-key", "safe-test-mineru-key"):
+    special_secret = " 空格#=unicode-密钥 'single' \"double\" $HOME ${UNSET} slash\\ quote\\' trailing\\"
+    secrets_file = Path(args[args.index("--secrets-file") + 1])
+    secrets_file.write_text(
+        "LDAP_BIND_PASSWORD=ldap-secret\n"
+        f"LLM_API_KEY={special_secret}\n"
+        "MINERU_API_KEY=mineru-secret\n",
+        encoding="utf-8",
+    )
+    secrets_file.chmod(0o600)
+    for secret in ("ldap-secret", special_secret, "mineru-secret"):
         assert secret not in args
     result = subprocess.run(args, cwd=ROOT, text=True, capture_output=True, check=False)
     assert result.returncode == 0, result.stderr
 
-    literal = "$HOME/${UNSET}/a'b\\c"
-    serialized = prepare_dockpilot_env._serialize({"TOKEN": literal}).decode("utf-8")
-    assert serialized.startswith("TOKEN='")
-    literal_env = tmp_path / "literal.env"
-    literal_env.write_text(serialized, encoding="utf-8")
+    expected_digest = hashlib.sha256(special_secret.encode()).hexdigest()
+    parsed = prepare_dockpilot_env._parse_serialized_environment(output.read_bytes())
+    assert hashlib.sha256(parsed["LLM_API_KEY"].encode()).hexdigest() == expected_digest
 
     compose_file = tmp_path / "compose.yaml"
     compose_file.write_text(
-        "services:\n  app:\n    image: busybox\n    environment:\n      TOKEN: ${TOKEN}\n",
+        "services:\n"
+        "  probe:\n"
+        f"    image: {APP_IMAGE}\n"
+        "    network_mode: none\n"
+        "    entrypoint: [\"python\", \"-c\", \"import hashlib,os; print(hashlib.sha256(os.environ['TOKEN'].encode()).hexdigest())\"]\n"
+        "    environment:\n"
+        "      TOKEN: ${LLM_API_KEY}\n",
         encoding="utf-8",
     )
     if not shutil.which("docker"):
         pytest.skip("docker compose is unavailable")
-    compose = subprocess.run(
-        ["docker", "compose", "--env-file", str(literal_env), "-f", str(compose_file), "config"],
+    project_name = "jcec-env-" + hashlib.sha256(str(tmp_path).encode()).hexdigest()[:12]
+    compose_command = [
+        "docker", "compose", "--project-name", project_name,
+        "--env-file", str(output), "-f", str(compose_file),
+    ]
+    try:
+        compose = subprocess.run(
+            [*compose_command, "config"], text=True, capture_output=True, check=False
+        )
+        assert compose.returncode == 0, compose.stderr
+        compose_value = yaml.safe_load(compose.stdout)["services"]["probe"]["environment"]["TOKEN"]
+        decoded_value = prepare_dockpilot_env._decode_compose_dollars(compose_value)
+        assert hashlib.sha256(decoded_value.encode()).hexdigest() == expected_digest
+
+        image = subprocess.run(
+            ["docker", "image", "inspect", APP_IMAGE], text=True, capture_output=True, check=False
+        )
+        if image.returncode != 0:
+            pytest.skip("local test image is unavailable")
+        probe = subprocess.run(
+            [*compose_command, "run", "--rm", "--no-deps", "probe"],
+            text=True, capture_output=True, check=False,
+        )
+        assert probe.returncode == 0, probe.stderr
+        assert probe.stdout.strip() == expected_digest
+    finally:
+        subprocess.run(
+            [*compose_command, "down", "--remove-orphans"],
+            text=True, capture_output=True, check=False,
+        )
+    network = subprocess.run(
+        ["docker", "network", "inspect", f"{project_name}_default"],
         text=True, capture_output=True, check=False,
     )
-    assert compose.returncode == 0, compose.stderr
-    compose_value = yaml.safe_load(compose.stdout)["services"]["app"]["environment"]["TOKEN"]
-    assert compose_value.replace("$$", "$") == literal
+    assert network.returncode != 0
+
+
+def test_dockpilot_env_generator_validates_serialization_before_atomic_publish(tmp_path, monkeypatch):
+    output = tmp_path / ".env"
+    output.write_text("old-content\n", encoding="utf-8")
+
+    def reject_roundtrip(*_args):
+        raise ValueError("simulated serialization mismatch")
+
+    monkeypatch.setattr(
+        prepare_dockpilot_env, "_validate_serialized_environment", reject_roundtrip
+    )
+    with pytest.raises(ValueError, match="serialization mismatch"):
+        prepare_dockpilot_env._publish_environment(
+            output, {"TOKEN": "trailing\\"}, force=True
+        )
+    assert output.read_text(encoding="utf-8") == "old-content\n"
+    assert not list(tmp_path.glob(".env.*.tmp"))
 
 
 def test_dockpilot_env_generator_reads_only_mode_600_regular_secrets_files(tmp_path):

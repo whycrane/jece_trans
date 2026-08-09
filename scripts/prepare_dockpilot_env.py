@@ -3,14 +3,19 @@
 from __future__ import annotations
 
 import argparse
+import ipaddress
 import os
+import re
 import secrets
 import stat
 import sys
+import unicodedata
+from io import StringIO
 from pathlib import Path
 from urllib.parse import quote, urlparse
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from dotenv import dotenv_values
 from production import validate_production_environment
 
 
@@ -19,6 +24,7 @@ _TRUSTED_SYSTEM_ALIASES = (
     (Path("/var"), Path("/private/var")),
     (Path("/tmp"), Path("/private/tmp")),
 )
+_DNS_LABEL_RE = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\Z")
 
 def _required(parser: argparse.ArgumentParser, option: str, help_text: str) -> None:
     parser.add_argument(option, required=True, help=help_text)
@@ -80,25 +86,74 @@ def _read_secrets_file(path: Path) -> dict[str, str]:
 
 
 def _has_control_characters(value: str) -> bool:
-    return any(ord(character) < 32 or ord(character) == 127 for character in value)
+    return any(ord(character) < 32 or 127 <= ord(character) <= 159 for character in value)
+
+
+def _has_unsafe_url_character(value: str) -> bool:
+    return any(
+        character == "\\"
+        or character.isspace()
+        or unicodedata.category(character) in {"Cc", "Cf", "Zl", "Zp", "Zs"}
+        for character in value
+    )
+
+
+def _valid_service_hostname(hostname: str) -> bool:
+    if ":" in hostname:
+        try:
+            ipaddress.IPv6Address(hostname)
+        except ValueError:
+            return False
+        return True
+    try:
+        ipaddress.IPv4Address(hostname)
+        return True
+    except ValueError:
+        pass
+    try:
+        ascii_hostname = hostname.encode("idna").decode("ascii")
+    except UnicodeError:
+        return False
+    if ascii_hostname.endswith("."):
+        ascii_hostname = ascii_hostname[:-1]
+    return bool(
+        ascii_hostname
+        and len(ascii_hostname) <= 253
+        and all(_DNS_LABEL_RE.fullmatch(label) for label in ascii_hostname.split("."))
+    )
 
 
 def _validate_service_url(value: str, label: str, schemes: set[str]) -> None:
-    if _has_control_characters(value):
-        raise ValueError(f"{label} 不得包含控制字符")
-    parsed = urlparse(value)
+    if _has_unsafe_url_character(value) or "?" in value or "#" in value:
+        raise ValueError(f"{label} 包含不允许的字符")
     try:
+        parsed = urlparse(value)
+        hostname = parsed.hostname
         port = parsed.port
     except ValueError as exc:
-        raise ValueError(f"{label} 端口无效") from exc
+        raise ValueError(f"{label} 格式无效") from exc
+    authority = parsed.netloc
+    authority_invalid = False
+    if authority.startswith("["):
+        closing = authority.find("]")
+        suffix = authority[closing + 1:] if closing >= 0 else "invalid"
+        authority_invalid = closing < 0 or (suffix and not re.fullmatch(r":[1-9][0-9]*", suffix))
+    else:
+        authority_invalid = authority.count(":") > 1
+        if ":" in authority:
+            raw_host, raw_port = authority.rsplit(":", 1)
+            authority_invalid = authority_invalid or not raw_host or not raw_port.isdigit()
     if (
         parsed.scheme not in schemes
-        or not parsed.hostname
+        or not authority
+        or not hostname
+        or authority_invalid
         or parsed.username is not None
         or parsed.password is not None
         or parsed.query
         or parsed.fragment
         or port == 0
+        or not _valid_service_hostname(hostname)
     ):
         raise ValueError(f"{label} 必须是无认证信息、无查询参数的有效服务地址")
 
@@ -167,11 +222,50 @@ def _environment_values(args: argparse.Namespace, secret_values: dict[str, str])
 
 
 def _quote_env(value: str) -> str:
-    return "'" + value.replace("'", "\\'") + "'"
+    if _has_control_characters(value):
+        raise ValueError("环境变量值不得包含控制字符")
+    escaped = value.replace("\\", "\\\\").replace('"', '\\"').replace("$", "$$")
+    return f'"{escaped}"'
 
 
 def _serialize(values: dict[str, str]) -> bytes:
     return "".join(f"{key}={_quote_env(value)}\n" for key, value in values.items()).encode("utf-8")
+
+
+def _decode_compose_dollars(value: str) -> str:
+    decoded: list[str] = []
+    index = 0
+    while index < len(value):
+        if value[index:index + 2] == "$$":
+            decoded.append("$")
+            index += 2
+        else:
+            decoded.append(value[index])
+            index += 1
+    return "".join(decoded)
+
+
+def _parse_serialized_environment(content: bytes) -> dict[str, str]:
+    try:
+        text = content.decode("utf-8")
+        actual: dict[str, str] = {}
+        for line in text.splitlines():
+            parsed = dotenv_values(stream=StringIO(line), interpolate=False)
+            if len(parsed) != 1:
+                raise ValueError("invalid dotenv assignment")
+            key, value = next(iter(parsed.items()))
+            if value is None or key in actual:
+                raise ValueError("invalid dotenv assignment")
+            actual[key] = _decode_compose_dollars(value)
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise ValueError("环境文件序列化校验失败") from exc
+    return actual
+
+
+def _validate_serialized_environment(content: bytes, expected: dict[str, str]) -> None:
+    actual = _parse_serialized_environment(content)
+    if actual != expected:
+        raise ValueError("环境文件序列化校验失败")
 
 
 def _canonicalize_trusted_system_alias(path: Path) -> Path:
@@ -255,6 +349,12 @@ def _write_atomically(path: Path, content: bytes, force: bool) -> None:
             os.close(parent_fd)
 
 
+def _publish_environment(path: Path, values: dict[str, str], force: bool) -> None:
+    content = _serialize(values)
+    _validate_serialized_environment(content, values)
+    _write_atomically(path, content, force)
+
+
 def main() -> None:
     args = _parse_args()
     try:
@@ -262,7 +362,7 @@ def main() -> None:
         _validate_arguments(args, secret_values)
         values = _environment_values(args, secret_values)
         validate_production_environment(values)
-        _write_atomically(Path(args.output), _serialize(values), args.force)
+        _publish_environment(Path(args.output), values, args.force)
     except (OSError, ValueError, RuntimeError) as exc:
         print(f"生成失败：{exc}", file=sys.stderr)
         raise SystemExit(1) from exc
