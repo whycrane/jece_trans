@@ -16,6 +16,7 @@ from core.glossary import build_glossary_prompt, load_glossary
 from core.llm_client import llm
 from core.text_protection import placeholder_sequence, protect, restore
 from core.translation_quality import validate_translation
+from core.translation_scope import translation_units
 from core.document_quality import is_real_chinese, requires_chinese
 from core.engineering_context import detect_domain, plan_terms
 
@@ -120,48 +121,6 @@ def version_signature(ir: DocumentIR, cfg: dict | None = None, glossary: dict | 
         glossary_fingerprint(glossary), PROMPT_VERSION,
     ])
     return hashlib.sha256(payload.encode()).hexdigest()
-
-
-def translation_units(ir: DocumentIR) -> tuple[dict[str, str], dict[str, tuple]]:
-    texts, slots = {}, {}
-    for block in ir.blocks:
-        if block.type in {"title", "paragraph", "equation"} and block.source_content.strip():
-            texts[block.id] = block.source_content
-            slots[block.id] = (block, "text")
-        elif block.type == "list":
-            for idx, value in enumerate(block.structured_content.get("items") or []):
-                key = f"{block.id}:list:{idx}"
-                texts[key], slots[key] = str(value), (block, "list", idx)
-        elif block.type == "table":
-            rows = block.structured_content.get("rows") or []
-            for ri, row in enumerate(rows):
-                for ci, value in enumerate(row):
-                    if str(value).strip():
-                        key = f"{block.id}:cell:{ri}:{ci}"
-                        texts[key], slots[key] = str(value), (block, "cell", ri, ci)
-            for idx, value in enumerate(block.structured_content.get("caption") or []):
-                if str(value).strip():
-                    key = f"{block.id}:caption:{idx}"
-                    texts[key], slots[key] = str(value), (block, "caption", idx)
-        elif block.type in {"figure", "chart", "drawing"}:
-            for idx, value in enumerate(block.structured_content.get("caption") or []):
-                if str(value).strip():
-                    key = f"{block.id}:caption:{idx}"
-                    texts[key], slots[key] = str(value), (block, "caption", idx)
-            for idx, value in enumerate(block.structured_content.get("footnote") or []):
-                if str(value).strip():
-                    key = f"{block.id}:footnote:{idx}"
-                    texts[key], slots[key] = str(value), (block, "footnote", idx)
-            for idx, label in enumerate(block.structured_content.get("labels") or []):
-                value = label.get("text") if isinstance(label, dict) else str(label)
-                if value:
-                    key = f"{block.id}:label:{idx}"
-                    texts[key], slots[key] = value, (block, "label", idx)
-            analysis = str(block.structured_content.get("analysis") or "")
-            if analysis:
-                key = f"{block.id}:analysis"
-                texts[key], slots[key] = analysis, (block, "analysis")
-    return texts, slots
 
 
 async def translate_ir(ir: DocumentIR, progress=None, cancelled=lambda: False,
@@ -360,7 +319,11 @@ async def _task_translation_context(
 
 
 def _unit_contexts(ir: DocumentIR, slots: dict[str, tuple]) -> dict[str, str]:
-    ordered = sorted(ir.blocks, key=lambda b: (b.page, b.order))
+    allowed_pages = {slot[0].page for slot in slots.values()}
+    ordered = sorted(
+        (block for block in ir.blocks if block.page in allowed_pages),
+        key=lambda b: (b.page, b.order),
+    )
     position = {id(block): idx for idx, block in enumerate(ordered)}
     sections: dict[int, str] = {}
     current = ""

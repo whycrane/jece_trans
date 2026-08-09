@@ -273,6 +273,7 @@ async def run_capability(
         profile = get_profile(role, normalized)
         error = _safe_capability_error(err)
         safe_exception = RuntimeError(error)
+        logger.disabled = False
         logger.error(
             "管理员服务能力测试失败 service=%s capability=%s model=%s base_url=%s latency_ms=%s",
             service,

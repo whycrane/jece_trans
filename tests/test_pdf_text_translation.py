@@ -146,9 +146,14 @@ def test_figure_caption_and_footnote_translate_but_unparsed_page_skips_calls(mon
 
     assert translated.blocks[0].structured_content["translated_caption"] == ["图 标题"]
     assert translated.blocks[0].structured_content["translated_footnote"] == ["图 脚注"]
-    assert translated.blocks[1].structured_content["translated_caption"] == ["Page one failed"]
+    assert translated.blocks[1].structured_content["caption"] == ["Page one failed"]
+    assert "translated_caption" not in translated.blocks[1].structured_content
+    assert all(
+        "Page one failed" not in text and "Page one failed" not in prompt
+        for text, prompt, _kwargs in fake.calls
+    )
     assert len(fake.calls) == 2
-    assert stats["total"] == 3
+    assert stats["total"] == 2
     assert stats["failed"] == 0
 
 
