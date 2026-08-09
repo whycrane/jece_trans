@@ -1,3 +1,57 @@
+from __future__ import annotations
+
+from collections.abc import Iterable
+from typing import Any
+
+MAX_SAFE_ERROR_CHARS = 160
+_SENSITIVE_MARKERS = (
+    "authorization",
+    "api_key",
+    "api-key",
+    "bearer ",
+    "password",
+    "secret",
+    "token",
+)
+
+
+def _printable_text(value: Any) -> str:
+    raw = value if isinstance(value, str) else str(value)
+    without_controls = "".join(
+        character for character in raw if character.isprintable()
+    )
+    return " ".join(without_controls.split())
+
+
+def sanitize_error_detail(
+    value: Any,
+    *,
+    sensitive_values: Iterable[str] = (),
+    fallback: str = "unknown",
+    max_chars: int = MAX_SAFE_ERROR_CHARS,
+) -> str:
+    """Return one bounded detail safe for logs, errors, and persistence."""
+    normalized = _printable_text(value) or fallback
+    lowered = normalized.casefold()
+    normalized_sensitive_values = tuple(
+        _printable_text(sensitive)
+        for sensitive in sensitive_values
+        if isinstance(sensitive, str) and sensitive
+    )
+    if any(marker in lowered for marker in _SENSITIVE_MARKERS) or any(
+        sensitive in normalized
+        or (
+            len(sensitive) >= 8
+            and sensitive.casefold() in lowered
+        )
+        for sensitive in normalized_sensitive_values
+    ):
+        return "[已隐藏]"
+    if len(normalized) <= max_chars:
+        return normalized
+    return normalized[: max_chars - 3] + "..."
+
+
 class PDFTransError(Exception):
     """Base exception for expected application failures."""
 

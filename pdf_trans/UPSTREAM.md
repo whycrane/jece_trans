@@ -11,9 +11,11 @@ Included from the upstream snapshot: the root `src/pdf_trans` core package files
 Excluded from this import: the upstream Web application, database, routes, templates, task queue, CLI, and task diagnostics.
 
 Allowed local changes are security hooks required by this host project. This
-host snapshot adds bounded, metadata-first ZIP extraction; same-origin MinerU
-task URL validation; redirect and environment-proxy rejection; sanitized HTTP
-errors; and cooperative progress/cancellation hooks. Copied MinerU client test
+host snapshot adds bounded, metadata-first, transactional ZIP extraction;
+same-origin MinerU task URL validation; redirect and environment-proxy
+rejection; a shared control-stripping, secret-redacting error sanitizer used by
+transport, translation, archive, and persisted failure paths; and cooperative
+progress/cancellation hooks. Copied MinerU client test
 fixtures use callback URLs on their configured mock origin so they exercise the
 hardened same-origin contract rather than the upstream cross-origin assumption.
 

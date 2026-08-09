@@ -7,7 +7,11 @@ from typing import Any
 
 import httpx
 
-from pdf_trans.errors import TranslationClientError, TranslationConfigError
+from pdf_trans.errors import (
+    TranslationClientError,
+    TranslationConfigError,
+    sanitize_error_detail,
+)
 
 TRANSLATION_SYSTEM_PROMPT = """你是一名化工工程学术论文翻译助手。请将英文化工学术论文准确翻译为简体中文。
 
@@ -246,7 +250,11 @@ class OpenAICompatibleTranslator:
             response.raise_for_status()
             content = response.json()["choices"][0]["message"]["content"]
         except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError) as exc:
-            raise TranslationClientError(f"翻译请求失败：{exc}") from exc
+            detail = sanitize_error_detail(
+                exc,
+                sensitive_values=(text, self._api_key),
+            )
+            raise TranslationClientError(f"翻译请求失败：{detail}") from exc
         if not isinstance(content, str) or not content.strip():
             raise TranslationClientError("翻译响应缺少非空译文")
         return content

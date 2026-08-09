@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Literal, Protocol
 
-from pdf_trans.errors import TranslationContentError
+from pdf_trans.errors import TranslationContentError, sanitize_error_detail
 from pdf_trans.formula_protection import (
     FormulaProtectionContext,
     FormulaProtectionError,
@@ -40,6 +40,7 @@ from pdf_trans.table_translation import (
 from pdf_trans.translation_client import DEFAULT_TRANSLATION_CONCURRENCY
 
 LOGGER = logging.getLogger(__name__)
+TRANSLATION_UNIT_PROGRESS_STAGE = "翻译正文、表格和附属文本：单元进度"
 FORMULA_SPLIT_MAX_CHARS = 600
 FORMULA_SPLIT_MAX_FORMULAS = 4
 _SENTENCE_CLOSING_CHARS = frozenset(")]}\"'»”’")
@@ -434,21 +435,25 @@ def _log_formula_validation_failure(
     error: FormulaPlaceholderError,
     phase: str,
 ) -> None:
+    safe_page_idx = (
+        sanitize_error_detail(page_idx)
+        if type(page_idx) is int
+        else "[已隐藏]"
+    )
     LOGGER.warning(
-        "%s公式占位符校验失败：page_idx=%r，object_index=%d，"
-        "处理阶段=%s，期望占位符=%s，实际占位符=%s，缺失=%s，"
-        "重复=%s，未知=%s，篡改=%s，错误=%s",
+        "%s公式占位符校验失败：page_idx=%s，object_index=%d，"
+        "处理阶段=%s，期望占位符=%d，实际占位符=%d，缺失=%d，重复=%d，"
+        "未知=%d，篡改=%d",
         log_label,
-        page_idx,
+        safe_page_idx,
         index,
         phase,
-        error.expected_placeholders,
-        error.actual_placeholders,
-        error.missing_placeholders,
-        error.duplicate_placeholders,
-        error.unknown_placeholders,
-        error.tampered_placeholders,
-        error,
+        len(error.expected_placeholders),
+        len(error.actual_placeholders),
+        len(error.missing_placeholders),
+        len(error.duplicate_placeholders),
+        len(error.unknown_placeholders),
+        len(error.tampered_placeholders),
     )
 
 
@@ -545,11 +550,15 @@ def _translate_formula_split(
             model_call_count += 1
             translated_segments.append(segment.source_text)
             fallback_segments.append(segment_number)
+            detail = sanitize_error_detail(
+                exc,
+                sensitive_values=(segment.source_text, model_body),
+            )
             LOGGER.warning(
                 "%s片段 %d 最终回退英文：%s",
                 log_label,
                 segment_number,
-                exc,
+                detail,
             )
 
     elapsed = time.perf_counter() - started
@@ -744,6 +753,8 @@ def _restore_auxiliary_state(
                         f"断点文件第 {index} 个对象的附属文本第 "
                         f"{item_index} 项状态与译文不一致"
                     )
+                if status == "failed":
+                    entry["translation_error"] = sanitize_error_detail(error)
         item[translated_field] = translated_values
         state[source_field] = entries
 
@@ -826,7 +837,13 @@ def _restore_table_metadata(
     item["table_translation_partial"] = partial
     item["table_translation_success_cell_count"] = success_count
     item["table_translation_fallback_cell_count"] = fallback_count
-    item["table_translation_fallbacks"] = copy.deepcopy(fallbacks)
+    item["table_translation_fallbacks"] = [
+        {
+            "cell_id": sanitize_error_detail(value["cell_id"]),
+            "error": sanitize_error_detail(value["error"]),
+        }
+        for value in fallbacks
+    ]
 
 
 def _restore_table_state(
@@ -877,7 +894,7 @@ def _restore_table_state(
                 raise TranslationContentError(
                     f"断点文件第 {index} 个 failed 表格状态字段无效"
                 )
-            item["translation_error"] = error
+            item["translation_error"] = sanitize_error_detail(error)
         else:
             item.pop("translation_error", None)
         return
@@ -942,7 +959,9 @@ def _prepare_resumed_items(
                 )
             item["translated_text"] = None
             item["translation_status"] = "failed"
-            item["translation_error"] = old["translation_error"]
+            item["translation_error"] = sanitize_error_detail(
+                old["translation_error"]
+            )
         else:
             raise TranslationContentError(
                 f"断点文件第 {index} 个 text 对象的 translation_status 无效"
@@ -977,7 +996,8 @@ def _translate_one(
         protected = formula_context.protect(text)
     except FormulaProtectionError as exc:
         elapsed = time.perf_counter() - started
-        error = f"公式保护准备失败：{exc}"
+        detail = sanitize_error_detail(exc, sensitive_values=(text,))
+        error = f"公式保护准备失败：{detail}"
         LOGGER.error(
             "%s翻译完成：failed，耗时 %.2f 秒，错误：%s",
             log_label,
@@ -1024,22 +1044,27 @@ def _translate_one(
                 phase=("full_retry" if attempt > 1 else "normal"),
             )
             if attempt < total_attempts:
+                detail = sanitize_error_detail(exc)
                 LOGGER.warning(
                     "%s第 %d 次调用失败：%s，将重试",
                     log_label,
                     attempt,
-                    exc,
+                    detail,
                 )
                 continue
             break
         except Exception as exc:
             last_error = exc
             if attempt < total_attempts:
+                detail = sanitize_error_detail(
+                    exc,
+                    sensitive_values=(text, protected.model_text),
+                )
                 LOGGER.warning(
                     "%s第 %d 次调用失败：%s，将重试",
                     log_label,
                     attempt,
-                    exc,
+                    detail,
                 )
                 continue
             break
@@ -1076,10 +1101,9 @@ def _translate_one(
         )
 
     elapsed = time.perf_counter() - started
-    error = str(last_error) or (
-        last_error.__class__.__name__
-        if last_error is not None
-        else "翻译未产生结果"
+    error = sanitize_error_detail(
+        last_error if last_error is not None else "翻译未产生结果",
+        sensitive_values=(text, protected.model_text),
     )
     LOGGER.error(
         "%s翻译完成：failed，耗时 %.2f 秒，错误：%s",
@@ -1137,9 +1161,13 @@ def _failed_table_outcome(
     error: Exception,
     model_call_count: int,
     started: float,
+    sensitive_values: tuple[str, ...] = (),
 ) -> TableTranslationOutcome:
     elapsed = time.perf_counter() - started
-    message = str(error) or error.__class__.__name__
+    message = sanitize_error_detail(
+        error,
+        sensitive_values=sensitive_values,
+    )
     LOGGER.error(
         "第 %d 张表翻译完成：failed，耗时 %.2f 秒，错误：%s",
         table_number,
@@ -1194,6 +1222,7 @@ def _translate_table_one(
             error=exc,
             model_call_count=0,
             started=started,
+            sensitive_values=(table_body,) if isinstance(table_body, str) else (),
         )
 
     pending = {
@@ -1234,10 +1263,11 @@ def _translate_table_one(
                 len(batches),
                 len(batch.items),
             )
+            request_text = batch.build_request()
             try:
                 _check_cancelled(cancelled)
                 response = translator.translate(
-                    batch.build_request(),
+                    request_text,
                     response_format=batch.build_response_format(),
                 )
                 _check_cancelled(cancelled)
@@ -1247,7 +1277,13 @@ def _translate_table_one(
                     )
                 parsed = batch.parse_response(response)
             except Exception as exc:
-                message = str(exc) or exc.__class__.__name__
+                message = sanitize_error_detail(
+                    exc,
+                    sensitive_values=(
+                        request_text,
+                        table_body if isinstance(table_body, str) else "",
+                    ),
+                )
                 for item in batch.items:
                     failed_this_round[item.work_id] = item
                     last_errors[item.work_id] = message
@@ -1263,12 +1299,16 @@ def _translate_table_one(
                 continue
 
             for warning in parsed.warnings:
+                safe_warning = sanitize_error_detail(
+                    warning,
+                    sensitive_values=(request_text,),
+                )
                 LOGGER.warning(
                     "第 %d 张表第 %d 轮第 %d 批响应警告：%s",
                     table_number,
                     round_index + 1,
                     batch_number,
-                    warning[:200],
+                    safe_warning,
                 )
             batch_items = {
                 item.work_id: item for item in batch.items
@@ -1283,14 +1323,20 @@ def _translate_table_one(
                     )
                 except CellProtectionError as exc:
                     failed_this_round[work_id] = item
-                    last_errors[work_id] = str(exc)
+                    last_errors[work_id] = sanitize_error_detail(
+                        exc,
+                        sensitive_values=(translated_text,),
+                    )
                 else:
                     validated[work_id] = translated_text
                     last_errors.pop(work_id, None)
                     accepted_count += 1
             for work_id, error in parsed.errors.items():
                 failed_this_round[work_id] = batch_items[work_id]
-                last_errors[work_id] = error
+                last_errors[work_id] = sanitize_error_detail(
+                    error,
+                    sensitive_values=(request_text,),
+                )
             LOGGER.info(
                 "第 %d 张表第 %d 轮第 %d 批完成：验收 %d，失败 %d",
                 table_number,
@@ -1312,15 +1358,17 @@ def _translate_table_one(
             error=exc,
             model_call_count=model_call_count,
             started=started,
+            sensitive_values=(table_body,) if isinstance(table_body, str) else (),
         )
 
     elapsed = time.perf_counter() - started
     for fallback in rebuild.fallbacks:
+        safe_fallback_error = sanitize_error_detail(fallback.error)
         LOGGER.warning(
             "第 %d 张表单元格 %s 回退 MinerU 原文：%s",
             table_number,
             fallback.cell_id,
-            fallback.error[:200],
+            safe_fallback_error,
         )
     LOGGER.info(
         "第 %d 张表翻译完成：success，耗时 %.2f 秒，成功 %d 个单元格，"
@@ -1342,7 +1390,18 @@ def _translate_table_one(
         partial=rebuild.fallback_cell_count > 0,
         success_cell_count=rebuild.success_cell_count,
         fallback_cell_count=rebuild.fallback_cell_count,
-        fallbacks=rebuild.fallbacks,
+        fallbacks=tuple(
+            CellFallback(
+                sanitize_error_detail(fallback.cell_id),
+                sanitize_error_detail(
+                    fallback.error,
+                    sensitive_values=(
+                        table_body if isinstance(table_body, str) else "",
+                    ),
+                ),
+            )
+            for fallback in rebuild.fallbacks
+        ),
     )
 
 
@@ -1357,7 +1416,7 @@ def _apply_outcome(
         return
     item["translated_text"] = None
     item["translation_status"] = "failed"
-    item["translation_error"] = outcome.error
+    item["translation_error"] = sanitize_error_detail(outcome.error)
 
 
 def _apply_table_outcome(
@@ -1377,8 +1436,8 @@ def _apply_table_outcome(
         ] = outcome.fallback_cell_count
         item["table_translation_fallbacks"] = [
             {
-                "cell_id": fallback.cell_id,
-                "error": fallback.error,
+                "cell_id": sanitize_error_detail(fallback.cell_id),
+                "error": sanitize_error_detail(fallback.error),
             }
             for fallback in outcome.fallbacks
         ]
@@ -1387,12 +1446,12 @@ def _apply_table_outcome(
         item.pop("translated_table_body", None)
         _clear_table_metadata(item)
         item["translation_status"] = "skipped"
-        item["translation_error"] = outcome.error
+        item["translation_error"] = sanitize_error_detail(outcome.error)
         return
     item.pop("translated_table_body", None)
     _clear_table_metadata(item)
     item["translation_status"] = "failed"
-    item["translation_error"] = outcome.error
+    item["translation_error"] = sanitize_error_detail(outcome.error)
 
 
 def _apply_auxiliary_outcome(
@@ -1416,7 +1475,7 @@ def _apply_auxiliary_outcome(
     translated_values[outcome.item_index] = None
     entries[outcome.item_index] = {
         "translation_status": "failed",
-        "translation_error": outcome.error,
+        "translation_error": sanitize_error_detail(outcome.error),
     }
 
 
@@ -1554,7 +1613,7 @@ def translate_content_list_file(
     auxiliary_work = _collect_auxiliary_translation_work(items)
     total_work = len(work) + len(table_work) + len(auxiliary_work)
     if progress is not None:
-        progress("翻译正文、表格和附属文本", 0, total_work)
+        progress(TRANSLATION_UNIT_PROGRESS_STAGE, 0, total_work)
     LOGGER.info(
         "准备并发翻译：待处理 %d 段、%d 张表、%d 条附属文本，并发数 %d",
         len(work),
@@ -1646,7 +1705,7 @@ def translate_content_list_file(
                 completed_work += 1
                 if progress is not None:
                     progress(
-                        "翻译正文、表格和附属文本",
+                        TRANSLATION_UNIT_PROGRESS_STAGE,
                         completed_work,
                         total_work,
                     )
@@ -1654,7 +1713,7 @@ def translate_content_list_file(
     except asyncio.CancelledError:
         for future in pending:
             future.cancel()
-        executor.shutdown(wait=False, cancel_futures=True)
+        executor.shutdown(wait=True, cancel_futures=True)
         raise
     except BaseException:
         for future in pending:

@@ -12,7 +12,11 @@ from urllib.parse import SplitResult, urljoin, urlsplit
 
 import httpx
 
-from pdf_trans.errors import MinerUClientError, MinerUConfigError
+from pdf_trans.errors import (
+    MinerUClientError,
+    MinerUConfigError,
+    sanitize_error_detail,
+)
 
 DEFAULT_SVR_URL = "http://127.0.0.1:7100"
 DEFAULT_MINERU_BACKEND = "hybrid-engine"
@@ -23,7 +27,6 @@ SUPPORTED_MINERU_BACKENDS = (
 )
 POLL_INTERVAL_SECONDS = 2.0
 TASK_TIMEOUT_SECONDS = 30 * 60
-MAX_SAFE_SERVER_FIELD_CHARS = 160
 
 BASE_PARSE_FORM = MappingProxyType(
     {
@@ -153,7 +156,13 @@ class MinerUClient:
             port = parts.port
         except ValueError as exc:
             raise MinerUConfigError("MinerU 服务地址端口无效") from exc
-        effective_port = port or (443 if parts.scheme == "https" else 80)
+        if port == 0:
+            raise MinerUConfigError("MinerU 服务地址端口不能为 0")
+        effective_port = (
+            port
+            if port is not None
+            else (443 if parts.scheme == "https" else 80)
+        )
         return parts.scheme, parts.hostname.lower(), effective_port
 
     def _trusted_url(self, value: str) -> str:
@@ -190,35 +199,6 @@ class MinerUClient:
             raise MinerUClientError(
                 f"{label}失败：HTTP {response.status_code}"
             )
-
-    @staticmethod
-    def _safe_server_field(value: Any) -> str | None:
-        if value is None:
-            return None
-        raw = value if isinstance(value, str) else str(value)
-        without_controls = "".join(
-            character for character in raw if character.isprintable()
-        )
-        normalized = " ".join(without_controls.split())
-        if not normalized:
-            return None
-        lowered = normalized.casefold()
-        if any(
-            marker in lowered
-            for marker in (
-                "authorization",
-                "api_key",
-                "api-key",
-                "bearer ",
-                "password",
-                "secret",
-                "token",
-            )
-        ):
-            return "[已隐藏]"
-        if len(normalized) <= MAX_SAFE_SERVER_FIELD_CHARS:
-            return normalized
-        return normalized[: MAX_SAFE_SERVER_FIELD_CHARS - 3] + "..."
 
     def submit(self, pdf_path: Path) -> TaskSubmission:
         self._check_cancelled()
@@ -283,15 +263,16 @@ class MinerUClient:
                     self._status_callback(status)
                 return
             if status == "failed":
-                detail = self._safe_server_field(payload.get("error"))
-                suffix = f"：{detail}" if detail else ""
-                raise MinerUClientError(f"MinerU 任务失败{suffix}")
-            safe_status = self._safe_server_field(status) or "unknown"
+                if self._status_callback is not None:
+                    self._status_callback(status)
+                detail = sanitize_error_detail(payload.get("error"))
+                raise MinerUClientError(f"MinerU 任务失败：{detail}")
+            safe_status = sanitize_error_detail(status)
             raise MinerUClientError(
                 f"MinerU 返回未知任务状态：{safe_status}"
             )
 
-        safe_task_id = self._safe_server_field(submission.task_id) or "unknown"
+        safe_task_id = sanitize_error_detail(submission.task_id)
         raise MinerUClientError(
             f"等待任务超时：{safe_task_id}，超过 "
             f"{self._task_timeout_seconds} 秒"
@@ -313,9 +294,7 @@ class MinerUClient:
         content_type = response.headers.get("content-type", "")
         media_type = content_type.split(";", 1)[0].strip().lower()
         if media_type != "application/zip":
-            safe_content_type = (
-                self._safe_server_field(content_type) or "unknown"
-            )
+            safe_content_type = sanitize_error_detail(content_type)
             raise MinerUClientError(
                 "MinerU 结果不是 ZIP："
                 f"content-type={safe_content_type}"

@@ -1,9 +1,12 @@
 import asyncio
 import inspect
 import json
+import math
 import stat
 import threading
+import time
 from io import BytesIO
+from pathlib import Path
 from types import SimpleNamespace
 from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
@@ -15,11 +18,16 @@ from pdf_trans.client import MinerUClient, TaskSubmission
 from pdf_trans.errors import (
     ArchiveError,
     MinerUClientError,
+    MinerUConfigError,
     TranslationClientError,
 )
-from pdf_trans.translation import translate_content_list_file
+from pdf_trans.formula_protection import FormulaPlaceholderError
+from pdf_trans.translation import (
+    _log_formula_validation_failure,
+    translate_content_list_file,
+)
 from pdf_trans.translation_client import OpenAICompatibleTranslator
-from pdf_trans.workflow import process_pdf
+from pdf_trans.workflow import _run_translation, process_pdf
 
 
 def _zip_bytes(entries, *, compression=None):
@@ -40,6 +48,14 @@ def _submission(*, status_url="/tasks/1", result_url="/tasks/1/result"):
         "status_url": status_url,
         "result_url": result_url,
     }
+
+
+def _corrupt_stored_content(archive_bytes, content):
+    position = archive_bytes.find(content)
+    assert position >= 0
+    corrupted = bytearray(archive_bytes)
+    corrupted[position] ^= 0xFF
+    return bytes(corrupted)
 
 
 def test_archive_rejects_per_member_limit_before_creating_output(tmp_path):
@@ -66,7 +82,7 @@ def test_archive_rejects_per_member_limit_before_creating_output(tmp_path):
         ),
         (
             [("a", b"12"), ("b", b"34")],
-            ArchiveLimits(max_total_bytes=3),
+            ArchiveLimits(max_member_bytes=3, max_total_bytes=3),
             "总大小",
         ),
     ],
@@ -118,6 +134,102 @@ def test_archive_validation_is_all_or_nothing_for_late_unsafe_path(tmp_path):
     assert not (tmp_path / "escape").exists()
 
 
+def test_archive_read_failure_is_transactional_and_leaves_no_residue(tmp_path):
+    output = tmp_path / "output"
+    output.mkdir()
+    (output / "existing.txt").write_bytes(b"original")
+    (output / "unrelated.txt").write_bytes(b"keep")
+    archive = _zip_bytes(
+        [("new.txt", b"new-data"), ("existing.txt", b"replacement-data")]
+    )
+    corrupted = _corrupt_stored_content(archive, b"replacement-data")
+
+    with pytest.raises(ArchiveError):
+        extract_zip(corrupted, output)
+
+    assert sorted(path.name for path in output.iterdir()) == [
+        "existing.txt",
+        "unrelated.txt",
+    ]
+    assert (output / "existing.txt").read_bytes() == b"original"
+    assert (output / "unrelated.txt").read_bytes() == b"keep"
+    assert not list(tmp_path.glob(".pdf-trans-extract-*"))
+
+
+def test_archive_commit_failure_restores_preexisting_targets(
+    tmp_path, monkeypatch
+):
+    from pdf_trans import archive as archive_module
+
+    output = tmp_path / "output"
+    output.mkdir()
+    existing = output / "existing.txt"
+    existing.write_bytes(b"original")
+    archive = _zip_bytes(
+        [("existing.txt", b"replacement"), ("new.txt", b"new")]
+    )
+    real_replace = archive_module.os.replace
+    failed = False
+
+    def fail_new_install(source, target):
+        nonlocal failed
+        if Path(target) == output / "new.txt" and not failed:
+            failed = True
+            raise OSError("disk failure")
+        real_replace(source, target)
+
+    monkeypatch.setattr(archive_module.os, "replace", fail_new_install)
+
+    with pytest.raises(ArchiveError):
+        extract_zip(archive, output)
+
+    assert existing.read_bytes() == b"original"
+    assert not (output / "new.txt").exists()
+    assert not list(tmp_path.glob(".pdf-trans-extract-*"))
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"max_members": True},
+        {"max_members": 1.5},
+        {"max_members": 0},
+        {"max_member_bytes": False},
+        {"max_member_bytes": 1.0},
+        {"max_member_bytes": -1},
+        {"max_total_bytes": True},
+        {"max_total_bytes": 1.0},
+        {"max_total_bytes": 0},
+        {"max_member_bytes": 2, "max_total_bytes": 1},
+        {"max_ratio": True},
+        {"max_ratio": "1"},
+        {"max_ratio": 0},
+        {"max_ratio": -1.0},
+        {"max_ratio": math.nan},
+        {"max_ratio": math.inf},
+        {"max_ratio": -math.inf},
+    ],
+)
+def test_archive_limits_reject_invalid_values(kwargs):
+    with pytest.raises(ValueError):
+        ArchiveLimits(**kwargs)
+
+
+def test_archive_error_sanitizes_corrupt_member_name(tmp_path):
+    unsafe_name = "Bearer secret-token\n" + ("x" * 300)
+    archive = _zip_bytes([(unsafe_name, b"corrupt-me")])
+    corrupted = _corrupt_stored_content(archive, b"corrupt-me")
+
+    with pytest.raises(ArchiveError) as caught:
+        extract_zip(corrupted, tmp_path / "output")
+
+    message = str(caught.value)
+    assert len(message) < 300
+    assert "\n" not in message
+    assert "secret-token" not in message
+    assert "Bearer" not in message
+
+
 @pytest.mark.parametrize(
     ("base_url", "unsafe_url"),
     [
@@ -125,6 +237,7 @@ def test_archive_validation_is_all_or_nothing_for_late_unsafe_path(tmp_path):
         ("https://mineru.example", "http://mineru.example/tasks/1"),
         ("https://mineru.example", "https://user@mineru.example/tasks/1"),
         ("https://mineru.example", "https://mineru.example:444/tasks/1"),
+        ("https://mineru.example", "https://mineru.example:0/tasks/1"),
     ],
 )
 def test_submit_rejects_untrusted_task_urls(tmp_path, base_url, unsafe_url):
@@ -356,8 +469,10 @@ def test_failed_status_does_not_expose_secret_detail(tmp_path):
             json={"status": "failed", "error": "Bearer top-secret-token"},
         )
 
+    statuses = []
     client = MinerUClient(
         svr_url="http://test",
+        status_callback=statuses.append,
         http_client=httpx.Client(transport=httpx.MockTransport(handler)),
     )
 
@@ -365,6 +480,7 @@ def test_failed_status_does_not_expose_secret_detail(tmp_path):
         client.parse_pdf(pdf)
 
     assert "top-secret-token" not in str(caught.value)
+    assert statuses == ["failed"]
 
 
 def test_unknown_status_is_bounded_and_secret_redacted(tmp_path):
@@ -488,7 +604,12 @@ def test_process_pdf_reports_stable_progress_stage_order(tmp_path, monkeypatch):
         [
             (
                 "paper/hybrid_auto/paper_content_list.json",
-                json.dumps([{"type": "text", "text": "source"}]),
+                json.dumps(
+                    [
+                        {"type": "text", "text": f"source-{index}."}
+                        for index in range(9)
+                    ]
+                ),
             )
         ]
     )
@@ -536,7 +657,7 @@ def test_process_pdf_reports_stable_progress_stage_order(tmp_path, monkeypatch):
         "翻译正文、表格和附属文本",
         "渲染 Markdown",
     ]
-    overall_stages = [event for event in stages if event[2] == len(expected)]
+    overall_stages = [event for event in stages if event[0] in expected]
     assert [stage for stage, _, _ in overall_stages] == expected
     assert [(done, total) for _, done, total in overall_stages] == [
         (index, len(expected)) for index in range(1, len(expected) + 1)
@@ -544,9 +665,16 @@ def test_process_pdf_reports_stable_progress_stage_order(tmp_path, monkeypatch):
     translation_progress = [
         (done, total)
         for stage, done, total in stages
-        if stage == "翻译正文、表格和附属文本" and total != len(expected)
+        if stage == "翻译正文、表格和附属文本：单元进度"
     ]
-    assert translation_progress == [(0, 1), (1, 1)]
+    assert translation_progress == [
+        (done, 9) for done in range(10)
+    ]
+    for stage_name in {stage for stage, _, _ in stages}:
+        coordinates = [
+            done for stage, done, _ in stages if stage == stage_name
+        ]
+        assert coordinates == sorted(coordinates)
 
 
 def test_internal_pdf_workflow_hooks_are_optional():
@@ -626,3 +754,208 @@ def test_translation_cancellation_stops_retries_after_running_request(tmp_path):
         )
 
     assert translator.call_count == 1
+
+
+def test_owned_translator_is_not_closed_until_cancelled_work_drains(
+    tmp_path, monkeypatch
+):
+    source = tmp_path / "normalized_content_list.json"
+    source.write_text(
+        json.dumps([{"type": "text", "text": "A"}]),
+        encoding="utf-8",
+    )
+    started = threading.Event()
+    release = threading.Event()
+    cancelled = threading.Event()
+    errors = []
+
+    class BlockingTranslator:
+        max_retries = 0
+        concurrency = 1
+
+        def __init__(self):
+            self.closed = False
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, traceback):
+            self.closed = True
+
+        def translate(self, text, **kwargs):
+            started.set()
+            assert release.wait(timeout=3)
+            return "译文"
+
+    translator = BlockingTranslator()
+    monkeypatch.setattr(
+        "pdf_trans.workflow.OpenAICompatibleTranslator.from_env",
+        lambda: translator,
+    )
+
+    def run_translation():
+        try:
+            _run_translation(
+                source,
+                translator=None,
+                max_retries=None,
+                concurrency=None,
+                cancelled=cancelled.is_set,
+            )
+        except BaseException as exc:
+            errors.append(exc)
+
+    thread = threading.Thread(target=run_translation)
+    thread.start()
+    assert started.wait(timeout=2)
+    cancelled.set()
+    time.sleep(0.2)
+
+    assert thread.is_alive()
+    assert translator.closed is False
+
+    release.set()
+    thread.join(timeout=3)
+
+    assert not thread.is_alive()
+    assert translator.closed is True
+    assert len(errors) == 1
+    assert isinstance(errors[0], asyncio.CancelledError)
+
+
+def test_translation_errors_are_sanitized_before_logs_and_persistence(
+    tmp_path, caplog
+):
+    source = tmp_path / "normalized_content_list.json"
+    output = tmp_path / "translated_content_list.json"
+    source_text = "confidential source with $x$"
+    unsafe_error = (
+        "Bearer secret-token\n" + ("x" * 500) + source_text.upper()
+    )
+    source.write_text(
+        json.dumps([{"type": "text", "text": source_text}]),
+        encoding="utf-8",
+    )
+
+    class FailingTranslator:
+        def translate(self, text, **kwargs):
+            raise RuntimeError(unsafe_error)
+
+    translate_content_list_file(
+        source,
+        output,
+        FailingTranslator(),
+        max_retries=1,
+        concurrency=1,
+    )
+
+    item = json.loads(output.read_text(encoding="utf-8"))[0]
+    persisted_error = item["translation_error"]
+    messages = "\n".join(record.getMessage() for record in caplog.records)
+    assert len(persisted_error) <= 160
+    assert "\n" not in persisted_error
+    assert "secret-token" not in persisted_error
+    assert source_text not in persisted_error
+    assert "secret-token" not in messages
+    assert source_text not in messages
+    assert source_text.upper() not in persisted_error
+    assert source_text.upper() not in messages
+
+
+def test_formula_validation_logs_do_not_expose_formula_or_page_source(
+    monkeypatch,
+):
+    messages = []
+    monkeypatch.setattr(
+        "pdf_trans.translation.LOGGER.warning",
+        lambda message, *args: messages.append(message % args),
+    )
+    source = "confidential formula $x + secret$"
+    error = FormulaPlaceholderError(
+        source,
+        expected_placeholders=(source,),
+        actual_placeholders=(source,),
+        missing_placeholders=(source,),
+        duplicate_placeholders=(source,),
+        unknown_placeholders=(source,),
+        tampered_placeholders=(source,),
+    )
+
+    _log_formula_validation_failure(
+        log_label="第 1 段",
+        index=0,
+        page_idx=source,
+        error=error,
+        phase="normal",
+    )
+
+    log_output = "\n".join(messages)
+    assert source not in log_output
+    assert (
+        "期望占位符=1，实际占位符=1，缺失=1，重复=1，未知=1，篡改=1"
+        in log_output
+    )
+
+
+def test_table_fallback_errors_are_sanitized_before_persistence(tmp_path):
+    source = tmp_path / "normalized_content_list.json"
+    output = tmp_path / "translated_content_list.json"
+    source.write_text(
+        json.dumps(
+            [
+                {
+                    "type": "table",
+                    "table_body": "<table><tr><td>alpha</td></tr></table>",
+                }
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    class FailingTranslator:
+        def translate(self, text, **kwargs):
+            raise RuntimeError(
+                "api_key=secret-value\n" + ("x" * 500) + text
+            )
+
+    translate_content_list_file(
+        source,
+        output,
+        FailingTranslator(),
+        max_retries=0,
+        concurrency=1,
+    )
+
+    item = json.loads(output.read_text(encoding="utf-8"))[0]
+    fallback_errors = [
+        fallback["error"]
+        for fallback in item["table_translation_fallbacks"]
+    ]
+    assert fallback_errors
+    assert all(len(error) <= 160 for error in fallback_errors)
+    assert all("\n" not in error for error in fallback_errors)
+    assert all("secret-value" not in error for error in fallback_errors)
+
+
+def test_translation_transport_error_is_sanitized():
+    unsafe_error = "token=secret-value\n" + ("x" * 500)
+    translator = OpenAICompatibleTranslator(
+        base_url="https://translate.example/v1",
+        api_key="private",
+        model="model",
+        http_client=httpx.Client(
+            transport=httpx.MockTransport(
+                lambda request: (_ for _ in ()).throw(
+                    httpx.ConnectError(unsafe_error, request=request)
+                )
+            )
+        ),
+    )
+
+    with pytest.raises(TranslationClientError) as caught:
+        translator.translate("confidential source")
+
+    message = str(caught.value)
+    assert len(message) < 300
+    assert "\n" not in message
+    assert "secret-value" not in message

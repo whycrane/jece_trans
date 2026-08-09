@@ -3,6 +3,7 @@
   "locally_patchable": [
     "archive.py",
     "client.py",
+    "errors.py",
     "translation.py",
     "translation_client.py",
     "workflow.py"
