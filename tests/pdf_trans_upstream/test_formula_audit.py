@@ -383,12 +383,37 @@ def test_rejected_candidate_keeps_detail_but_has_no_replacement(
     assert report.accepted_replacements == {}
 
 
-def test_logs_repair_counts_and_before_after_detail(
+def test_logs_repair_counts_and_safe_detail(
     tmp_path,
     caplog,
     monkeypatch,
 ):
     source = _write_source(tmp_path)
+    items = json.loads(source.read_text(encoding="utf-8"))
+    fraction_formula_id = next(
+        candidate.formula_id
+        for candidate in scan_content_list(items)
+        if candidate.raw_formula == "$\\frac{m 3}{h}$"
+    )
+
+    class SensitiveRejectingValidator(FakeValidator):
+        def validate_batch(self, formulas):
+            results = super().validate_batch(formulas)
+            return tuple(
+                ValidationResult(
+                    result.formula_id,
+                    result.syntax_status,
+                    (
+                        "Bearer secret-token\r\napi_key=private-key "
+                        "validator detail"
+                        if result.formula_id == fraction_formula_id
+                        and result.validation_error is not None
+                        else result.validation_error
+                    ),
+                )
+                for result in results
+            )
+
     package_logger = logging.getLogger("pdf_trans")
     monkeypatch.setattr(package_logger, "handlers", [])
     monkeypatch.setattr(package_logger, "propagate", True)
@@ -398,22 +423,29 @@ def test_logs_repair_counts_and_before_after_detail(
     audit_content_list_file(
         source,
         tmp_path / "formula_audit.json",
-        validator=FakeValidator(),
+        validator=SensitiveRejectingValidator(
+            reject_normalized_ids=(fraction_formula_id,)
+        ),
     )
 
     text = "\n".join(caplog.messages)
     assert "总公式 8，语法失败 2，可疑公式 6" in text
-    assert "公式修复统计：扫描 8，命中 1，accepted 1，rejected 0" in text
+    assert "公式修复统计：扫描 8，命中 1，accepted 0，rejected 1" in text
     assert "公式语法失败 page_idx：[2, 5]" in text
     assert "可疑公式 page_idx：[2, 5, 7]" in text
     assert "formula_id=" in text
     assert "page_idx=7" in text
+    assert "status=rejected" in text
     assert "rules=['cubic_metre_per_hour']" in text
-    assert "raw=$\\frac{m 3}{h}$" in text
-    assert (
-        "normalized=$\\frac{\\mathrm{m}^{3}}{\\mathrm{h}}$"
-        in text
-    )
+    assert "raw=" not in text
+    assert "normalized=" not in text
+    assert "$\\frac{m 3}{h}$" not in text
+    assert "$\\frac{\\mathrm{m}^{3}}{\\mathrm{h}}$" not in text
+    assert "Bearer secret-token" not in text
+    assert "api_key=private-key" not in text
+    assert "validator detail" not in text
+    assert "\r" not in text
+    assert "\napi_key" not in text
 
 
 def test_reads_and_validates_existing_report(tmp_path):

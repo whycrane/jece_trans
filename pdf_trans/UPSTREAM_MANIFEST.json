@@ -4,6 +4,7 @@
     "archive.py",
     "client.py",
     "errors.py",
+    "formula_audit.py",
     "translation.py",
     "translation_client.py",
     "workflow.py"

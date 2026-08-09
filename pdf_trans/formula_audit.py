@@ -8,7 +8,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Literal
 
-from pdf_trans.errors import FormulaAuditError
+from pdf_trans.errors import FormulaAuditError, sanitize_error_detail
 from pdf_trans.formula_rules import (
     DeterministicFormulaNormalizer,
     FormulaNormalizer,
@@ -34,6 +34,19 @@ LOGGER = logging.getLogger(__name__)
 SCHEMA_VERSION = 2
 _FORMULA_ID_RE = re.compile(r"formula_[0-9a-f]{24}")
 _CONTENT_HASH_RE = re.compile(r"[0-9a-f]{64}")
+_SAFE_NORMALIZATION_STATUSES = frozenset(
+    {"not_applicable", "accepted", "rejected"}
+)
+_SAFE_NORMALIZATION_RULES = frozenset(
+    {
+        "mineru_complement_subscript_c",
+        "mineru_degree_complement_c",
+        "alkene_carbon_count_equality_pair",
+        "fixed_process_control_field",
+        "numbered_instrument_tag",
+        "cubic_metre_per_hour",
+    }
+)
 _REPORT_KEYS = {
     "schema_version",
     "validator",
@@ -484,16 +497,53 @@ def log_formula_audit_summary(
             == "not_applicable"
         ):
             continue
+        formula_id = record.get("formula_id")
+        safe_formula_id = (
+            sanitize_error_detail(formula_id)
+            if isinstance(formula_id, str)
+            and _FORMULA_ID_RE.fullmatch(formula_id)
+            else "[已隐藏]"
+        )
+        page_idx = record.get("page_idx")
+        safe_page_idx = (
+            page_idx if type(page_idx) is int else "[已隐藏]"
+        )
+        status = record.get("normalization_status")
+        safe_status = (
+            status
+            if isinstance(status, str)
+            and status in _SAFE_NORMALIZATION_STATUSES
+            else "[已隐藏]"
+        )
+        raw_rules = record.get("normalization_rules")
+        known_rules = (
+            [
+                rule
+                for rule in raw_rules
+                if isinstance(rule, str)
+                and rule in _SAFE_NORMALIZATION_RULES
+            ]
+            if isinstance(raw_rules, list)
+            else []
+        )
+        unknown_rule_count = (
+            len(raw_rules) - len(known_rules)
+            if isinstance(raw_rules, list)
+            else 0
+        )
+        validation_error_present = any(
+            record.get(field) is not None
+            for field in ("raw_validation_error", "validation_error")
+        )
         logger.info(
             "公式修复明细：formula_id=%s page_idx=%s status=%s "
-            "rules=%s raw=%s normalized=%s validation_error=%s",
-            record.get("formula_id"),
-            record.get("page_idx"),
-            record.get("normalization_status"),
-            record.get("normalization_rules"),
-            record.get("raw_formula"),
-            record.get("normalized_formula"),
-            record.get("validation_error"),
+            "rules=%s unknown_rule_count=%d validation_error_present=%s",
+            safe_formula_id,
+            safe_page_idx,
+            safe_status,
+            known_rules,
+            unknown_rule_count,
+            validation_error_present,
         )
 
 

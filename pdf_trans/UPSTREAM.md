@@ -18,6 +18,8 @@ transport, translation, archive, and persisted failure paths; and cooperative
 progress/cancellation hooks. Copied MinerU client test
 fixtures use callback URLs on their configured mock origin so they exercise the
 hardened same-origin contract rather than the upstream cross-origin assumption.
+Formula-audit logs retain only stable repair metadata and an error-presence
+flag; raw and normalized formulas plus validator error details are redacted.
 
 The vendored KaTeX files retain their upstream MIT license in `web/static/vendor/katex/LICENSE.txt`.
 
