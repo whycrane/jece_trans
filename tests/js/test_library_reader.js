@@ -60,3 +60,8 @@ test("malicious comparison text remains text and failed content is not presented
   assert.equal(html.includes("<img onerror"), false);
   assert.match(html, /翻译失败，未提供译文/);
 });
+
+test("legacy equations retain the supplied formula formatter", () => {
+  const renderer = require("../../web/static/library_reader.js").createRenderer({format: value => `<formula>${value}</formula>`});
+  assert.match(renderer.renderBlock({type:"equation",page:0,source_content:"x",translation:"y",structured_content:{}}), /<formula>y<\/formula>/);
+});

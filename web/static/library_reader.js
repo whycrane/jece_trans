@@ -78,6 +78,7 @@
         if(block.type==="table"){
           const sourceRows=data.source_rows||[],translatedRows=failed?[]:(data.translated_rows||[]);
           const table=document.createElement("table");for(let row=0;row<Math.max(sourceRows.length,translatedRows.length);row+=1){const tr=document.createElement("tr"),cells=Math.max((sourceRows[row]||[]).length,(translatedRows[row]||[]).length);for(let cell=0;cell<cells;cell+=1){const td=document.createElement("td");pair(td,translatedRows[row]?.[cell],sourceRows[row]?.[cell],failed);tr.append(td);}table.append(tr);}item.append(table);
+          if(failed&&!sourceRows.length)pair(item,"",block.source_content,true);
         }else if(["image","figure","chart"].includes(block.type)){
           if(typeof block.asset_ref==="string"&&block.asset_ref.startsWith(assetPrefix)&&!block.asset_ref.split("/").includes("..")){const image=document.createElement("img");image.src=block.asset_ref;image.alt=String(block.source_content||"原始图片");image.loading="lazy";item.append(image);}pair(item,block.translation,block.source_content,failed);
         }else {pair(item,block.translation,block.source_content,failed);}
@@ -114,8 +115,9 @@
   }
 
   function createRenderer({doc="",version="",format=esc,isRisk=()=>false}={}){
-    // Reader text never takes an HTML rendering path; manifest and legacy content are text only.
-    const fmt=value=>esc(value);
+    // Legacy IR keeps its reviewed formula formatter; manifests are rendered by
+    // renderComparisonDom with textContent and never enter this HTML path.
+    const fmt=value=>format(value);
     const klass=b=>`ir-block ${esc(b.translation_status||"")}${isRisk(b)?" risk":""}${structured(b).unparsed_page?" unparsed-page":""}`;
     const warnings=b=>!structured(b).unparsed_page&&b.warnings?.length?`<small class="ir-warning">需复核：${esc(b.warnings.join("；"))}</small>`:"";
     function safeAssetRef(value){

@@ -10,6 +10,7 @@ import math
 import os
 import stat
 import tempfile
+import unicodedata
 from pathlib import Path
 from urllib.parse import quote
 
@@ -398,15 +399,14 @@ async def reader_data(document_id: str, version_id: str, db: Session = Depends(g
     stats = version.stats if isinstance(version.stats, dict) else {}
     if doc.filename.lower().endswith(".pdf") and "comparison_manifest" in stats:
         manifest_name = stats.get("comparison_manifest")
-        # Historical producers may have written an empty placeholder. Any other
-        # present value is a manifest contract and must fail closed.
-        if manifest_name not in (None, ""):
-            manifest_name = _manifest_artifact_name(manifest_name)
-            if not manifest_name:
-                raise _reader_not_found()
-            root = _trusted_version_root(version.translated_ir_path)
-            manifest_path = trusted_version_artifact(root, manifest_name)
-            return JSONResponse(public_comparison_manifest(manifest_path, doc.id, version.id))
+        # Only a missing field is historical legacy. Present fields are a
+        # manifest contract and must never silently fall through to IR.
+        manifest_name = _manifest_artifact_name(manifest_name)
+        if not manifest_name:
+            raise _reader_not_found()
+        root = _trusted_version_root(version.translated_ir_path)
+        manifest_path = trusted_version_artifact(root, manifest_name)
+        return JSONResponse(public_comparison_manifest(manifest_path, doc.id, version.id))
     payload = _public_reader_payload(DocumentIR.load(Path(version.translated_ir_path)))
     _attach_image_urls(payload, version, doc.id)
     payload = normalize_formula_payload(payload)
@@ -439,7 +439,9 @@ def _reader_not_found() -> HTTPException:
 def _safe_relative_path(value: object) -> str:
     if not isinstance(value, str) or not value or value != value.strip() or "\\" in value:
         return ""
-    if any(ord(character) < 32 or ord(character) == 127 for character in value):
+    if any(unicodedata.category(character).startswith("C") for character in value):
+        return ""
+    if any(part in {"", ".", ".."} for part in value.split("/")):
         return ""
     path = Path(value)
     if path.is_absolute() or not path.parts or any(part in {"", ".", ".."} for part in path.parts):

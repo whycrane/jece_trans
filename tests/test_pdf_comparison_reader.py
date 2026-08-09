@@ -84,11 +84,15 @@ def test_manifest_artifact_name_rejects_unsafe_relative_paths(tmp_path, name):
 def test_manifest_name_must_be_a_single_relative_file_name():
     assert document_api._manifest_artifact_name("comparison_manifest.json") == "comparison_manifest.json"
     assert document_api._manifest_artifact_name("nested/comparison_manifest.json") == ""
+    assert document_api._manifest_artifact_name("./comparison_manifest.json") == ""
+    assert document_api._manifest_artifact_name("comparison\x85manifest.json") == ""
 
 
 def test_present_but_invalid_manifest_pointer_does_not_fall_back_to_ir(db_session, library_env):
     client, doc, version, _ = _completed_pdf(db_session, library_env)
     version.stats = {"comparison_manifest": "../private.json"}; db_session.commit()
+    assert client.get(f"/api/documents/{doc.id}/read/{version.id}").status_code == 404
+    version.stats = {"comparison_manifest": ""}; db_session.commit()
     assert client.get(f"/api/documents/{doc.id}/read/{version.id}").status_code == 404
 
 
