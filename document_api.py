@@ -405,8 +405,12 @@ async def reader_data(document_id: str, version_id: str, db: Session = Depends(g
         if not manifest_name:
             raise _reader_not_found()
         root = _trusted_version_root(version.translated_ir_path)
-        manifest_fd, _ = open_trusted_version_file(root, manifest_name)
-        return JSONResponse(public_comparison_manifest(manifest_fd, doc.id, version.id))
+        version_fd = open_trusted_version_dir(root)
+        try:
+            manifest_fd, _ = open_trusted_version_file_at(version_fd, manifest_name)
+            return JSONResponse(public_comparison_manifest(manifest_fd, doc.id, version.id))
+        finally:
+            os.close(version_fd)
     payload = _public_reader_payload(DocumentIR.load(Path(version.translated_ir_path)))
     _attach_image_urls(payload, version, doc.id)
     payload = normalize_formula_payload(payload)
@@ -505,13 +509,9 @@ def trusted_version_artifact(root: Path, name: str) -> Path:
         raise _reader_not_found() from None
 
 
-def open_trusted_version_file(root: Path, name: str) -> tuple[int, int]:
-    """Descriptor-relative, no-follow open for a previously allowlisted version file."""
-    relative = _safe_relative_path(name)
-    if not relative:
-        raise _reader_not_found()
+def open_trusted_version_dir(root: Path) -> int:
+    """Open one immutable-in-use version directory capability from a trusted base."""
     directory_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
-    file_flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
     current = None
     try:
         root_path = Path(os.path.abspath(root))
@@ -525,20 +525,44 @@ def open_trusted_version_file(root: Path, name: str) -> tuple[int, int]:
         for part in root_path.relative_to(base).parts:
             following = os.open(part, directory_flags, dir_fd=current)
             os.close(current); current = following
+        return current
+    except (OSError, ValueError):
+        if current is not None:
+            try: os.close(current)
+            except OSError: pass
+        raise _reader_not_found() from None
+
+
+def open_trusted_version_file_at(version_fd: int, name: str) -> tuple[int, int]:
+    """Open a regular descendant from one already-open version capability."""
+    relative = _safe_relative_path(name)
+    if not relative:
+        raise _reader_not_found()
+    directory_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+    file_flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+    current = None
+    try:
+        current = os.dup(version_fd)
         parts = relative.split("/")
         for index, part in enumerate(parts):
-            flags = file_flags if index == len(parts) - 1 else directory_flags
-            following = os.open(part, flags, dir_fd=current)
+            following = os.open(part, file_flags if index == len(parts) - 1 else directory_flags, dir_fd=current)
             os.close(current); current = following
         info = os.fstat(current)
-        if not stat.S_ISREG(info.st_mode):
-            raise ValueError
+        if not stat.S_ISREG(info.st_mode): raise ValueError
         return current, info.st_size
     except (OSError, ValueError):
         if current is not None:
             try: os.close(current)
             except OSError: pass
         raise _reader_not_found() from None
+
+
+def open_trusted_version_file(root: Path, name: str) -> tuple[int, int]:
+    version_fd = open_trusted_version_dir(root)
+    try:
+        return open_trusted_version_file_at(version_fd, name)
+    finally:
+        os.close(version_fd)
 
 
 def _manifest_string(value: object, *, maximum: int = 200_000) -> str:
@@ -1067,6 +1091,7 @@ async def reader_asset(document_id: str, version_id: str, name: str,
     stats = version.stats if isinstance(version.stats, dict) else {}
     try:
         root = _trusted_version_root(version.translated_ir_path)
+        version_fd = open_trusted_version_dir(root)
         relative = _safe_relative_path(name)
         if not relative or relative.split("/")[0] not in {"assets", "images"} or Path(relative).suffix.lower() not in _IMAGE_MEDIA_TYPES:
             raise ValueError
@@ -1074,7 +1099,7 @@ async def reader_asset(document_id: str, version_id: str, name: str,
             manifest_name = _manifest_artifact_name(stats.get("comparison_manifest"))
             if not manifest_name:
                 raise ValueError
-            manifest_fd, _ = open_trusted_version_file(root, manifest_name)
+            manifest_fd, _ = open_trusted_version_file_at(version_fd, manifest_name)
             payload = public_comparison_manifest(manifest_fd, doc.id, version.id)
             expected = f"/api/documents/{quote(doc.id, safe='')}/assets/{quote(version.id, safe='')}/{quote(relative, safe='/')}"
             if expected not in {str(unit.get("asset_ref") or "") for unit in payload["units"]}:
@@ -1083,9 +1108,13 @@ async def reader_asset(document_id: str, version_id: str, name: str,
             ir = _public_reader_payload(DocumentIR.load(Path(version.translated_ir_path)))
             if relative not in {str(block.get("asset_ref") or "") for block in ir["blocks"]}:
                 raise ValueError
-        descriptor, size = open_trusted_version_file(root, relative)
+        descriptor, size = open_trusted_version_file_at(version_fd, relative)
     except (HTTPException, OSError, ValueError):
         raise HTTPException(404, "资源不存在") from None
+    finally:
+        if "version_fd" in locals():
+            try: os.close(version_fd)
+            except OSError: pass
     return _reader_asset_response(descriptor, size, _IMAGE_MEDIA_TYPES[Path(relative).suffix.lower()])
 
 

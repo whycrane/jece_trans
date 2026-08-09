@@ -154,6 +154,18 @@ def test_descriptor_resolver_denies_replaced_intermediate_asset_directory(tmp_pa
         document_api.open_trusted_version_file(root, "assets/page.png")
 
 
+def test_fixed_version_descriptor_reads_original_after_normal_directory_replacement(tmp_path, monkeypatch):
+    data = tmp_path / "data"; root = data / "outputs" / "version"; asset = root / "assets" / "page.png"; asset.parent.mkdir(parents=True); asset.write_bytes(b"original")
+    monkeypatch.setattr(document_api.config, "DATA_DIR", data); monkeypatch.setattr(document_api, "OUTPUT_DIR", data / "outputs")
+    version_fd = document_api.open_trusted_version_dir(root)
+    moved = data / "outputs" / "version-old"; root.rename(moved); (root / "assets").mkdir(parents=True); (root / "assets" / "page.png").write_bytes(b"replacement")
+    descriptor, _ = document_api.open_trusted_version_file_at(version_fd, "assets/page.png")
+    try:
+        assert os.read(descriptor, 32) == b"original"
+    finally:
+        os.close(descriptor); os.close(version_fd)
+
+
 def test_manifest_fd_is_closed_on_invalid_utf8(tmp_path):
     path = tmp_path / "bad.json"; path.write_bytes(b"\xff")
     fd = os.open(path, os.O_RDONLY)
