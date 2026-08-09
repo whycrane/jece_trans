@@ -125,6 +125,10 @@ def test_manifest_rejects_oversize_malformed_nonfinite_and_secret_payloads(tmp_p
     path.write_text(json.dumps(bad), encoding="utf-8")
     with pytest.raises(document_api.HTTPException):
         document_api.public_comparison_manifest(path, "doc", "version")
+    huge = _manifest(); huge["units"][0]["bbox"] = [0, 0, 10 ** 400, 1]
+    path.write_text(json.dumps(huge), encoding="utf-8")
+    with pytest.raises(document_api.HTTPException):
+        document_api.public_comparison_manifest(path, "doc", "version")
     path.write_bytes(b"{" + b" " * (document_api.MAX_COMPARISON_MANIFEST_BYTES + 1))
     with pytest.raises(document_api.HTTPException):
         document_api.public_comparison_manifest(path, "doc", "version")
@@ -146,4 +150,15 @@ def test_manifest_asset_is_version_scoped_and_requires_owner(db_session, library
     url = payload["units"][0]["asset_ref"]
     assert url.endswith("/assets/page.png")
     assert client.get(url).status_code == 200
+    assert _client(db_session, library_env.bob).get(url).status_code == 404
+
+
+def test_legacy_reader_asset_is_allowlisted_and_permission_scoped(db_session, library_env):
+    client, doc, version, root = _completed_pdf(db_session, library_env)
+    from core.document_ir import BlockIR, DocumentIR, PageIR
+    image = root / "assets" / "old.png"; image.parent.mkdir(); image.write_bytes(b"png")
+    DocumentIR("local", "1", "f" * 64, 1, [PageIR(0, 1, 1)], [BlockIR("i", "figure", 0, 0, [0,0,1,1], asset_ref="assets/old.png")]).save(root / "translated_ir.json")
+    url = f"/api/documents/{doc.id}/assets/{version.id}/assets/old.png"
+    assert client.get(url).status_code == 200
+    assert client.get(f"/api/documents/{doc.id}/assets/{version.id}/assets/../old.png").status_code == 404
     assert _client(db_session, library_env.bob).get(url).status_code == 404

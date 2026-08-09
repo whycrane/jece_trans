@@ -405,8 +405,8 @@ async def reader_data(document_id: str, version_id: str, db: Session = Depends(g
         if not manifest_name:
             raise _reader_not_found()
         root = _trusted_version_root(version.translated_ir_path)
-        manifest_path = trusted_version_artifact(root, manifest_name)
-        return JSONResponse(public_comparison_manifest(manifest_path, doc.id, version.id))
+        manifest_fd, _ = open_trusted_version_file(root, manifest_name)
+        return JSONResponse(public_comparison_manifest(manifest_fd, doc.id, version.id))
     payload = _public_reader_payload(DocumentIR.load(Path(version.translated_ir_path)))
     _attach_image_urls(payload, version, doc.id)
     payload = normalize_formula_payload(payload)
@@ -505,6 +505,32 @@ def trusted_version_artifact(root: Path, name: str) -> Path:
         raise _reader_not_found() from None
 
 
+def open_trusted_version_file(root: Path, name: str) -> tuple[int, int]:
+    """Descriptor-relative, no-follow open for a previously allowlisted version file."""
+    relative = _safe_relative_path(name)
+    if not relative:
+        raise _reader_not_found()
+    directory_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+    file_flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+    current = None
+    try:
+        current = os.open(root, directory_flags)
+        parts = relative.split("/")
+        for index, part in enumerate(parts):
+            flags = file_flags if index == len(parts) - 1 else directory_flags
+            following = os.open(part, flags, dir_fd=current)
+            os.close(current); current = following
+        info = os.fstat(current)
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError
+        return current, info.st_size
+    except (OSError, ValueError):
+        if current is not None:
+            try: os.close(current)
+            except OSError: pass
+        raise _reader_not_found() from None
+
+
 def _manifest_string(value: object, *, maximum: int = 200_000) -> str:
     if not isinstance(value, str) or len(value) > maximum:
         raise ValueError
@@ -527,7 +553,11 @@ def _manifest_bbox(value: object) -> list[float]:
         raise ValueError
     result = []
     for number in value:
-        if type(number) not in (int, float) or not math.isfinite(float(number)):
+        try:
+            finite = type(number) in (int, float) and math.isfinite(float(number))
+        except (OverflowError, ValueError):
+            finite = False
+        if not finite:
             raise ValueError
         result.append(float(number))
     return result
@@ -576,12 +606,18 @@ def _manifest_structured(value: object, page_count: int) -> dict:
     return output
 
 
-def public_comparison_manifest(path: Path, document_id: str, version_id: str) -> dict:
+def public_comparison_manifest(path: Path | int, document_id: str, version_id: str) -> dict:
     """Validate and rebuild the narrow public comparison representation."""
     try:
-        if Path(path).stat().st_size > MAX_COMPARISON_MANIFEST_BYTES:
+        if isinstance(path, int):
+            size = os.fstat(path).st_size
+            raw = os.read(path, MAX_COMPARISON_MANIFEST_BYTES + 1).decode("utf-8")
+            os.close(path)
+        else:
+            size = Path(path).stat().st_size
+            raw = Path(path).read_text(encoding="utf-8")
+        if size > MAX_COMPARISON_MANIFEST_BYTES:
             raise ValueError
-        raw = Path(path).read_text(encoding="utf-8")
         data = json.loads(raw, parse_constant=lambda _value: (_ for _ in ()).throw(ValueError()))
         if not isinstance(data, dict) or type(data.get("schema_version")) is not int or data["schema_version"] != 1:
             raise ValueError
@@ -1013,23 +1049,36 @@ async def reader_asset(document_id: str, version_id: str, name: str,
     if not version or version.asset_id != doc.asset_id or version.status != "done" or version.deleted_at is not None or not version.translated_ir_path:
         raise HTTPException(404, "资源不存在")
     stats = version.stats if isinstance(version.stats, dict) else {}
-    manifest_name = _manifest_artifact_name(stats.get("comparison_manifest"))
-    if not manifest_name:
-        raise HTTPException(404, "资源不存在")
     try:
         root = _trusted_version_root(version.translated_ir_path)
-        manifest_path = trusted_version_artifact(root, manifest_name)
-        payload = public_comparison_manifest(manifest_path, doc.id, version.id)
         relative = _safe_relative_path(name)
-        if not relative or Path(relative).suffix.lower() not in _IMAGE_MEDIA_TYPES:
+        if not relative or relative.split("/")[0] not in {"assets", "images"} or Path(relative).suffix.lower() not in _IMAGE_MEDIA_TYPES:
             raise ValueError
-        expected = f"/api/documents/{quote(doc.id, safe='')}/assets/{quote(version.id, safe='')}/{quote(relative, safe='/')}"
-        if expected not in {str(unit.get("asset_ref") or "") for unit in payload["units"]}:
-            raise ValueError
-        path = trusted_version_artifact(root, relative)
+        if "comparison_manifest" in stats:
+            manifest_name = _manifest_artifact_name(stats.get("comparison_manifest"))
+            if not manifest_name:
+                raise ValueError
+            manifest_fd, _ = open_trusted_version_file(root, manifest_name)
+            payload = public_comparison_manifest(manifest_fd, doc.id, version.id)
+            expected = f"/api/documents/{quote(doc.id, safe='')}/assets/{quote(version.id, safe='')}/{quote(relative, safe='/')}"
+            if expected not in {str(unit.get("asset_ref") or "") for unit in payload["units"]}:
+                raise ValueError
+        else:
+            ir = _public_reader_payload(DocumentIR.load(Path(version.translated_ir_path)))
+            if relative not in {str(block.get("asset_ref") or "") for block in ir["blocks"]}:
+                raise ValueError
+        descriptor, size = open_trusted_version_file(root, relative)
     except (HTTPException, OSError, ValueError):
         raise HTTPException(404, "资源不存在") from None
-    return FileResponse(path, media_type=_IMAGE_MEDIA_TYPES[Path(relative).suffix.lower()])
+    return _reader_asset_response(descriptor, size, _IMAGE_MEDIA_TYPES[Path(relative).suffix.lower()])
+
+
+def _reader_asset_response(descriptor: int, size: int, media_type: str) -> StreamingResponse:
+    def body():
+        with os.fdopen(descriptor, "rb") as stream:
+            while chunk := stream.read(1024 * 1024):
+                yield chunk
+    return StreamingResponse(body(), media_type=media_type, headers={"Content-Length": str(size), "X-Content-Type-Options": "nosniff"})
 
 
 @router.get("/api/documents/{document_id}/exports/{version_id}/pdf")
