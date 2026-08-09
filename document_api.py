@@ -18,6 +18,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Redirect
 from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
+import config
 import config_store
 from config import OUTPUT_DIR, PARSE_DIR, settings
 from auth import authenticate, current_admin, current_user, find_directory_user, normalize_username
@@ -394,10 +395,15 @@ async def reader_data(document_id: str, version_id: str, db: Session = Depends(g
     version = db.get(TranslationVersion, version_id)
     if not version or version.asset_id != doc.asset_id or version.status != "done" or version.deleted_at is not None or not version.translated_ir_path:
         raise HTTPException(404, "阅读数据不存在")
+    stats = version.stats if isinstance(version.stats, dict) else {}
+    manifest_name = stats.get("comparison_manifest")
+    if isinstance(manifest_name, str) and _manifest_artifact_name(manifest_name) and doc.filename.lower().endswith(".pdf"):
+        root = _trusted_version_root(version.translated_ir_path)
+        manifest_path = trusted_version_artifact(root, manifest_name)
+        return JSONResponse(public_comparison_manifest(manifest_path, doc.id, version.id))
     payload = _public_reader_payload(DocumentIR.load(Path(version.translated_ir_path)))
     _attach_image_urls(payload, version, doc.id)
     payload = normalize_formula_payload(payload)
-    stats = version.stats if isinstance(version.stats, dict) else {}
     try:
         untranslated = int(stats.get("untranslated") or 0)
     except (TypeError, ValueError, OverflowError):
@@ -409,6 +415,217 @@ async def reader_data(document_id: str, version_id: str, db: Session = Depends(g
         "untranslated": untranslated,
     }
     return JSONResponse(payload)
+
+
+MAX_COMPARISON_MANIFEST_BYTES = 4 * 1024 * 1024
+_MANIFEST_STATUSES = {"success", "failed", "skipped", "pending", "unknown"}
+_MANIFEST_TYPES = {"title", "paragraph", "table", "equation", "image", "figure", "chart", "list", "caption", "footnote"}
+_IMAGE_MEDIA_TYPES = {
+    ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+    ".gif": "image/gif", ".webp": "image/webp",
+}
+
+
+def _reader_not_found() -> HTTPException:
+    return HTTPException(404, "阅读数据不存在")
+
+
+def _safe_relative_path(value: object) -> str:
+    if not isinstance(value, str) or not value or value != value.strip() or "\\" in value:
+        return ""
+    if any(ord(character) < 32 or ord(character) == 127 for character in value):
+        return ""
+    path = Path(value)
+    if path.is_absolute() or not path.parts or any(part in {"", ".", ".."} for part in path.parts):
+        return ""
+    return path.as_posix()
+
+
+def _manifest_artifact_name(value: object) -> str:
+    relative = _safe_relative_path(value)
+    return relative if relative and len(Path(relative).parts) == 1 else ""
+
+
+def _assert_no_symlink_segments(root: Path, target: Path) -> None:
+    current = root
+    try:
+        if root.is_symlink():
+            raise ValueError
+        for part in target.relative_to(root).parts:
+            current = current / part
+            if current.is_symlink():
+                raise ValueError
+    except (OSError, ValueError):
+        raise _reader_not_found() from None
+
+
+def _trusted_version_root(translated_ir_path: str) -> Path:
+    if not translated_ir_path:
+        raise _reader_not_found()
+    candidate = Path(translated_ir_path).parent
+    try:
+        root = candidate.resolve(strict=True)
+        ir = Path(translated_ir_path).resolve(strict=True)
+        if not ir.is_file() or ir.parent != root:
+            raise ValueError
+        allowed = [Path(config.DATA_DIR).resolve(strict=True), Path(PARSE_DIR).resolve(strict=True), Path(OUTPUT_DIR).resolve(strict=True)]
+        base = next((value for value in allowed if root.is_relative_to(value)), None)
+        if base is None:
+            raise ValueError
+        # Check the original path components as well as their resolved targets.
+        _assert_no_symlink_segments(base, candidate.absolute())
+        _assert_no_symlink_segments(root, ir)
+        return root
+    except (OSError, ValueError):
+        raise _reader_not_found() from None
+
+
+def trusted_version_artifact(root: Path, name: str) -> Path:
+    """Return one regular, non-symlink artifact directly below a trusted version root."""
+    relative = _safe_relative_path(name)
+    if not relative:
+        raise _reader_not_found()
+    try:
+        base = Path(root).resolve(strict=True)
+        if base.is_symlink():
+            raise ValueError
+        target = base / relative
+        _assert_no_symlink_segments(base, target)
+        resolved = target.resolve(strict=True)
+        if not resolved.is_relative_to(base) or not resolved.is_file():
+            raise ValueError
+        _assert_no_symlink_segments(base, resolved)
+        return resolved
+    except (OSError, ValueError):
+        raise _reader_not_found() from None
+
+
+def _manifest_string(value: object, *, maximum: int = 200_000) -> str:
+    if not isinstance(value, str) or len(value) > maximum:
+        raise ValueError
+    return value
+
+
+def _manifest_pages(value: object, page_count: int) -> list[int]:
+    if not isinstance(value, list) or not value or len(value) > 128:
+        raise ValueError
+    pages = []
+    for page in value:
+        if type(page) is not int or not 1 <= page <= page_count or page in pages:
+            raise ValueError
+        pages.append(page)
+    return pages
+
+
+def _manifest_bbox(value: object) -> list[float]:
+    if not isinstance(value, list) or len(value) != 4:
+        raise ValueError
+    result = []
+    for number in value:
+        if type(number) not in (int, float) or not math.isfinite(float(number)):
+            raise ValueError
+        result.append(float(number))
+    return result
+
+
+def _manifest_strings(value: object, *, maximum: int = 128, item_maximum: int = 20_000) -> list[str]:
+    if not isinstance(value, list) or len(value) > maximum:
+        raise ValueError
+    return [_manifest_string(item, maximum=item_maximum) for item in value]
+
+
+def _manifest_structured(value: object, page_count: int) -> dict:
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise ValueError
+    output: dict = {}
+    if "level" in value:
+        level = value["level"]
+        if type(level) is not int or not 1 <= level <= 9:
+            raise ValueError
+        output["level"] = level
+    if "source_stable_ids" in value:
+        output["source_stable_ids"] = _manifest_strings(value["source_stable_ids"], item_maximum=256)
+    if "source_page_indices" in value:
+        indices = value["source_page_indices"]
+        if not isinstance(indices, list) or len(indices) > 128 or any(type(item) is not int or not 0 <= item < page_count for item in indices):
+            raise ValueError
+        output["source_page_indices"] = list(indices)
+    if "source_bboxes" in value:
+        bboxes = value["source_bboxes"]
+        if not isinstance(bboxes, list) or len(bboxes) > 128:
+            raise ValueError
+        output["source_bboxes"] = [None if item is None else _manifest_bbox(item) for item in bboxes]
+    for name in ("source_rows", "translated_rows"):
+        if name in value:
+            rows = value[name]
+            if not isinstance(rows, list) or len(rows) > 512:
+                raise ValueError
+            output[name] = [_manifest_strings(row, maximum=512) for row in rows]
+    for name in ("caption", "translated_caption", "footnote", "translated_footnote"):
+        if name in value:
+            output[name] = _manifest_strings(value[name])
+    if value.get("unparsed_page") is True:
+        output["unparsed_page"] = True
+    return output
+
+
+def public_comparison_manifest(path: Path, document_id: str, version_id: str) -> dict:
+    """Validate and rebuild the narrow public comparison representation."""
+    try:
+        if Path(path).stat().st_size > MAX_COMPARISON_MANIFEST_BYTES:
+            raise ValueError
+        raw = Path(path).read_text(encoding="utf-8")
+        data = json.loads(raw, parse_constant=lambda _value: (_ for _ in ()).throw(ValueError()))
+        if not isinstance(data, dict) or data.get("schema_version") != 1:
+            raise ValueError
+        engine = _manifest_string(data.get("engine"), maximum=64)
+        source_kind = _manifest_string(data.get("source_kind"), maximum=16)
+        page_count = data.get("page_count")
+        if source_kind != "pdf" or type(page_count) is not int or not 0 <= page_count <= 100_000:
+            raise ValueError
+        failed_pages = data.get("failed_pages", [])
+        if not isinstance(failed_pages, list) or any(type(item) is not int or not 1 <= item <= page_count for item in failed_pages):
+            raise ValueError
+        raw_units = data.get("units")
+        if not isinstance(raw_units, list) or len(raw_units) > 100_000:
+            raise ValueError
+        units = []
+        for item in raw_units:
+            if not isinstance(item, dict):
+                raise ValueError
+            status = item.get("translation_status")
+            if status not in _MANIFEST_STATUSES:
+                raise ValueError
+            unit_type = item.get("type")
+            if unit_type not in _MANIFEST_TYPES or type(item.get("order")) is not int:
+                raise ValueError
+            warnings = _manifest_strings(item.get("warnings", []), maximum=20, item_maximum=512)
+            source = _manifest_string(item.get("source_content"))
+            translated = _manifest_string(item.get("translated_content", ""))
+            # A failed unit must never masquerade as a successful translation.
+            if status != "success":
+                translated = ""
+            asset = _safe_relative_path(item.get("asset_ref"))
+            unit = {
+                "id": _manifest_string(item.get("id"), maximum=256), "type": unit_type,
+                "order": item["order"], "source_pages": _manifest_pages(item.get("source_pages"), page_count),
+                "bbox": _manifest_bbox(item.get("bbox")), "source_content": source,
+                "translated_content": translated, "translation_status": status, "warnings": warnings,
+                "asset_ref": (
+                    f"/api/documents/{quote(document_id, safe='')}/assets/{quote(version_id, safe='')}/{quote(asset, safe='/')}"
+                    if asset else ""
+                ),
+                "structured_content": _manifest_structured(item.get("structured_content"), page_count),
+            }
+            units.append(unit)
+        return {
+            "schema_version": 1, "engine": engine, "source_kind": "pdf", "page_count": page_count,
+            "failed_pages": list(dict.fromkeys(failed_pages)), "units": units,
+        }
+    except (OSError, UnicodeError, json.JSONDecodeError, TypeError, ValueError):
+        raise _reader_not_found() from None
 
 
 _READER_TRANSLATION_STATUSES = {
@@ -786,14 +1003,24 @@ async def reader_asset(document_id: str, version_id: str, name: str,
     version = db.get(TranslationVersion, version_id)
     if not version or version.asset_id != doc.asset_id or version.status != "done" or version.deleted_at is not None or not version.translated_ir_path:
         raise HTTPException(404, "资源不存在")
-    relative_name = Path(name)
-    if relative_name.is_absolute() or ".." in relative_name.parts or relative_name.parts[:1] not in {("assets",), ("images",)}:
+    stats = version.stats if isinstance(version.stats, dict) else {}
+    manifest_name = _manifest_artifact_name(stats.get("comparison_manifest"))
+    if not manifest_name:
         raise HTTPException(404, "资源不存在")
-    root = Path(version.translated_ir_path).parent.resolve()
-    path = (root / name).resolve()
-    if root not in path.parents or not path.is_file():
-        raise HTTPException(404, "资源不存在")
-    return FileResponse(path)
+    try:
+        root = _trusted_version_root(version.translated_ir_path)
+        manifest_path = trusted_version_artifact(root, manifest_name)
+        payload = public_comparison_manifest(manifest_path, doc.id, version.id)
+        relative = _safe_relative_path(name)
+        if not relative or Path(relative).suffix.lower() not in _IMAGE_MEDIA_TYPES:
+            raise ValueError
+        expected = f"/api/documents/{quote(doc.id, safe='')}/assets/{quote(version.id, safe='')}/{quote(relative, safe='/')}"
+        if expected not in {str(unit.get("asset_ref") or "") for unit in payload["units"]}:
+            raise ValueError
+        path = trusted_version_artifact(root, relative)
+    except (HTTPException, OSError, ValueError):
+        raise HTTPException(404, "资源不存在") from None
+    return FileResponse(path, media_type=_IMAGE_MEDIA_TYPES[Path(relative).suffix.lower()])
 
 
 @router.get("/api/documents/{document_id}/exports/{version_id}/pdf")

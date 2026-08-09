@@ -2,6 +2,57 @@
   const esc=s=>String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
   const structured=b=>(b.structured_content&&typeof b.structured_content==="object")?b.structured_content:{};
 
+  function sourcePageForUnit(unit){
+    const pages=Array.isArray(unit?.source_pages)?unit.source_pages:[];
+    const page=pages.find(value=>Number.isInteger(value)&&value>0);
+    return page||1;
+  }
+
+  /* Pure, escaped fallback used by tests and by no-JS-safe rendering paths. */
+  function renderManifestText(manifest){
+    const units=Array.isArray(manifest?.units)?manifest.units:[];
+    return units.map(unit=>{
+      const failed=unit?.translation_status!=="success";
+      const translation=failed?"翻译失败，未提供译文":String(unit?.translated_content||"");
+      return `<section class="ir-block" data-source-pages="${sourcePageForUnit(unit)}"><p class="zh">${esc(translation)}</p><p class="en">${esc(unit?.source_content||"")}</p></section>`;
+    }).join("");
+  }
+
+  function comparisonAsReaderData(data){
+    const units=Array.isArray(data?.units)?data.units:[];
+    const pageCount=Number.isInteger(data?.page_count)&&data.page_count>=0?data.page_count:0;
+    const failed=new Set(Array.isArray(data?.failed_pages)?data.failed_pages:[]);
+    return {
+      page_count:pageCount,
+      pages:Array.from({length:pageCount},(_, index)=>({
+        index, parse_status:failed.has(index+1)?"failed":"parsed", translation_disposition:"translated", warnings:[],
+      })),
+      blocks:units.map(unit=>({
+        id:String(unit?.id||""), type:String(unit?.type||"paragraph"), page:sourcePageForUnit(unit)-1,
+        source_pages:Array.isArray(unit?.source_pages)?unit.source_pages:[], order:Number(unit?.order)||0,
+        bbox:Array.isArray(unit?.bbox)?unit.bbox:[], source_content:String(unit?.source_content||""),
+        translation:unit?.translation_status==="success"?String(unit?.translated_content||""):"",
+        translation_status:String(unit?.translation_status||"unknown"), warnings:Array.isArray(unit?.warnings)?unit.warnings:[],
+        asset_ref:String(unit?.asset_ref||""), structured_content:structured(unit),
+      })),
+      delivery_summary:{page_summary:{failed:[...failed],partial:[]},untranslated:0},
+    };
+  }
+
+  function createPaneController(source,translation,buttons,isMobile=()=>false){
+    function select(pane){
+      for(const button of buttons||[]){
+        const selected=button.dataset.readerPane===pane;
+        button.setAttribute("aria-selected",String(selected));
+        button.tabIndex=selected?0:-1;
+      }
+      if(!isMobile())return;
+      if(source)source.hidden=pane!=="source";
+      if(translation)translation.hidden=pane!=="translation";
+    }
+    return {select};
+  }
+
   function banner(summary={}){
     const pages=summary.page_summary&&typeof summary.page_summary==="object"?summary.page_summary:{};
     const incomplete=[...(Array.isArray(pages.failed)?pages.failed:[]),...(Array.isArray(pages.partial)?pages.partial:[])];
@@ -22,7 +73,8 @@
   }
 
   function createRenderer({doc="",version="",format=esc,isRisk=()=>false}={}){
-    const fmt=value=>format(value);
+    // Reader text never takes an HTML rendering path; manifest and legacy content are text only.
+    const fmt=value=>esc(value);
     const klass=b=>`ir-block ${esc(b.translation_status||"")}${isRisk(b)?" risk":""}${structured(b).unparsed_page?" unparsed-page":""}`;
     const warnings=b=>!structured(b).unparsed_page&&b.warnings?.length?`<small class="ir-warning">需复核：${esc(b.warnings.join("；"))}</small>`:"";
     function safeAssetRef(value){
@@ -43,10 +95,15 @@
       const asset=safeAssetRef(b.asset_ref);
       return asset?`/api/documents/${encodeURIComponent(doc)}/assets/${encodeURIComponent(version)}/${asset}`:"";
     }
-    const blockAttrs=(b,extraClass="")=>`id="${esc(b.id)}" data-block-id="${esc(b.id)}" data-page="${Number(b.page)||0}" class="${klass(b)}${extraClass?` ${extraClass}`:""}"`;
-    const sourceLink=b=>`<button type="button" class="reader-source-link" aria-label="查看第 ${Number(b.page||0)+1} 页原文">查看原页</button>`;
+    const blockAttrs=(b,extraClass="")=>`id="${esc(b.id)}" data-block-id="${esc(b.id)}" data-page="${Number(b.page)||0}" data-source-pages="${esc((Array.isArray(b.source_pages)&&b.source_pages.length?b.source_pages:[Number(b.page||0)+1]).join(","))}" class="${klass(b)}${extraClass?` ${extraClass}`:""}"`;
+    const sourceLink=b=>`<button type="button" class="reader-source-link" aria-label="查看第 ${sourcePageForUnit(b)} 页原文">查看原页</button>`;
     const blockShell=(b,content,extraClass="")=>`<section ${blockAttrs(b,extraClass)}>${content}${warnings(b)}${sourceLink(b)}</section>`;
-    function textBlock(b,tag="p"){return blockShell(b,`<${tag}><span class="zh">${fmt(b.translation||b.source_content)}</span><span class="en">${fmt(b.source_content)}</span></${tag}>`);}
+    function textBlock(b,tag="p"){
+      const failed=b.translation_status==="failed";
+      const translation=failed?"":b.translation;
+      const failure=failed?'<small class="ir-warning">翻译失败，未提供译文</small>':"";
+      return blockShell(b,`<${tag}><span class="zh">${fmt(translation)}</span><span class="en">${fmt(b.source_content)}</span></${tag}>${failure}`);
+    }
     function renderBlock(b){
       const data=structured(b);
       if(b.type==="title")return textBlock(b,"h2");
@@ -56,7 +113,7 @@
         return blockShell(b,`<ul>${z.map((x,i)=>`<li><span class="zh">${fmt(x)}</span><span class="en">${fmt(e[i])}</span></li>`).join("")}</ul>`);
       }
       if(b.type==="table"){
-        const z=data.translated_rows||data.rows||[],e=data.rows||[],cap=data.translated_caption||data.caption||[];
+        const z=b.translation_status==="success"?(data.translated_rows||[]):[],e=data.rows||[],cap=b.translation_status==="success"?(data.translated_caption||[]):[];
         const original=originalImage(b);
         const preview=original?`<figure><img src="${esc(original)}" alt="${esc(b.source_content||"原始表格图片")}" loading="lazy" decoding="async"></figure>`:"";
         return blockShell(b,`${preview}${cap.map(x=>`<h3>${fmt(x)}</h3>`).join("")}<table>${z.map((r,ri)=>`<tr>${r.map((c,ci)=>`<td><span class="zh">${fmt(c)}</span><span class="en">${fmt(e[ri]?.[ci])}</span></td>`).join("")}</tr>`).join("")}</table>`,"ir-table");
@@ -126,7 +183,8 @@
   function bindBlockClicks(flow,showPdfPage){
     flow.querySelectorAll(".ir-block").forEach(el=>{
       const activate=()=>{
-        showPdfPage(Number(el.dataset.page||0),true);
+        const page=String(el.dataset.sourcePages||"").split(",").map(Number).find(value=>Number.isInteger(value)&&value>0);
+        showPdfPage((page||Number(el.dataset.page||0)+1)-1,true);
         flow.querySelectorAll(".ir-block.linked").forEach(x=>x.classList.remove("linked"));el.classList.add("linked");
       };
       el.addEventListener("click",event=>{
@@ -139,7 +197,7 @@
   }
 
   if(typeof module!=="undefined"&&module.exports){
-    module.exports={banner,isRiskBlock,shouldHideBlock,createRenderer,createPdfSynchronizer,connectPageSync,bindBlockClicks};
+    module.exports={banner,isRiskBlock,shouldHideBlock,createRenderer,createPdfSynchronizer,connectPageSync,bindBlockClicks,sourcePageForUnit,renderManifestText,comparisonAsReaderData,createPaneController};
     return;
   }
 
@@ -153,7 +211,20 @@
     flow.querySelectorAll(".ir-block").forEach(el=>{el.hidden=shouldHideBlock(blockById.get(el.dataset.blockId),q,only,fallbackPages);});
   }
   const pdfSync=createPdfSynchronizer(sourcePdf,doc,window);
+  const paneButtons=[...document.querySelectorAll("[data-reader-pane]")];
+  const paneController=createPaneController(document.querySelector(".reader-source"),document.getElementById("reader-flow"),paneButtons,()=>window.matchMedia("(max-width: 1050px)").matches);
+  function setReaderPane(pane){
+    body.dataset.readerPane=pane;
+    paneController.select(pane);
+  }
+  paneButtons.forEach(button=>{
+    button.addEventListener("click",()=>setReaderPane(button.dataset.readerPane));
+    button.addEventListener("keydown",event=>{if(["ArrowLeft","ArrowRight","Home","End"].includes(event.key)){event.preventDefault();const next=event.key==="ArrowLeft"||event.key==="Home"?paneButtons[0]:paneButtons[1];next.focus();setReaderPane(next.dataset.readerPane);}});
+  });
+  setReaderPane("translation");
+  addEventListener("resize",()=>setReaderPane(body.dataset.readerPane||"translation"));
   fetch(`/api/documents/${doc}/read/${version}`).then(r=>{if(!r.ok)throw new Error("阅读数据加载失败");return r.json();}).then(data=>{
+    if(data?.source_kind==="pdf"&&Array.isArray(data?.units))data=comparisonAsReaderData(data);
     blocks=Array.isArray(data.blocks)?data.blocks:[];blockById=new Map(blocks.map(block=>[String(block.id),block]));
     const summary=data.delivery_summary&&typeof data.delivery_summary==="object"?data.delivery_summary:{};
     const pages=summary.page_summary&&typeof summary.page_summary==="object"?summary.page_summary:{};
