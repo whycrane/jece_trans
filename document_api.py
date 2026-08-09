@@ -514,7 +514,17 @@ def open_trusted_version_file(root: Path, name: str) -> tuple[int, int]:
     file_flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
     current = None
     try:
-        current = os.open(root, directory_flags)
+        root_path = Path(os.path.abspath(root))
+        bases = [Path(os.path.abspath(value)) for value in (config.DATA_DIR, PARSE_DIR, OUTPUT_DIR)]
+        base = next((item for item in bases if root_path.is_relative_to(item)), None)
+        if base is None:
+            raise ValueError
+        # The data root is the trust anchor. Every writable descendant, including
+        # the version directory, is opened relative to this descriptor.
+        current = os.open(base, directory_flags)
+        for part in root_path.relative_to(base).parts:
+            following = os.open(part, directory_flags, dir_fd=current)
+            os.close(current); current = following
         parts = relative.split("/")
         for index, part in enumerate(parts):
             flags = file_flags if index == len(parts) - 1 else directory_flags
@@ -608,11 +618,11 @@ def _manifest_structured(value: object, page_count: int) -> dict:
 
 def public_comparison_manifest(path: Path | int, document_id: str, version_id: str) -> dict:
     """Validate and rebuild the narrow public comparison representation."""
+    owned_fd = path if isinstance(path, int) else None
     try:
         if isinstance(path, int):
             size = os.fstat(path).st_size
             raw = os.read(path, MAX_COMPARISON_MANIFEST_BYTES + 1).decode("utf-8")
-            os.close(path)
         else:
             size = Path(path).stat().st_size
             raw = Path(path).read_text(encoding="utf-8")
@@ -671,6 +681,12 @@ def public_comparison_manifest(path: Path | int, document_id: str, version_id: s
         }
     except (OSError, UnicodeError, json.JSONDecodeError, TypeError, ValueError):
         raise _reader_not_found() from None
+    finally:
+        if owned_fd is not None:
+            try:
+                os.close(owned_fd)
+            except OSError:
+                pass
 
 
 _READER_TRANSLATION_STATUSES = {

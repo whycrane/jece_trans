@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -141,6 +142,25 @@ def test_manifest_resolver_rejects_symlinked_artifact(tmp_path):
     with pytest.raises(document_api.HTTPException) as exc:
         document_api.trusted_version_artifact(root, "comparison_manifest.json")
     assert exc.value.status_code == 404
+
+
+def test_descriptor_resolver_denies_replaced_intermediate_asset_directory(tmp_path, monkeypatch):
+    data = tmp_path / "data"; root = data / "outputs" / "version"; root.mkdir(parents=True)
+    outside = tmp_path / "outside"; outside.mkdir(); (outside / "page.png").write_bytes(b"outside")
+    monkeypatch.setattr(document_api.config, "DATA_DIR", data)
+    monkeypatch.setattr(document_api, "OUTPUT_DIR", data / "outputs")
+    assets = root / "assets"; assets.mkdir(); assets.rmdir(); assets.symlink_to(outside, target_is_directory=True)
+    with pytest.raises(document_api.HTTPException):
+        document_api.open_trusted_version_file(root, "assets/page.png")
+
+
+def test_manifest_fd_is_closed_on_invalid_utf8(tmp_path):
+    path = tmp_path / "bad.json"; path.write_bytes(b"\xff")
+    fd = os.open(path, os.O_RDONLY)
+    with pytest.raises(document_api.HTTPException):
+        document_api.public_comparison_manifest(fd, "doc", "version")
+    with pytest.raises(OSError):
+        os.fstat(fd)
 
 
 def test_manifest_asset_is_version_scoped_and_requires_owner(db_session, library_env):
