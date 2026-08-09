@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import hashlib
+import math
 import os
 import tempfile
 import threading
@@ -71,9 +72,11 @@ def save(patch: dict) -> dict:
     """合并更新允许的字段并持久化，返回最新完整配置。"""
     global _cache, _cache_mtime_ns
     with _lock:
-        current = _load_current()
-        _cache = current
-        old = deepcopy(current)
+        # Work on an isolated candidate so a rejected save cannot poison the
+        # in-memory cache or partially replace an already-valid configuration.
+        old = _load_current()
+        current = deepcopy(old)
+        old = deepcopy(old)
         for k, v in patch.items():
             if k in _ALLOWED and v is not None:
                 if k == "model_profiles" and isinstance(v, dict):
@@ -128,6 +131,21 @@ def _connection_inputs_changed(old: dict, new: dict) -> bool:
     return any(old.get(k) != new.get(k) for k in keys)
 
 
+def _normalize_timeout(role: str, value: object) -> float:
+    if type(value) not in {int, float}:
+        raise ValueError(f"{role}.timeout 必须是大于 0 的有限数字")
+    timeout = float(value)
+    if not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError(f"{role}.timeout 必须是大于 0 的有限数字")
+    return timeout
+
+
+def _normalize_concurrency(role: str, value: object) -> int:
+    if type(value) is not int or value <= 0:
+        raise ValueError(f"{role}.concurrency 必须是大于 0 的整数")
+    return value
+
+
 def _normalize(cfg: dict) -> None:
     cfg["temperature"] = float(cfg.get("temperature", LLM_DEFAULTS["temperature"]))
     cfg["json_mode"] = bool(cfg.get("json_mode", LLM_DEFAULTS["json_mode"]))
@@ -143,8 +161,8 @@ def _normalize(cfg: dict) -> None:
         raw = profiles.get(role) if isinstance(profiles.get(role), dict) else {}
         item = {key: raw.get(key, value) for key, value in default.items()}
         item["enabled"] = bool(item.get("enabled"))
-        item["timeout"] = float(item.get("timeout", 600 if "ocr" in role else 60))
-        item["concurrency"] = max(1, int(item.get("concurrency", 1)))
+        item["timeout"] = _normalize_timeout(role, item.get("timeout"))
+        item["concurrency"] = _normalize_concurrency(role, item.get("concurrency"))
         if role == "mineru_api":
             backend = item.get("backend", "hybrid-engine")
             if backend not in {"hybrid-engine", "hybrid-http-client"}:

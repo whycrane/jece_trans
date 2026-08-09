@@ -1,4 +1,5 @@
 import json
+import math
 import shutil
 import subprocess
 from pathlib import Path
@@ -162,6 +163,75 @@ def test_runtime_profile_settings_are_strictly_validated(
 
     with pytest.raises(ValueError):
         config_store.save({"model_profiles": cfg["model_profiles"]})
+
+
+@pytest.mark.parametrize("role", ["mineru_api", "translation_model"])
+@pytest.mark.parametrize("value", [True, None, "bad", 0, -1, math.nan, math.inf, -math.inf])
+def test_runtime_limits_reject_invalid_timeouts_in_normalize_and_save(
+    tmp_path, monkeypatch, role, value,
+):
+    path = _use_store(tmp_path, monkeypatch)
+    saved = config_store.get()
+    saved["model_profiles"][role].update(
+        api_key=f"{role}-secret", timeout=60, concurrency=1,
+    )
+    config_store.save({"model_profiles": saved["model_profiles"]})
+    before_file = path.read_text(encoding="utf-8")
+    before_cfg = config_store.get()
+    invalid = json.loads(json.dumps(before_cfg))
+    invalid["model_profiles"][role]["timeout"] = value
+
+    with pytest.raises(ValueError, match=rf"{role}.*timeout"):
+        config_store.normalize_runtime(invalid)
+    with pytest.raises(ValueError, match=rf"{role}.*timeout"):
+        config_store.save({"model_profiles": {role: {"timeout": value}}})
+
+    assert path.read_text(encoding="utf-8") == before_file
+    assert config_store.get() == before_cfg
+    assert config_store.get()["model_profiles"][role]["api_key"] == f"{role}-secret"
+
+
+@pytest.mark.parametrize("role", ["mineru_api", "translation_model"])
+@pytest.mark.parametrize("value", [True, 1.0, "1", 0, -1])
+def test_runtime_limits_reject_invalid_concurrency_in_normalize_and_save(
+    tmp_path, monkeypatch, role, value,
+):
+    path = _use_store(tmp_path, monkeypatch)
+    saved = config_store.get()
+    saved["model_profiles"][role].update(
+        api_key=f"{role}-secret", timeout=60, concurrency=1,
+    )
+    config_store.save({"model_profiles": saved["model_profiles"]})
+    before_file = path.read_text(encoding="utf-8")
+    before_cfg = config_store.get()
+    invalid = json.loads(json.dumps(before_cfg))
+    invalid["model_profiles"][role]["concurrency"] = value
+
+    with pytest.raises(ValueError, match=rf"{role}.*concurrency"):
+        config_store.normalize_runtime(invalid)
+    with pytest.raises(ValueError, match=rf"{role}.*concurrency"):
+        config_store.save({"model_profiles": {role: {"concurrency": value}}})
+
+    assert path.read_text(encoding="utf-8") == before_file
+    assert config_store.get() == before_cfg
+
+
+@pytest.mark.parametrize("role", ["mineru_api", "translation_model"])
+@pytest.mark.parametrize("value", [42, 1.5])
+def test_runtime_limits_normalize_valid_finite_timeouts_to_float(
+    tmp_path, monkeypatch, role, value,
+):
+    _use_store(tmp_path, monkeypatch)
+    cfg = config_store.get()
+    cfg["model_profiles"][role].update(timeout=value, concurrency=3)
+
+    normalized = config_store.normalize_runtime(cfg)
+    saved = config_store.save({"model_profiles": cfg["model_profiles"]})
+
+    assert normalized["model_profiles"][role]["timeout"] == float(value)
+    assert isinstance(normalized["model_profiles"][role]["timeout"], float)
+    assert saved["model_profiles"][role]["timeout"] == float(value)
+    assert saved["model_profiles"][role]["concurrency"] == 3
 
 
 def test_resolve_ignores_legacy_mineru_vlm_profile(tmp_path, monkeypatch):
