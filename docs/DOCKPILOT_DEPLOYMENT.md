@@ -4,11 +4,7 @@ JCEC 翻译中心以四服务 Compose 离线包部署，目标平台固定为 `l
 
 ## 1. 维护本地生产环境文件
 
-在受控构建机的项目根目录手工维护 `.env.dockpilot`，内容以已经验证可运行的 Compose 配置为准。后续配置变化时直接编辑该文件：
-
-```bash
-chmod 600 .env.dockpilot
-```
+在受控构建机运行 `scripts/prepare_dockpilot_env.py` 生成 `.env.dockpilot`；脚本安全询问 LDAP 服务账号密码、生成随机生产密钥并设置 `0600`。不要手工维护、提交或在文档中记录这些值。
 
 构建机不连接 LDAP、PostgreSQL、Redis 或模型服务；发布脚本只校验配置格式和必填项。`.env.dockpilot` 由 Git 和 Docker 构建上下文忽略。
 

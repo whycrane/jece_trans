@@ -23,7 +23,7 @@ jobs.py          # 内存级任务/进度跟踪
 core/            # 业务核心，无 Web 依赖，可单测
   llm_client.py    # OpenAI 兼容客户端（运行时取配置 + mock 模式）
   excel_translator.py
-  document_pipeline.py  # PDF：MinerU 整篇解析为分页 DocumentIR，再调用翻译模型处理纯文本
+  pdf_trans_runtime.py  # PDF 现役入口；document_pipeline.py 仅历史/非现役兼容
   glossary.py
 web/templates/        # Jinja2：base.html（侧边栏外壳）+ excel/document/admin.html（继承 base）+ _progress.html；viewer.html（固定版面查看页）、reader.html（重排双语阅读页）
 web/static/           # app.css（双主题+侧边栏）、app.js（上传/轮询/停止/跨页续跑）、sidebar.js（全站「进行中」提示）、viewer.css/js（固定版面）、reader.css/js（重排阅读）

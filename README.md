@@ -26,7 +26,7 @@ python3 -m venv .venv
 docker compose up -d --build
 ```
 
-本地预检使用手工维护的 `.env.dockpilot`，权限固定为 `0600`。
+生产必须使用 `scripts/prepare_dockpilot_env.py` 生成权限为 `0600` 的 `.env.dockpilot`；不要手工维护或将其提交。
 
 ### DockPilot 纯内网离线部署
 

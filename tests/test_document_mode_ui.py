@@ -25,6 +25,7 @@ def test_active_docs_describe_full_mineru_plain_text_translation_contract():
         assert has_any(text, "MinerU 整篇", "MinerU整篇", "整篇解析 PDF")
         assert "英译中纯文本" in text
         assert "不读取图片" in text and "不负责 PDF 解析" in text
+        assert "mineru_api" in text and "整篇解析 PDF" in text
         assert has_any(
             text,
             "每次翻译请求都创建新的解析与翻译版本",

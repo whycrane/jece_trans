@@ -89,14 +89,16 @@ def test_every_service_has_explicit_image_and_only_web_publishes_fixed_port():
             assert "ports" not in service, name
 
 
-def test_bundle_script_uses_manual_local_environment_without_generator():
+def test_bundle_script_uses_generated_production_environment():
     script = (ROOT / "scripts" / "build_dockpilot_bundle.sh").read_text(
         encoding="utf-8"
     )
     assert "test -f .env.dockpilot" in script
     assert "docker compose --env-file .env.dockpilot config" in script
     assert "validate_production_environment" in script
+    generator = (ROOT / "scripts" / "prepare_dockpilot_env.py").read_text(encoding="utf-8")
     assert "prepare_dockpilot_env.py" not in script
+    assert "path.chmod(0o600)" in generator
     assert "readiness" not in script
 
 
@@ -190,22 +192,22 @@ def test_deployment_env_is_ignored():
         assert path in docker_ignored, (".dockerignore", path)
 
 
-def test_readme_compose_workflow_uses_manual_local_environment():
+def test_readme_compose_workflow_uses_generated_production_environment():
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
-    assert "scripts/prepare_dockpilot_env.py" not in readme
+    assert "scripts/prepare_dockpilot_env.py" in readme
     assert ".env.dockpilot" in readme
-    assert "chmod 600 .env.dockpilot" in readme
+    assert "0600" in readme
     assert "10001" in readme
     assert "构建机无需连接 LDAP" in readme
     assert "DOCKPILOT_BIN=/path/to/dockpilot scripts/build_dockpilot_bundle.sh" in readme
 
 
-def test_deployment_guide_uses_manual_local_environment():
+def test_deployment_guide_uses_generated_production_environment():
     guide = (ROOT / "docs" / "DOCKPILOT_DEPLOYMENT.md").read_text(
         encoding="utf-8"
     )
-    assert "scripts/prepare_dockpilot_env.py" not in guide
-    assert "手工维护" in guide
-    assert "chmod 600 .env.dockpilot" in guide
+    assert "scripts/prepare_dockpilot_env.py" in guide
+    assert "手工维护" not in guide
+    assert "0600" in guide
     assert "10001:8000" in guide
     assert "不连接 LDAP" in guide
