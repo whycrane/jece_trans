@@ -29,6 +29,9 @@ from core.local_document_ir import LOCAL_DOCUMENT_PIPELINE_VERSION, LOCAL_DOCUME
 from core.document_package import PackageInput, build_package
 from core.layout_docx_translator import LayoutDocxResult
 from database import get_db
+from pdf_trans.cleaner import ContentStats
+from pdf_trans.translation import TranslationStats
+from pdf_trans.workflow import WorkflowResult
 from models import (
     Asset, AuditEvent, Base, DocumentGrant, StorageReference, TaskRecord,
     TranslationVersion, User, UserDocument, utcnow,
@@ -50,6 +53,37 @@ def _pdf_bytes() -> bytes:
     stream.write(document.tobytes())
     document.close()
     return stream.getvalue()
+
+
+def _pdf_trans_result(work_dir: Path) -> WorkflowResult:
+    """Write a minimal, realistic nested upstream workflow result."""
+    upstream = Path(work_dir) / "mineru" / "result"
+    upstream.mkdir(parents=True)
+    item = {
+        "type": "text", "page_idx": 0, "bbox": [72, 72, 180, 90],
+        "text": "Flow meter",
+    }
+    source = upstream / "content_list.json"
+    normalized = upstream / "normalized_content_list.json"
+    candidates = upstream / "cross_page_candidates.json"
+    translated = upstream / "translated_content_list.json"
+    source.write_text(json.dumps([item]), encoding="utf-8")
+    normalized.write_text(json.dumps([item]), encoding="utf-8")
+    candidates.write_text("[]", encoding="utf-8")
+    translated.write_text(json.dumps([{
+        **item, "translation_status": "success", "translated_text": "流量计",
+    }]), encoding="utf-8")
+    markdown = upstream / "rendered.md"
+    markdown.write_text("流量计\n", encoding="utf-8")
+    return WorkflowResult(
+        source_path=source, output_path=upstream / "cleaned_content_list.json",
+        normalized_path=normalized, normalized_count=1, markdown_path=markdown,
+        candidates_path=candidates, candidate_count=0, before_count=1,
+        filtered_count=0, after_count=1,
+        content_stats=ContentStats({"text": 1}, 0, {}, {0: 1}),
+        translated_path=translated,
+        translation_stats=TranslationStats(1, 1, 0, 1, 0, 0),
+    )
 
 
 @pytest.fixture
@@ -1065,60 +1099,36 @@ def test_each_pdf_version_reparses_in_its_own_directory_and_uses_pdf_translator(
     second = client.post(f"/api/documents/{document_id}/translations").json()
     glossary_state = {}
     monkeypatch.setattr(worker, "load_glossary", lambda: dict(glossary_state))
-    parse_calls = []
-    translation_calls = []
-    translation_snapshots = []
+    workflow_calls = []
+    workflow_snapshots = []
 
-    async def build(_src, parse_dir, source_hash, cfg, _progress, _cancelled):
-        parse_dir = Path(parse_dir)
-        parse_calls.append(parse_dir)
-        assert "versions" in parse_dir.parts
-        assert not any(part.startswith("parse-") for part in parse_dir.parts)
-        if len(parse_calls) == 1:
+    def fake_pdf_trans(_src, work_dir, cfg, *, progress, cancelled):
+        work_dir = Path(work_dir)
+        workflow_calls.append(work_dir)
+        workflow_snapshots.append(cfg["model_profiles"]["translation_model"]["model"])
+        assert "versions" in work_dir.parts
+        assert not any(part.startswith("parse-") for part in work_dir.parts)
+        if len(workflow_calls) == 1:
             library_env.cfg["model_profiles"]["translation_model"]["model"] = "mutated-live-model"
             glossary_state["flow meter"] = "实时术语变更"
-        statuses = ["failed", "failed", "failed"] if len(parse_calls) == 2 else [
-            "parsed", "partial", "failed",
-        ]
-        ir = DocumentIR("mineru", "1", source_hash, 3, [
-            PageIR(index, 100, 100, status)
-            for index, status in enumerate(statuses)
-        ], [
-            BlockIR(
-                "b1", "paragraph", 0, 0, [0, 0, 10, 10],
-                source_content="Flow meter", locked=True,
-                structured_content={"unparsed_page": statuses[0] == "failed"},
-            )
-        ])
-        ir.save(parse_dir / "locked_english_ir.json")
-        return ir
-
-    async def translate_pdf(ir, _progress, _cancelled, raw_dir, *, cfg, glossary):
-        translation_calls.append(Path(raw_dir))
-        translation_snapshots.append((
-            cfg["model_profiles"]["translation_model"]["model"], dict(glossary),
-        ))
-        failed_page = ir.pages[0].parse_status == "failed"
-        ir.blocks[0].translation = "Flow meter" if failed_page else "流量计"
-        ir.blocks[0].translation_status = "source_fallback" if failed_page else "translated"
-        return ir, {"total": 1, "failed": int(failed_page), "untranslated": int(failed_page)}
+        progress("翻译正文、表格和附属文本", 1, 1)
+        assert not cancelled()
+        return _pdf_trans_result(work_dir)
 
     async def must_not_use_local_translator(*_args, **_kwargs):
         raise AssertionError("PDF 不应调用本地文档翻译器")
 
-    monkeypatch.setattr(worker, "build_document_ir", build)
-    monkeypatch.setattr(worker, "translate_pdf_ir", translate_pdf)
+    monkeypatch.setattr(worker, "run_pdf_translation", fake_pdf_trans)
     monkeypatch.setattr(worker, "translate_ir", must_not_use_local_translator)
     asyncio.run(worker.run_document_task_async(first["task_id"]))
-    assert translation_snapshots == [("translate-a", {})]
+    assert workflow_snapshots == ["translate-a"]
     library_env.cfg["model_profiles"]["translation_model"]["model"] = "translate-a"
     glossary_state.clear()
     asyncio.run(worker.run_document_task_async(second["task_id"]))
     db_session.expire_all()
-    assert len(parse_calls) == 2 and parse_calls[0] != parse_calls[1]
-    assert first["version"]["id"] in parse_calls[0].name
-    assert second["version"]["id"] in parse_calls[1].name
-    assert len(translation_calls) == 2
+    assert len(workflow_calls) == 2 and workflow_calls[0] != workflow_calls[1]
+    assert first["version"]["id"] in workflow_calls[0].name
+    assert second["version"]["id"] in workflow_calls[1].name
     assert db_session.get(TaskRecord, first["task_id"]).status == "done"
     assert db_session.get(TaskRecord, second["task_id"]).status == "done"
     for created in (first, second):
@@ -1128,16 +1138,15 @@ def test_each_pdf_version_reparses_in_its_own_directory_and_uses_pdf_translator(
     first_version = db_session.get(TranslationVersion, first["version"]["id"])
     second_version = db_session.get(TranslationVersion, second["version"]["id"])
     assert first_version.stats["page_summary"] == {
-        "total": 3, "parsed": [1], "partial": [2], "failed": [3],
+        "total": 1, "parsed": [1], "partial": [], "failed": [],
     }
     assert first_version.stats["mineru_total_failure"] is False
     assert first_version.stats["no_effective_translation"] is False
     assert second_version.stats["page_summary"] == {
-        "total": 3, "parsed": [], "partial": [], "failed": [1, 2, 3],
+        "total": 1, "parsed": [1], "partial": [], "failed": [],
     }
-    assert second_version.stats["mineru_total_failure"] is True
-    assert second_version.stats["no_effective_translation"] is True
-    assert "保留原页未翻译" in db_session.get(TaskRecord, second["task_id"]).stage
+    assert second_version.stats["mineru_total_failure"] is False
+    assert second_version.stats["no_effective_translation"] is False
 
 
 def test_pdf_cancellation_during_packaging_never_publishes_version(
@@ -1145,23 +1154,6 @@ def test_pdf_cancellation_during_packaging_never_publishes_version(
 ):
     client = _client(db_session, library_env.alice)
     _document_id, created = _create_pdf_translation(client, db_session)
-
-    async def build(_src, parse_dir, source_hash, _cfg, _progress, _cancelled):
-        ir = DocumentIR("mineru", "1", source_hash, 1, [
-            PageIR(0, 100, 100, "parsed"),
-        ], [
-            BlockIR(
-                "b1", "paragraph", 0, 0, [0, 0, 10, 10],
-                source_content="Flow meter", locked=True,
-            ),
-        ])
-        ir.save(Path(parse_dir) / "locked_english_ir.json")
-        return ir
-
-    async def translate_pdf(ir, *_args, **_kwargs):
-        ir.blocks[0].translation = "流量计"
-        ir.blocks[0].translation_status = "translated"
-        return ir, {"total": 1, "failed": 0, "untranslated": 0}
 
     entered_packaging = threading.Event()
     release_packaging = threading.Event()
@@ -1172,8 +1164,7 @@ def test_pdf_cancellation_during_packaging_never_publishes_version(
         assert release_packaging.wait(timeout=10)
         return real_build_package(*args, **kwargs)
 
-    monkeypatch.setattr(worker, "build_document_ir", build)
-    monkeypatch.setattr(worker, "translate_pdf_ir", translate_pdf)
+    monkeypatch.setattr(worker, "run_pdf_translation", lambda _src, work_dir, _cfg, **_kwargs: _pdf_trans_result(work_dir))
     monkeypatch.setattr(worker, "build_package", blocked_package)
     failures = []
 
@@ -1221,11 +1212,27 @@ def test_post_claim_snapshot_loader_failure_never_leaves_running(db_session, lib
 
 
 def test_pdf_error_is_redacted_and_done_version_repairs_running_task(db_session, library_env, monkeypatch, caplog):
+    library_env.cfg["model_profiles"]["mineru_api"] = {
+        "enabled": True,
+        "base_url": "http://mineru.internal:7100",
+        "api_key": "mineru-test-key",
+        "backend": "hybrid-http-client",
+        "server_url": "http://gpu.internal:8000",
+        "timeout": 1800,
+        "concurrency": 1,
+    }
+    library_env.cfg["model_profiles"]["translation_model"].update({
+        "enabled": True,
+        "timeout": 120,
+        "concurrency": 2,
+        "enable_thinking": False,
+    })
     client = _client(db_session, library_env.alice)
     _document_id, created = _create_pdf_translation(client, db_session)
-    async def fail(*_args, **_kwargs):
+
+    def fail(*_args, **_kwargs):
         raise RuntimeError("postgres://secret /private/source.pdf api_key=top-secret")
-    monkeypatch.setattr(worker, "build_document_ir", fail)
+    monkeypatch.setattr(worker, "run_pdf_translation", fail)
     with caplog.at_level("WARNING"):
         asyncio.run(worker.run_document_task_async(created["task_id"]))
     db_session.expire_all()

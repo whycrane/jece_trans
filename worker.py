@@ -9,6 +9,7 @@ import logging
 import shutil
 import os
 import time
+from dataclasses import asdict
 from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
@@ -36,8 +37,13 @@ from core.local_document_ir import (
     build_local_document_ir, is_local_document_suffix,
 )
 from core.document_pipeline import FOUR_MODEL_PIPELINE_VERSION, build_document_ir
+from core.delivery_projection import build_pdf_source_map, project_pdf_delivery
+from core.comparison_manifest import build_pdf_comparison_manifest, write_comparison_manifest
 from core.pdf_markdown import export_translated_markdown
-from core.pdf_text_translation import translate_pdf_ir
+from core.pdf_trans_runtime import (
+    PDF_TRANS_PIPELINE_VERSION, PDF_TRANS_PROMPT_VERSION,
+    PDF_TRANS_UPSTREAM_COMMIT, run_pdf_translation,
+)
 from core.production_acceptance import run_acceptance
 from core.versioned_translation import (
     glossary_fingerprint, model_fingerprint, PROMPT_VERSION,
@@ -46,6 +52,7 @@ from core.versioned_translation import (
 from database import SessionLocal
 from models import Asset, AuditEvent, TaskRecord, TranslationVersion, utcnow
 from task_queue import is_cancelled, update_task
+from core.model_profiles import role_limit
 
 
 class _DocumentConfigChanged(RuntimeError):
@@ -315,6 +322,84 @@ def _export_reflow_layout_pdf(ir: DocumentIR, destination: Path, *, base_dir: Pa
     return FixedLayoutResult(export_reader_pdf(ir, destination, base_dir=base_dir), [])
 
 
+def _safe_pdf_trans_relative(path: Path, root: Path) -> Path:
+    """Resolve one upstream file without allowing a symlink or directory escape."""
+    candidate = Path(path)
+    if candidate.is_symlink() or not candidate.is_file():
+        raise ValueError("PDF 翻译产物不是安全的普通文件")
+    try:
+        resolved = candidate.resolve(strict=True)
+        relative = resolved.relative_to(root)
+    except (OSError, ValueError):
+        raise ValueError("PDF 翻译产物不在当前版本构建目录内") from None
+    current = root
+    for part in relative.parts:
+        current = current / part
+        if current.is_symlink():
+            raise ValueError("PDF 翻译产物包含符号链接")
+    return relative
+
+
+def _publish_pdf_trans_artifacts(work_dir: Path, runtime_result) -> dict[str, Path]:
+    """Flatten the verified upstream result root into this private build dir.
+
+    Upstream content lists may be inside a nested archive folder while their
+    image references are relative to that folder.  A copy into the build root
+    preserves those relative references for existing JCEC exporters.  Every
+    source is required to be a regular file under the current private build;
+    no symlink or external file can become a published artifact.
+    """
+    destination = work_dir.resolve(strict=True)
+    source_root_raw = Path(runtime_result.source_path).parent
+    if source_root_raw.is_symlink() or not source_root_raw.is_dir():
+        raise ValueError("PDF 翻译产物目录不可用")
+    source_root = source_root_raw.resolve(strict=True)
+    try:
+        source_root.relative_to(destination)
+    except ValueError:
+        raise ValueError("PDF 翻译产物不在当前版本构建目录内") from None
+    names = {
+        "source": Path(runtime_result.source_path),
+        "normalized": Path(runtime_result.normalized_path),
+        "candidates": Path(runtime_result.candidates_path),
+        "translated": Path(runtime_result.translated_path),
+        "markdown": Path(runtime_result.markdown_path),
+    }
+    relatives = {
+        name: _safe_pdf_trans_relative(path, source_root)
+        for name, path in names.items()
+    }
+    if names["translated"].name != "translated_content_list.json":
+        raise ValueError("PDF 翻译未生成权威译文 content list")
+    for item in source_root.rglob("*"):
+        if item.is_symlink():
+            raise ValueError("PDF 翻译产物包含符号链接")
+        if not item.is_file():
+            continue
+        relative = _safe_pdf_trans_relative(item, source_root)
+        target = destination / relative
+        if source_root == destination:
+            continue
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if target.exists() or target.is_symlink():
+            raise ValueError("PDF 翻译产物发布路径冲突")
+        shutil.copy2(item, target)
+    return {
+        name: destination / relative
+        for name, relative in relatives.items()
+    }
+
+
+def _load_pdf_translated_items(path: Path) -> list[dict]:
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        raise ValueError("权威译文 content list 无法读取") from exc
+    if not isinstance(value, list) or not all(isinstance(item, dict) for item in value):
+        raise ValueError("权威译文 content list 的 JSON 顶层必须是对象数组")
+    return value
+
+
 async def run_document_task_async(task_id: str) -> None:
     seed = _claim_document_task(task_id)
     if seed is None:
@@ -335,13 +420,18 @@ async def run_document_task_async(task_id: str) -> None:
         # Everything after the durable claim stays inside this guarded region.
         cfg = copy.deepcopy(config_store.get())
         glossary_snapshot = copy.deepcopy(load_glossary())
+        pdf_document = suffix == ".pdf"
         local_document = is_local_document_suffix(suffix)
         expected_model = model_fingerprint(cfg)
         expected_pipeline = (
-            LOCAL_DOCUMENT_PIPELINE_VERSION if local_document else FOUR_MODEL_PIPELINE_VERSION
+            PDF_TRANS_PIPELINE_VERSION if pdf_document
+            else LOCAL_DOCUMENT_PIPELINE_VERSION if local_document
+            else FOUR_MODEL_PIPELINE_VERSION
         )
         expected_prompt = (
-            LOCAL_DOCUMENT_PROMPT_VERSION if local_document else PROMPT_VERSION
+            PDF_TRANS_PROMPT_VERSION if pdf_document
+            else LOCAL_DOCUMENT_PROMPT_VERSION if local_document
+            else PROMPT_VERSION
         )
         if (
             expected_model != seed["expected_model_fingerprint"]
@@ -352,7 +442,7 @@ async def run_document_task_async(task_id: str) -> None:
             raise _DocumentConfigChanged
         final_dir = (
             PARSE_DIR / asset_id / "versions" / version_id
-            if suffix == ".pdf"
+            if pdf_document
             else OUTPUT_DIR / "documents" / asset_id / version_id
         )
         out_dir = final_dir.parent / f".{version_id}.building-{task_id}"
@@ -360,9 +450,78 @@ async def run_document_task_async(task_id: str) -> None:
             shutil.rmtree(out_dir)
         out_dir.mkdir(parents=True, exist_ok=True)
         src = _document_source_path(seed["source_path"], suffix)
-        if not local_document and suffix != ".pdf":
+        if not local_document and not pdf_document:
             raise ValueError("不支持的文档类型")
-        if local_document:
+        runtime_result = None
+        if pdf_document:
+            update_task(task_id, status="running", stage="准备 PDF 翻译…", done=0, total=1)
+            # The workflow owns network clients in its worker thread.  The
+            # progress/cancellation callbacks only use task IDs and therefore
+            # never carry this coroutine's database session into that thread.
+            async with role_limit("mineru_api", cfg), role_limit("translation_model", cfg):
+                runtime_result = await asyncio.to_thread(
+                    run_pdf_translation,
+                    src,
+                    out_dir,
+                    cfg,
+                    progress=progress,
+                    cancelled=cancel,
+                )
+            if cancel():
+                raise asyncio.CancelledError
+            artifacts = _publish_pdf_trans_artifacts(out_dir, runtime_result)
+            translated_items = _load_pdf_translated_items(artifacts["translated"])
+            source_map = build_pdf_source_map(
+                source_pdf=src,
+                source_content_list=artifacts["source"],
+                normalized_content_list=artifacts["normalized"],
+                candidates_path=artifacts["candidates"],
+            )
+            (out_dir / "source_map.json").write_text(
+                json.dumps(source_map, ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8",
+            )
+            translated = project_pdf_delivery(
+                source_pdf=src,
+                source_hash=source_hash,
+                translated_items=translated_items,
+                source_map=source_map,
+                asset_root=out_dir,
+            )
+            ir = translated
+            for block in translated.blocks:
+                block.locked = True
+            locked = copy.deepcopy(translated)
+            for block in locked.blocks:
+                block.translation = ""
+                block.translation_status = "pending"
+            ir_path = out_dir / "locked_english_ir.json"
+            locked.save(ir_path)
+            translated_path = out_dir / "translated_ir.json"
+            translated.save(translated_path)
+            write_comparison_manifest(
+                out_dir / "comparison_manifest.json",
+                build_pdf_comparison_manifest(
+                    translated,
+                    upstream_commit=PDF_TRANS_UPSTREAM_COMMIT,
+                ),
+            )
+            translation_stats = asdict(runtime_result.translation_stats)
+            untranslated = sum(
+                1
+                for block in translated.blocks
+                if block.source_content and block.translation_status != "success"
+            )
+            stats = {
+                "total": len(translated.blocks),
+                "untranslated": untranslated,
+                "engine": "pdf_trans",
+                "upstream_commit": PDF_TRANS_UPSTREAM_COMMIT,
+                "canonical_translation": "translated_content_list.json",
+                "comparison_manifest": "comparison_manifest.json",
+                "translation_stats": translation_stats,
+            }
+        elif local_document:
             update_task(task_id, status="running", stage="解析本地文档…", done=0, total=1)
             ir = await asyncio.to_thread(build_local_document_ir, src, source_hash)
             ir_path = out_dir / "locked_english_ir.json"
@@ -374,17 +533,12 @@ async def run_document_task_async(task_id: str) -> None:
             ir_path = out_dir / "locked_english_ir.json"
         if cancel():
             raise asyncio.CancelledError
-        if suffix == ".pdf":
-            translated, stats = await translate_pdf_ir(
-                ir, progress, cancel, out_dir / "raw_responses",
-                cfg=cfg, glossary=glossary_snapshot,
-            )
-        else:
+        if not pdf_document:
             translated, stats = await translate_ir(
                 ir, progress, cancel, out_dir / "raw_responses",
                 cfg=cfg, glossary=glossary_snapshot, allow_partial_delivery=True,
             )
-        if suffix == ".pdf":
+        if pdf_document:
             page_summary = {
                 "total": len(translated.pages),
                 "parsed": [
@@ -427,8 +581,9 @@ async def run_document_task_async(task_id: str) -> None:
         stats["fallback_count"] = len(fallback_events)
         stats["fallback_events"] = fallback_events
         stats["parse_warnings"] = list(translated.warnings)[:100]
-        translated_path = out_dir / "translated_ir.json"
-        translated.save(translated_path)
+        if not pdf_document:
+            translated_path = out_dir / "translated_ir.json"
+            translated.save(translated_path)
         layout_path = out_dir / "fixed-layout.pdf"
         reader_path = out_dir / "reader.pdf"
         word_path = out_dir / "translated.docx"

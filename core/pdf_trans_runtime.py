@@ -6,6 +6,7 @@ cannot silently switch endpoints or credentials after it has been configured.
 """
 from __future__ import annotations
 
+import hashlib
 import math
 from dataclasses import dataclass
 from pathlib import Path
@@ -15,6 +16,7 @@ from pdf_trans.client import MinerUClient
 from pdf_trans.translation_client import (
     DEFAULT_TRANSLATION_MAX_RETRIES,
     OpenAICompatibleTranslator,
+    TRANSLATION_SYSTEM_PROMPT,
 )
 from pdf_trans import workflow
 from pdf_trans.workflow import WorkflowResult
@@ -23,6 +25,13 @@ from core.service_urls import normalize_service_url
 PDF_TRANS_UPSTREAM_COMMIT = "0257013a096d2a1157160f6bb038d9207784a874"
 PDF_TRANS_PIPELINE_VERSION = (
     f"pdf-trans:{PDF_TRANS_UPSTREAM_COMMIT[:12]}:pdf-adapter-v1"
+)
+# The prompt text is part of the translation contract.  Deriving this marker
+# from the vendored prompt makes a new PDF version distinguishable whenever the
+# upstream prompt changes, without storing prompt content in persistent data.
+PDF_TRANS_PROMPT_VERSION = (
+    "pdf-trans-prompt:"
+    f"{hashlib.sha256(TRANSLATION_SYSTEM_PROMPT.encode('utf-8')).hexdigest()[:12]}"
 )
 
 

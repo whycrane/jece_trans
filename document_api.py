@@ -36,9 +36,9 @@ from core.term_memory import (
     normalize_term_source, update_managed_term,
 )
 from core.versioned_translation import (
-    PROMPT_VERSION, glossary_fingerprint, model_fingerprint,
+    glossary_fingerprint, model_fingerprint,
 )
-from core.document_pipeline import FOUR_MODEL_PIPELINE_VERSION
+from core.pdf_trans_runtime import PDF_TRANS_PIPELINE_VERSION, PDF_TRANS_PROMPT_VERSION
 from database import SessionLocal, get_db
 from document_store import (
     StoredDocumentUpload, execute_asset_purge, register_document, require_document,
@@ -189,7 +189,10 @@ def _provisional_signature(asset: Asset) -> tuple[str, str, str]:
     glossary = glossary_fingerprint()
     if asset.suffix == ".pdf":
         model = model_fingerprint(cfg)
-        raw = "|".join([asset.sha256, FOUR_MODEL_PIPELINE_VERSION, model, glossary, PROMPT_VERSION])
+        raw = "|".join([
+            asset.sha256, PDF_TRANS_PIPELINE_VERSION, model, glossary,
+            PDF_TRANS_PROMPT_VERSION,
+        ])
     elif is_local_document_suffix(asset.suffix):
         model = model_fingerprint(cfg)
         raw = "|".join([
@@ -230,11 +233,11 @@ async def create_translation(
     task = create_task(db, kind="document_translation", user_id=user.id, document_id=doc.id, version_id=version.id)
     task.result = {
         "pipeline_version": (
-            FOUR_MODEL_PIPELINE_VERSION if asset.suffix == ".pdf"
+            PDF_TRANS_PIPELINE_VERSION if asset.suffix == ".pdf"
             else LOCAL_DOCUMENT_PIPELINE_VERSION
         ),
         "prompt_version": (
-            PROMPT_VERSION if asset.suffix == ".pdf" else LOCAL_DOCUMENT_PROMPT_VERSION
+            PDF_TRANS_PROMPT_VERSION if asset.suffix == ".pdf" else LOCAL_DOCUMENT_PROMPT_VERSION
         ),
         "config_fingerprint": model_fp,
     }
