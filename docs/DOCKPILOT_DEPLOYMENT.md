@@ -4,7 +4,22 @@ JCEC 翻译中心以四服务 Compose 离线包部署，目标平台固定为 `l
 
 ## 1. 维护本地生产环境文件
 
-在受控构建机运行 `scripts/prepare_dockpilot_env.py` 生成 `.env.dockpilot`；脚本安全询问 LDAP 服务账号密码、生成随机生产密钥并设置 `0600`。不要手工维护、提交或在文档中记录这些值。
+在受控构建机只使用 `scripts/prepare_dockpilot_env.py` 创建 `.env.dockpilot`；生成器要求显式传入目标环境的 LDAP、管理员和模型参数，生成随机生产密钥并设置 `0600`。不要手工编辑 `.env.dockpilot`，也不要维护、提交或在文档中记录这些值：
+
+```bash
+scripts/prepare_dockpilot_env.py \\
+  --ldap-url ldaps://ldap.test.example:636 \\
+  --ldap-bind-dn 'CN=service,OU=services,DC=test,DC=example' \\
+  --secrets-file /run/secrets/jcec-dockpilot.env \\
+  --ldap-search-base 'OU=users,DC=test,DC=example' \\
+  --ldap-admin-users test-admin \\
+  --llm-base-url https://translation.test.example/v1 \\
+  --llm-model test-translation-model \\
+  --mineru-api-url https://mineru.test.example \\
+  --mineru-backend hybrid-engine
+```
+
+`--secrets-file` 只能指向权限为 `0600` 的普通文件，文件固定包含 `LDAP_BIND_PASSWORD`、`LLM_API_KEY`、`MINERU_API_KEY` 三项；不得将密钥写入 argv、Shell 历史或部署文档。生成器固定写入 `SESSION_HTTPS_ONLY=true`。输出路径的父目录必须预先存在且受控，输出路径的父目录不得使用符号链接。
 
 构建机不连接 LDAP、PostgreSQL、Redis 或模型服务；发布脚本只校验配置格式和必填项。`.env.dockpilot` 由 Git 和 Docker 构建上下文忽略。
 

@@ -1,6 +1,11 @@
+import subprocess
+import sys
+import shutil
 from pathlib import Path
 
+import pytest
 import yaml
+from scripts import prepare_dockpilot_env
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -98,7 +103,7 @@ def test_bundle_script_uses_generated_production_environment():
     assert "validate_production_environment" in script
     generator = (ROOT / "scripts" / "prepare_dockpilot_env.py").read_text(encoding="utf-8")
     assert "prepare_dockpilot_env.py" not in script
-    assert "path.chmod(0o600)" in generator
+    assert "0o600" in generator
     assert "readiness" not in script
 
 
@@ -211,3 +216,258 @@ def test_deployment_guide_uses_generated_production_environment():
     assert "0600" in guide
     assert "10001:8000" in guide
     assert "不连接 LDAP" in guide
+
+
+ENV_GENERATOR = ROOT / "scripts" / "prepare_dockpilot_env.py"
+
+
+def _generator_args(output: Path, **overrides: str) -> list[str]:
+    values = {
+        "ldap_url": "ldaps://ldap.test.example:636",
+        "ldap_bind_dn": "CN=service,OU=services,DC=test,DC=example",
+        "ldap_search_base": "OU=users,DC=test,DC=example",
+        "ldap_admin_users": "test-admin",
+        "llm_base_url": "https://translation.test.example/v1",
+        "llm_model": "test-translation-model",
+        "mineru_api_url": "https://mineru.test.example",
+        "mineru_backend": "hybrid-engine",
+    }
+    values.update(overrides)
+    args = [sys.executable, str(ENV_GENERATOR), "--output", str(output)]
+    for key, value in values.items():
+        if key == "start_tls":
+            if value == "true":
+                args.append("--start-tls")
+            continue
+        args.extend(["--" + key.replace("_", "-"), value])
+    secrets_file = output.parent / f".{output.name}-secrets"
+    secrets_file.write_text(
+        "LDAP_BIND_PASSWORD=safe-test-ldap-password\n"
+        "LLM_API_KEY=safe-test-translation-key\n"
+        "MINERU_API_KEY=safe-test-mineru-key\n",
+        encoding="utf-8",
+    )
+    secrets_file.chmod(0o600)
+    args.extend(["--secrets-file", str(secrets_file)])
+    return args
+
+
+def _run_generator(output: Path, **overrides: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        _generator_args(output, **overrides),
+        cwd=ROOT,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+
+
+def test_dockpilot_env_generator_requires_explicit_environment_values(tmp_path):
+    result = subprocess.run(
+        [sys.executable, str(ENV_GENERATOR), "--output", str(tmp_path / ".env")],
+        cwd=ROOT,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert result.returncode != 0
+    source = ENV_GENERATOR.read_text(encoding="utf-8")
+    for prohibited_default in ("10.180.41.1", "admbak", "wangheyao", "mineru.internal"):
+        assert prohibited_default not in source
+    for unsafe_option in (
+        'add_argument("--ldap-bind-password",',
+        'add_argument("--llm-api-key",',
+        'add_argument("--mineru-api-key",',
+    ):
+        assert unsafe_option not in source
+    assert '"--secrets-file"' in source
+    assert "--session-https-only" not in source
+
+
+def test_dockpilot_env_generator_enforces_secure_ldap_transport(tmp_path):
+    output = tmp_path / ".env"
+    assert _run_generator(output, ldap_url="ldap://ldap.test.example:389").returncode != 0
+    assert _run_generator(
+        output, ldap_url="ldap://ldap.test.example:389", start_tls="true"
+    ).returncode == 0
+    assert _run_generator(output, ldap_url="ldaps://ldap.test.example:636", start_tls="true").returncode != 0
+    for invalid_url in (
+        "ldap://user:pass@ldap.test.example:389",
+        "ldap://ldap.test.example:0",
+        "ldap://ldap.test.example:389/?query=yes",
+        "http://ldap.test.example:389",
+    ):
+        assert _run_generator(output, ldap_url=invalid_url).returncode != 0
+
+
+def test_dockpilot_env_generator_is_atomic_private_and_redacts_output(tmp_path):
+    output = tmp_path / ".env"
+    result = _run_generator(output)
+    assert result.returncode == 0, result.stderr
+    assert output.stat().st_mode & 0o777 == 0o600
+    content = output.read_text(encoding="utf-8")
+    assert "LDAP_VALIDATE_CERT='true'" in content
+    assert "SESSION_HTTPS_ONLY='true'" in content
+    for secret in ("safe-test-ldap-password", "safe-test-translation-key", "safe-test-mineru-key"):
+        assert secret in content
+        assert secret not in result.stdout
+        assert secret not in result.stderr
+    assert content not in result.stdout
+    assert not list(tmp_path.glob(".env.*"))
+
+
+def test_dockpilot_env_generator_uses_single_secret_file_and_compose_literal_values(tmp_path):
+    output = tmp_path / ".env"
+    args = _generator_args(output)
+    for secret in ("safe-test-ldap-password", "safe-test-translation-key", "safe-test-mineru-key"):
+        assert secret not in args
+    result = subprocess.run(args, cwd=ROOT, text=True, capture_output=True, check=False)
+    assert result.returncode == 0, result.stderr
+
+    literal = "$HOME/${UNSET}/a'b\\c"
+    serialized = prepare_dockpilot_env._serialize({"TOKEN": literal}).decode("utf-8")
+    assert serialized.startswith("TOKEN='")
+    literal_env = tmp_path / "literal.env"
+    literal_env.write_text(serialized, encoding="utf-8")
+
+    compose_file = tmp_path / "compose.yaml"
+    compose_file.write_text(
+        "services:\n  app:\n    image: busybox\n    environment:\n      TOKEN: ${TOKEN}\n",
+        encoding="utf-8",
+    )
+    if not shutil.which("docker"):
+        pytest.skip("docker compose is unavailable")
+    compose = subprocess.run(
+        ["docker", "compose", "--env-file", str(literal_env), "-f", str(compose_file), "config"],
+        text=True, capture_output=True, check=False,
+    )
+    assert compose.returncode == 0, compose.stderr
+    compose_value = yaml.safe_load(compose.stdout)["services"]["app"]["environment"]["TOKEN"]
+    assert compose_value.replace("$$", "$") == literal
+
+
+def test_dockpilot_env_generator_reads_only_mode_600_regular_secrets_files(tmp_path):
+    secrets_file = tmp_path / "secrets.env"
+    secrets_file.write_text(
+        "LDAP_BIND_PASSWORD=ldap-secret\nLLM_API_KEY=llm-secret\nMINERU_API_KEY=mineru-secret\n",
+        encoding="utf-8",
+    )
+    secrets_file.chmod(0o600)
+    assert prepare_dockpilot_env._read_secrets_file(secrets_file) == {
+        "LDAP_BIND_PASSWORD": "ldap-secret",
+        "LLM_API_KEY": "llm-secret",
+        "MINERU_API_KEY": "mineru-secret",
+    }
+    secrets_file.chmod(0o640)
+    with pytest.raises(ValueError, match="0600"):
+        prepare_dockpilot_env._read_secrets_file(secrets_file)
+    secrets_file.chmod(0o600)
+    linked_secrets = tmp_path / "linked-secrets.env"
+    linked_secrets.symlink_to(secrets_file)
+    with pytest.raises(ValueError, match="无法安全读取"):
+        prepare_dockpilot_env._read_secrets_file(linked_secrets)
+
+
+def test_dockpilot_env_generator_canonicalizes_only_macos_system_aliases():
+    if sys.platform != "darwin":
+        pytest.skip("macOS-only system alias behavior")
+    canonical = prepare_dockpilot_env._canonicalize_trusted_system_alias(Path("/var/tmp"))
+    assert str(canonical).startswith("/private/var/")
+
+
+def test_dockpilot_env_generator_refuses_overwrite_and_preserves_old_content(tmp_path):
+    output = tmp_path / ".env"
+    old_content = "old-content\n"
+    output.write_text(old_content, encoding="utf-8")
+    refused = _run_generator(output)
+    assert refused.returncode != 0
+    assert output.read_text(encoding="utf-8") == old_content
+    forced = subprocess.run(
+        [*_generator_args(output), "--force"], cwd=ROOT, text=True,
+        capture_output=True, check=False,
+    )
+    assert forced.returncode == 0, forced.stderr
+    assert output.read_text(encoding="utf-8") != old_content
+
+
+def test_dockpilot_env_generator_rejects_symlink_destination_or_parent(tmp_path):
+    destination = tmp_path / ".env"
+    target = tmp_path / "target"
+    target.write_text("keep\n", encoding="utf-8")
+    destination.symlink_to(target)
+    result = _run_generator(destination)
+    assert result.returncode != 0
+    assert target.read_text(encoding="utf-8") == "keep\n"
+
+    real_parent = tmp_path / "real"
+    real_parent.mkdir()
+    linked_parent = tmp_path / "linked"
+    linked_parent.symlink_to(real_parent, target_is_directory=True)
+    assert _run_generator(linked_parent / ".env").returncode != 0
+
+
+def test_dockpilot_env_generator_rejects_parent_replaced_by_symlink_during_open(
+    tmp_path, monkeypatch
+):
+    safe_parent = tmp_path / "safe"
+    safe_parent.mkdir()
+    moved_parent = tmp_path / "moved"
+    unsafe_parent = tmp_path / "unsafe"
+    unsafe_parent.mkdir()
+    output = safe_parent / ".env"
+    original_open = prepare_dockpilot_env.os.open
+    replaced = False
+
+    def race_open(path, flags, *args, **kwargs):
+        nonlocal replaced
+        if not replaced and Path(path).name == "safe":
+            replaced = True
+            safe_parent.rename(moved_parent)
+            safe_parent.symlink_to(unsafe_parent, target_is_directory=True)
+        return original_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(prepare_dockpilot_env.os, "open", race_open)
+    try:
+        prepare_dockpilot_env._write_atomically(output, b"new-content\n", force=False)
+    except OSError:
+        pass
+    else:
+        raise AssertionError("symlink parent replacement must be rejected")
+    assert not (unsafe_parent / ".env").exists()
+
+
+def test_dockpilot_env_generator_cleans_temporary_file_and_preserves_destination_on_write_error(
+    tmp_path, monkeypatch
+):
+    output = tmp_path / ".env"
+    output.write_text("old-content\n", encoding="utf-8")
+
+    def fail_write(*_args):
+        raise OSError("simulated write failure")
+
+    monkeypatch.setattr(prepare_dockpilot_env.os, "write", fail_write)
+    try:
+        prepare_dockpilot_env._write_atomically(output, b"new-content\n", force=True)
+    except OSError:
+        pass
+    else:
+        raise AssertionError("write failure must be surfaced")
+    assert output.read_text(encoding="utf-8") == "old-content\n"
+    assert not list(tmp_path.glob(".env.*.tmp"))
+
+
+def test_active_docs_forbid_manual_dockpilot_env_editing_and_state_pdf_contract():
+    for relative_path in ("AGENTS.md", "CLAUDE.md", "README.md", "docs/DOCKPILOT_DEPLOYMENT.md"):
+        text = (ROOT / relative_path).read_text(encoding="utf-8")
+        assert "pdf_trans" in text
+        assert "/tasks -> status_url -> result_url" in text
+        assert "translated_content_list.json" in text
+        assert "DocumentIR" in text
+        assert "DOCX/TXT/MD" in text and "本地 DocumentIR 路径" in text
+    for relative_path in ("README.md", "docs/DOCKPILOT_DEPLOYMENT.md"):
+        text = (ROOT / relative_path).read_text(encoding="utf-8")
+        assert "prepare_dockpilot_env.py" in text
+        assert "不要手工编辑 `.env.dockpilot`" in text
+        assert "--secrets-file" in text
+        assert "输出路径的父目录不得使用符号链接" in text
+        assert "SESSION_HTTPS_ONLY=true" in text

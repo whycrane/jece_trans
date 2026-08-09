@@ -14,6 +14,8 @@ PDF ──→ pinned pdf_trans `/tasks` ──→ `status_url` ──→ `result
 DOCX/TXT/MD ──→ 现有本地 DocumentIR 路径 ──→ 翻译模型（纯文本英译中）
 ```
 
+现役 PDF 固定执行 pinned `pdf_trans` `/tasks -> status_url -> result_url`；`translated_content_list.json` 是权威译文，`DocumentIR` 仅为翻译完成后的导出兼容投影。DOCX/TXT/MD 继续走现有本地 DocumentIR 路径。
+
 生产流程只有 `mineru_api` 与 `translation_model` 两个激活角色：`mineru_api` 每次整篇解析 PDF；`translation_model` 只处理英译中纯文本，不读取图片、不负责 PDF 解析。新 PDF 任务每次翻译请求都创建全新的解析与翻译版本，不检查或复用历史译文，也不共享 PDF 解析缓存；`translated_content_list.json` 是权威译文，`DocumentIR` 仅为导出兼容投影。本地 PyMuPDF 只读取页数、尺寸并生成失败页预览与对比导航，不校正或替换 MinerU 文本，也不参与翻译输入。原始图片只展示、不翻译；Markdown、页面状态和页码近似对齐，右侧译文单向同步到左侧 PDF。失败页显示“本页未提取到有效内容，当前显示原始页面，未翻译”，其他页面继续处理。MinerU `base_url` 必须支持 `/tasks`；`hybrid-engine` 不需要 `server_url`，只有 `hybrid-http-client` 使用独立 `server_url`；管理员固定小 PDF 验证 `/tasks`；镜像内置 Node.js 与本地 KaTeX，不依赖运行时 npm 或公网。
 
 ## 部署
@@ -26,17 +28,27 @@ python3 -m venv .venv
 docker compose up -d --build
 ```
 
-生产必须使用 `scripts/prepare_dockpilot_env.py` 生成权限为 `0600` 的 `.env.dockpilot`；不要手工维护或将其提交。
+生产必须只使用 `scripts/prepare_dockpilot_env.py` 创建权限为 `0600` 的 `.env.dockpilot`；不要手工编辑 `.env.dockpilot`，也不要维护或提交该文件。
 
 ### DockPilot 纯内网离线部署
 
-JCEC 翻译中心采用四服务 Compose 离线包（Web、RQ worker、PostgreSQL、Redis），目标平台固定为 `linux/amd64`。部署服务器无需访问公网，也不会在运行时安装依赖。构建机项目根目录手工维护 `.env.dockpilot`，内容使用已经验证过的部署配置，权限固定为 `0600`，并由 Git 和 Docker 构建上下文忽略：
+JCEC 翻译中心采用四服务 Compose 离线包（Web、RQ worker、PostgreSQL、Redis），目标平台固定为 `linux/amd64`。部署服务器无需访问公网，也不会在运行时安装依赖。构建机项目根目录只可由生成器创建 `.env.dockpilot`，并由 Git 和 Docker 构建上下文忽略：
 
 ```bash
-chmod 600 .env.dockpilot
-
+scripts/prepare_dockpilot_env.py \\
+  --ldap-url ldaps://ldap.test.example:636 \\
+  --ldap-bind-dn 'CN=service,OU=services,DC=test,DC=example' \\
+  --secrets-file /run/secrets/jcec-dockpilot.env \\
+  --ldap-search-base 'OU=users,DC=test,DC=example' \\
+  --ldap-admin-users test-admin \\
+  --llm-base-url https://translation.test.example/v1 \\
+  --llm-model test-translation-model \\
+  --mineru-api-url https://mineru.test.example \\
+  --mineru-backend hybrid-engine
 DOCKPILOT_BIN=/path/to/dockpilot scripts/build_dockpilot_bundle.sh
 ```
+
+`--secrets-file` 必须是权限严格为 `0600` 的普通文件，且只含 `LDAP_BIND_PASSWORD`、`LLM_API_KEY`、`MINERU_API_KEY` 三个键；不要把密钥写入命令行、Shell 历史或文档。生成结果固定设置 `SESSION_HTTPS_ONLY=true`。输出路径的父目录必须预先存在且受控，输出路径的父目录不得使用符号链接。
 
 构建机无需连接 LDAP；打包只执行配置格式检查、镜像构建和架构检查，不启动项目服务。生成的 Compose 会展开这份环境配置，并固定映射宿主机 `10001` 到 Web 容器的 `8000`。当前发布版本为 `1.2.3`；最终产物上传到 DockPilot 的“Upload Compose”。完整说明见 [docs/DOCKPILOT_DEPLOYMENT.md](docs/DOCKPILOT_DEPLOYMENT.md)。
 
