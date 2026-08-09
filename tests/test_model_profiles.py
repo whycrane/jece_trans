@@ -8,6 +8,7 @@ from app import app
 from auth import current_user
 from core.model_profiles import get_profile, public_profiles, resolve_profile, role_limit
 from core.llm_client import LLMClient, _translation_cfg
+from core.service_capability_tests import run_capability
 from database import get_db
 from models import User
 
@@ -255,8 +256,11 @@ def _profile_client(db_session, fake):
         db_session.flush()
     app.dependency_overrides[get_db] = lambda: db_session
     app.dependency_overrides[current_user] = lambda: admin
-    original = app_module.llm
+    original = (app_module.llm, app_module.run_capability)
     app_module.llm = fake
+    async def injected_run(service, capability, cfg):
+        return await run_capability(service, capability, cfg, client=fake)
+    app_module.run_capability = injected_run
     return TestClient(app), original
 
 
@@ -308,7 +312,7 @@ def test_translation_profile_test_checks_connection_and_fixed_translation(db_ses
     try:
         response = client.post("/api/admin/profile-test/translation_model", json=_profile_body())
     finally:
-        app_module.llm = original
+        app_module.llm, app_module.run_capability = original
         app.dependency_overrides.clear()
 
     assert response.status_code == 200
@@ -324,7 +328,7 @@ def test_translation_profile_test_rejects_invalid_fixed_translation(db_session):
     try:
         response = client.post("/api/admin/profile-test/translation_model", json=_profile_body())
     finally:
-        app_module.llm = original
+        app_module.llm, app_module.run_capability = original
         app.dependency_overrides.clear()
 
     assert response.status_code == 200

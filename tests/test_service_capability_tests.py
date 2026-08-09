@@ -2,7 +2,9 @@ import asyncio
 from io import BytesIO
 from zipfile import ZipFile
 
+import httpx
 import pytest
+from pdf_trans.client import MinerUClient
 
 import core.service_capability_tests as capability_module
 from core.service_capability_tests import (
@@ -248,6 +250,101 @@ def test_mineru_parse_uses_vendored_tasks_client_with_saved_remote_backend(monke
     assert observed["runtime"].mineru_server_url == "http://gpu-inference:8000"
     assert observed["closed"] is True
     assert not hasattr(capability_module, "parse_mineru_document")
+
+
+def test_default_translation_capability_uses_pdf_trans_translator_and_closes_it(monkeypatch):
+    observed = {}
+
+    class Translator:
+        def __enter__(self):
+            observed["entered"] = True
+            return self
+
+        def __exit__(self, *_args):
+            observed["closed"] = True
+
+        def translate(self, source):
+            observed.setdefault("sources", []).append(source)
+            return "泵 P-101 的设计压力为 1.6 MPa。" if source != "test" else "连接成功"
+
+    monkeypatch.setattr(capability_module, "build_translator", lambda runtime: Translator())
+    cfg = _cfg()
+    cfg["model_profiles"]["mineru_api"]["enabled"] = False
+    result = asyncio.run(run_capability("openai", "translation", cfg))
+
+    assert result.ok is True
+    assert observed["entered"] and observed["closed"]
+    assert observed["sources"] == [TRANSLATION_SAMPLE]
+
+
+def test_mock_mode_cannot_mark_pdf_translation_capability_ready():
+    client = _TextOnlyClient(["不应调用"])
+    cfg = _cfg()
+    cfg["use_mock"] = True
+
+    result = asyncio.run(run_capability("openai", "translation", cfg, client=client))
+
+    assert result.ok is False
+    assert "模拟模式" in result.error
+    assert client.calls == []
+
+
+def test_mineru_parse_runs_actual_vendored_tasks_transport(monkeypatch):
+    archive = BytesIO()
+    with ZipFile(archive, "w") as result:
+        result.writestr("result_content_list.json", "[]")
+    statuses = iter(["processing", "completed"])
+    requests = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append((request.method, request.url.path, request.read()))
+        if request.method == "POST":
+            body = requests[-1][2]
+            assert request.url.path == "/tasks"
+            assert b'hybrid-http-client' in body
+            assert b'http://gpu.internal:8000' in body
+            return httpx.Response(202, json={
+                "task_id": "capability-task",
+                "status_url": "http://mineru.internal:7100/tasks/capability-task",
+                "result_url": "http://mineru.internal:7100/tasks/capability-task/result",
+            })
+        if request.url.path.endswith("/result"):
+            return httpx.Response(200, content=archive.getvalue(), headers={"content-type": "application/zip"})
+        return httpx.Response(200, json={"status": next(statuses)})
+
+    def build(runtime, *, cancelled, status_callback):
+        return MinerUClient(
+            svr_url=runtime.mineru_base_url,
+            backend=runtime.mineru_backend,
+            server_url=runtime.mineru_server_url,
+            http_client=httpx.Client(transport=httpx.MockTransport(handler)),
+            sleep=lambda _seconds: None,
+            headers={"Authorization": f"Bearer {runtime.mineru_api_key}"},
+            cancelled=cancelled,
+            status_callback=status_callback,
+            task_timeout_seconds=runtime.mineru_timeout,
+        )
+
+    monkeypatch.setattr(capability_module, "build_mineru_client", build)
+    cfg = _cfg()
+    cfg["model_profiles"]["mineru_api"].update(
+        base_url="http://mineru.internal:7100",
+        backend="hybrid-http-client",
+        server_url="http://gpu.internal:8000",
+        timeout=1800,
+        concurrency=1,
+    )
+    cfg["model_profiles"]["translation_model"].update(timeout=120, concurrency=2)
+
+    result = asyncio.run(run_capability("mineru", "parse", cfg))
+
+    assert result.ok is True
+    assert [(method, path) for method, path, _body in requests] == [
+        ("POST", "/tasks"),
+        ("GET", "/tasks/capability-task"),
+        ("GET", "/tasks/capability-task"),
+        ("GET", "/tasks/capability-task/result"),
+    ]
 
 
 def test_capability_failure_is_safe_and_bounded(monkeypatch):

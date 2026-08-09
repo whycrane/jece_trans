@@ -30,6 +30,7 @@ from core.model_profiles import (
     get_profile,
     public_profiles,
 )
+from core.service_urls import normalize_optional_service_url
 from core.service_capability_tests import profile_role, run_capability
 from auth import AuthenticationRequired, current_admin, current_user
 from database import get_db, init_db
@@ -502,7 +503,9 @@ def _resolve(body: dict) -> dict:
             if item.get("base_url"):
                 item["base_url"] = _normalize_profile_url(role, item["base_url"])
             if role == "mineru_api" and item.get("server_url"):
-                item["server_url"] = str(item["server_url"]).strip().rstrip("/")
+                item["server_url"] = normalize_optional_service_url(
+                    item["server_url"], "mineru_api.server_url"
+                )
             merged[role] = item
         cfg["model_profiles"] = merged
     resolved = config_store.normalize_runtime(cfg)
@@ -510,7 +513,7 @@ def _resolve(body: dict) -> dict:
 
 
 def _normalize_profile_url(role: str, base_url: str) -> str:
-    value = (base_url or "").strip().rstrip("/")
+    value = normalize_optional_service_url(base_url, f"{role}.base_url")
     if role == "mineru_api":
         return value
     return _normalize_base_url(value)
@@ -602,8 +605,11 @@ async def _service_test_response(service: str, capability: str, body: dict) -> d
         role = profile_role(service, capability)
     except ValueError as err:
         raise HTTPException(404, str(err)) from err
-    cfg = _resolve(body)
-    result = await run_capability(service, capability, cfg, client=llm)
+    try:
+        cfg = _resolve(body)
+    except ValueError as err:
+        raise HTTPException(400, str(err)) from err
+    result = await run_capability(service, capability, cfg)
     profile = _capability_fingerprint_profile(role, cfg)
     config_store.record_service_test(
         role,

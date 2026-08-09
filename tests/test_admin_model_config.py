@@ -165,6 +165,25 @@ def test_runtime_profile_settings_are_strictly_validated(
         config_store.save({"model_profiles": cfg["model_profiles"]})
 
 
+@pytest.mark.parametrize("field", ["base_url", "server_url"])
+def test_runtime_profile_urls_reject_credentials_and_malformed_values(tmp_path, monkeypatch, field):
+    _use_store(tmp_path, monkeypatch)
+    cfg = config_store.get()
+    cfg["model_profiles"]["mineru_api"].update(
+        enabled=True,
+        backend="hybrid-http-client",
+        base_url="http://mineru.internal:7100",
+        server_url="http://gpu.internal:8000",
+    )
+    cfg["model_profiles"]["mineru_api"][field] = "http://user:secret@bad.internal:0/?x=1"
+
+    with pytest.raises(ValueError) as error:
+        config_store.save({"model_profiles": cfg["model_profiles"]})
+
+    assert "secret" not in str(error.value)
+    assert "bad.internal" not in str(error.value)
+
+
 @pytest.mark.parametrize("role", ["mineru_api", "translation_model"])
 @pytest.mark.parametrize("value", [True, None, "bad", 0, -1, math.nan, math.inf, -math.inf])
 def test_runtime_limits_reject_invalid_timeouts_in_normalize_and_save(

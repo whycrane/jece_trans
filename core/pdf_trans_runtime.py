@@ -18,6 +18,7 @@ from pdf_trans.translation_client import (
 )
 from pdf_trans import workflow
 from pdf_trans.workflow import WorkflowResult
+from core.service_urls import normalize_service_url
 
 PDF_TRANS_UPSTREAM_COMMIT = "0257013a096d2a1157160f6bb038d9207784a874"
 PDF_TRANS_PIPELINE_VERSION = (
@@ -41,6 +42,18 @@ class PdfTransRuntimeConfig:
     translation_enable_thinking: bool | None
 
 
+@dataclass(frozen=True)
+class TranslationRuntimeConfig:
+    """The translation half of the PDF runtime, usable for its own readiness test."""
+
+    translation_base_url: str
+    translation_api_key: str
+    translation_model: str
+    translation_timeout: float
+    translation_concurrency: int
+    translation_enable_thinking: bool | None
+
+
 def _profile(cfg: dict, role: str) -> dict:
     profiles = cfg.get("model_profiles")
     if not isinstance(profiles, dict) or not isinstance(profiles.get(role), dict):
@@ -53,6 +66,13 @@ def _required_text(profile: dict, field: str) -> str:
     if not isinstance(value, str) or not value.strip():
         raise ValueError(f"{field} 不能为空")
     return value.strip().rstrip("/")
+
+
+def _required_url(profile: dict, field: str, label: str) -> str:
+    value = profile.get(field)
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{field} 不能为空")
+    return normalize_service_url(value, label)
 
 
 def _positive_timeout(profile: dict, field: str) -> float:
@@ -75,12 +95,32 @@ def _positive_concurrency(profile: dict, field: str) -> int:
     return value
 
 
+def translation_runtime_from_config(cfg: dict) -> TranslationRuntimeConfig:
+    """Validate only the active translation role without requiring MinerU readiness."""
+    translation = _profile(cfg, "translation_model")
+    if translation.get("enabled") is not True:
+        raise ValueError("翻译模型必须启用")
+    thinking = translation.get("enable_thinking")
+    if thinking is not None and type(thinking) is not bool:
+        raise ValueError("enable_thinking 只能是 bool 或 None")
+    return TranslationRuntimeConfig(
+        translation_base_url=_required_url(
+            translation, "base_url", "translation_model.base_url"
+        ),
+        translation_api_key=str(translation.get("api_key") or "").strip(),
+        translation_model=_required_text(translation, "model"),
+        translation_timeout=_positive_timeout(translation, "timeout"),
+        translation_concurrency=_positive_concurrency(translation, "concurrency"),
+        translation_enable_thinking=thinking,
+    )
+
+
 def runtime_from_config(cfg: dict) -> PdfTransRuntimeConfig:
     """Validate and freeze the two active runtime profiles without mutation."""
     mineru = _profile(cfg, "mineru_api")
-    translation = _profile(cfg, "translation_model")
-    if mineru.get("enabled") is not True or translation.get("enabled") is not True:
+    if mineru.get("enabled") is not True:
         raise ValueError("MinerU 和翻译模型必须启用")
+    translation_runtime = translation_runtime_from_config(cfg)
 
     mineru_backend = mineru.get("backend")
     if mineru_backend not in {"hybrid-engine", "hybrid-http-client"}:
@@ -89,27 +129,25 @@ def runtime_from_config(cfg: dict) -> PdfTransRuntimeConfig:
     if mineru_backend == "hybrid-http-client":
         if not isinstance(server_url, str) or not server_url.strip():
             raise ValueError("hybrid-http-client 模式下 server_url 不能为空")
-        normalized_server_url: str | None = server_url.strip().rstrip("/")
+        normalized_server_url: str | None = normalize_service_url(
+            server_url, "mineru_api.server_url"
+        )
     else:
         normalized_server_url = None
 
-    thinking = translation.get("enable_thinking")
-    if thinking is not None and type(thinking) is not bool:
-        raise ValueError("enable_thinking 只能是 bool 或 None")
-
     return PdfTransRuntimeConfig(
-        mineru_base_url=_required_text(mineru, "base_url"),
+        mineru_base_url=_required_url(mineru, "base_url", "mineru_api.base_url"),
         mineru_api_key=str(mineru.get("api_key") or "").strip(),
         mineru_backend=mineru_backend,
         mineru_server_url=normalized_server_url,
         mineru_timeout=_positive_timeout(mineru, "timeout"),
         mineru_concurrency=_positive_concurrency(mineru, "concurrency"),
-        translation_base_url=_required_text(translation, "base_url"),
-        translation_api_key=str(translation.get("api_key") or "").strip(),
-        translation_model=_required_text(translation, "model"),
-        translation_timeout=_positive_timeout(translation, "timeout"),
-        translation_concurrency=_positive_concurrency(translation, "concurrency"),
-        translation_enable_thinking=thinking,
+        translation_base_url=translation_runtime.translation_base_url,
+        translation_api_key=translation_runtime.translation_api_key,
+        translation_model=translation_runtime.translation_model,
+        translation_timeout=translation_runtime.translation_timeout,
+        translation_concurrency=translation_runtime.translation_concurrency,
+        translation_enable_thinking=translation_runtime.translation_enable_thinking,
     )
 
 
@@ -136,7 +174,9 @@ def build_mineru_client(
     )
 
 
-def build_translator(runtime: PdfTransRuntimeConfig) -> OpenAICompatibleTranslator:
+def build_translator(
+    runtime: PdfTransRuntimeConfig | TranslationRuntimeConfig,
+) -> OpenAICompatibleTranslator:
     """Build the vendored OpenAI-compatible text translator."""
     return OpenAICompatibleTranslator(
         base_url=runtime.translation_base_url,

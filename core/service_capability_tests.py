@@ -15,10 +15,14 @@ from urllib.parse import urlsplit, urlunsplit
 import fitz
 
 import config_store
-from core.llm_client import llm
 from core.mineru_client import health_check as mineru_health
 from core.model_profiles import get_profile
-from core.pdf_trans_runtime import build_mineru_client, runtime_from_config
+from core.pdf_trans_runtime import (
+    build_mineru_client,
+    build_translator,
+    runtime_from_config,
+    translation_runtime_from_config,
+)
 from pdf_trans.archive import extract_zip, find_content_list
 
 _ROLE_BY_CAPABILITY = {
@@ -137,6 +141,10 @@ async def _connectivity_test(cfg: dict, client) -> str:
 
 async def _translation_test(cfg: dict, client) -> str:
     translated = await _translate_text(_TRANSLATION_SAMPLE, cfg, client)
+    return _validate_translation(translated)
+
+
+def _validate_translation(translated: str) -> str:
     if not translated:
         raise RuntimeError("翻译模型未返回有效内容")
     if translated == _TRANSLATION_SAMPLE:
@@ -158,6 +166,21 @@ async def _translation_test(cfg: dict, client) -> str:
         if token not in translated:
             raise RuntimeError(f"译文未完整保留{label}")
     return "英译中通过，工程位号、数值和单位保留"
+
+
+def _runtime_translation_test(cfg: dict, capability: str) -> str:
+    """Run the same vendored translator configured for production PDF work."""
+    source = "test" if capability == "connectivity" else _TRANSLATION_SAMPLE
+    try:
+        with build_translator(translation_runtime_from_config(cfg)) as translator:
+            translated = str(translator.translate(source) or "").strip()
+    except Exception as err:
+        raise ModelRequestFailure(_safe_model_request_error(err)) from None
+    if capability == "connectivity":
+        if not translated:
+            raise RuntimeError("翻译模型未返回有效内容")
+        return "模型请求成功"
+    return _validate_translation(translated)
 
 
 def _tasks_parse_test(source: Path, output_dir: Path, cfg: dict) -> int:
@@ -190,9 +213,15 @@ async def _run(service: str, capability: str, cfg: dict, client) -> str:
     profile = get_profile(role, cfg)
     if not profile.get("enabled"):
         raise RuntimeError("该模型或服务尚未启用")
+    if service == "openai" and cfg.get("use_mock"):
+        raise RuntimeError("模拟模式不能用于判定 PDF 翻译生产就绪")
     if service == "openai" and capability == "connectivity":
+        if client is None:
+            return await asyncio.to_thread(_runtime_translation_test, cfg, capability)
         return await _connectivity_test(cfg, client)
     if service == "openai" and capability == "translation":
+        if client is None:
+            return await asyncio.to_thread(_runtime_translation_test, cfg, capability)
         return await _translation_test(cfg, client)
     if service == "mineru" and capability == "health":
         result = await mineru_health(profile)
@@ -220,7 +249,7 @@ async def run_capability(
     capability: str,
     cfg: dict,
     *,
-    client=llm,
+    client=None,
 ) -> CapabilityResult:
     profile_role(service, capability)
     normalized = config_store.normalize_runtime(cfg)

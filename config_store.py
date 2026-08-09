@@ -15,6 +15,7 @@ from copy import deepcopy
 from datetime import datetime, timezone
 
 from config import CONFIG_PATH, LLM_DEFAULTS
+from core.service_urls import normalize_optional_service_url
 
 _ALLOWED = set(LLM_DEFAULTS.keys())
 _lock = threading.Lock()
@@ -163,13 +164,17 @@ def _normalize(cfg: dict) -> None:
         item["enabled"] = bool(item.get("enabled"))
         item["timeout"] = _normalize_timeout(role, item.get("timeout"))
         item["concurrency"] = _normalize_concurrency(role, item.get("concurrency"))
+        item["base_url"] = normalize_optional_service_url(
+            item.get("base_url"), f"{role}.base_url"
+        )
         if role == "mineru_api":
             backend = item.get("backend", "hybrid-engine")
             if backend not in {"hybrid-engine", "hybrid-http-client"}:
                 raise ValueError("MinerU backend 仅支持 hybrid-engine 或 hybrid-http-client")
             item["backend"] = backend
-            server_url = item.get("server_url")
-            item["server_url"] = str(server_url or "").strip().rstrip("/")
+            item["server_url"] = normalize_optional_service_url(
+                item.get("server_url"), f"{role}.server_url"
+            )
             if (
                 item["enabled"]
                 and backend == "hybrid-http-client"

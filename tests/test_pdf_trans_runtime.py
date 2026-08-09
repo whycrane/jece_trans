@@ -99,6 +99,26 @@ def test_runtime_requires_server_url_only_for_remote_mineru_backend():
         runtime_from_config(cfg)
 
 
+@pytest.mark.parametrize(
+    ("role", "field", "value"),
+    [
+        ("translation_model", "base_url", "http://user:secret@llm.internal/v1"),
+        ("translation_model", "base_url", " http://llm.internal/v1"),
+        ("mineru_api", "base_url", "http://mineru.internal:0"),
+        ("mineru_api", "server_url", "http://gpu.internal/path?token=secret"),
+    ],
+)
+def test_runtime_rejects_invalid_service_urls_without_echoing_them(role, field, value):
+    cfg = _cfg()
+    cfg["model_profiles"][role][field] = value
+
+    with pytest.raises(ValueError) as error:
+        runtime_from_config(cfg)
+
+    assert "secret" not in str(error.value)
+    assert "llm.internal" not in str(error.value)
+
+
 def test_mineru_client_uses_runtime_values_and_optional_bearer_header(monkeypatch):
     captured = {}
 
