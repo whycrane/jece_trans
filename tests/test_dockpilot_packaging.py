@@ -146,6 +146,34 @@ def test_dockerfile_installs_office_runtime_for_non_root_user():
     assert "pip install" not in entrypoint
 
 
+def test_active_pdf_trans_deployment_contract():
+    dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
+    environment = (ROOT / ".env.example").read_text(encoding="utf-8")
+    active_documents = {
+        relative: (ROOT / relative).read_text(encoding="utf-8")
+        for relative in (
+            "README.md",
+            "docs/DOCKPILOT_DEPLOYMENT.md",
+            "AGENTS.md",
+            "CLAUDE.md",
+        )
+    }
+
+    assert "nodejs" in dockerfile
+    assert "MINERU_API_URL=http://mineru.internal:7100" in environment
+    assert "MINERU_BACKEND=hybrid-engine" in environment
+    assert "MINERU_SERVER_URL=" in environment
+    assert "hybrid-http-client" in environment
+    for text in active_documents.values():
+        assert "pdf_trans" in text
+        assert "/tasks" in text
+        assert "status_url" in text and "result_url" in text
+        assert "translated_content_list.json" in text
+        assert "DocumentIR" in text
+        assert "本地 PyMuPDF 只读取页数、尺寸并生成失败页预览与对比导航" in text
+        assert "/file_parse" not in text
+
+
 def test_deployment_env_is_ignored():
     ignored = set((ROOT / ".gitignore").read_text(encoding="utf-8").splitlines())
     docker_ignored = set((ROOT / ".dockerignore").read_text(encoding="utf-8").splitlines())

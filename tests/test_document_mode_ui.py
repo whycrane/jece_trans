@@ -89,6 +89,15 @@ def test_active_docs_describe_full_mineru_plain_text_translation_contract():
         assert all(vendor_name.lower() not in text.lower() for text in documents.values())
 
 
+def test_active_docs_keep_non_pdf_phase_one_contract_accurate():
+    for relative in ("README.md", "docs/DOCKPILOT_DEPLOYMENT.md", "AGENTS.md", "CLAUDE.md"):
+        text = (ROOT / relative).read_text(encoding="utf-8")
+        assert "DOCX/TXT/MD" in text
+        assert "现有本地 DocumentIR 路径" in text
+        assert "右侧译文" in text and "左侧" in text
+        assert "图片" in text and "不翻译" in text
+
+
 def test_docx_has_single_layout_word_contract_and_pdf_modes_are_grouped():
     template = (ROOT / "web/templates/document.html").read_text(encoding="utf-8")
     script = (ROOT / "web/static/app.js").read_text(encoding="utf-8")
