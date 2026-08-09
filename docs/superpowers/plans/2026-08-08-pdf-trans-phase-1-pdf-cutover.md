@@ -47,7 +47,7 @@ The repository already contains unrelated unstaged edits. Every task must:
 - Create: `tests/pdf_trans_upstream/test_vendor_snapshot.py`
 - Create: selected `tests/pdf_trans_upstream/test_*.py`
 
-- [ ] **Step 1: Write the failing snapshot test**
+- [x] **Step 1: Write the failing snapshot test**
 
 Create `tests/pdf_trans_upstream/test_vendor_snapshot.py`:
 
@@ -70,7 +70,7 @@ def test_vendored_pdf_trans_snapshot_has_provenance_and_validator():
     assert (package / "web/static/vendor/katex/katex.min.js").is_file()
 ```
 
-- [ ] **Step 2: Run the snapshot test and verify the package is absent**
+- [x] **Step 2: Run the snapshot test and verify the package is absent**
 
 Run:
 
@@ -80,7 +80,7 @@ Run:
 
 Expected: collection fails with `ModuleNotFoundError: No module named 'pdf_trans'`.
 
-- [ ] **Step 3: Import the upstream package mechanically**
+- [x] **Step 3: Import the upstream package mechanically**
 
 From the inspected upstream clone, copy only root package files, not `pdf_trans.web`:
 
@@ -105,7 +105,7 @@ Create `pdf_trans/UPSTREAM.md` with this exact contract:
 JCEC integration lives outside this package. Local changes inside this package are limited to cancellation/progress hooks, runtime configuration injection, same-origin URL validation, secret-safe errors, HTTP proxy isolation, and bounded ZIP extraction. KaTeX assets retain their upstream MIT license. The source repository does not expose a project-level license in the inspected snapshot; do not add an invented license claim.
 ```
 
-- [ ] **Step 4: Copy selected upstream tests without rewriting their assertions**
+- [x] **Step 4: Copy selected upstream tests without rewriting their assertions**
 
 Copy these files into `tests/pdf_trans_upstream/`:
 
@@ -140,7 +140,7 @@ source = (
 ).read_text(encoding="utf-8")
 ```
 
-- [ ] **Step 5: Run the imported core suite**
+- [x] **Step 5: Run the imported core suite**
 
 Run:
 
@@ -150,7 +150,7 @@ Run:
 
 Expected: all imported upstream tests pass before JCEC-specific changes.
 
-- [ ] **Step 6: Commit only the new upstream snapshot**
+- [x] **Step 6: Commit only the new upstream snapshot**
 
 ```bash
 git add pdf_trans tests/pdf_trans_upstream
@@ -167,7 +167,7 @@ git commit -m "feat: vendor pdf-trans core snapshot"
 - Modify: `pdf_trans/translation.py`
 - Create: `tests/test_pdf_trans_transport.py`
 
-- [ ] **Step 1: Write failing bounded-archive and URL tests**
+- [x] **Step 1: Write failing bounded-archive and URL tests**
 
 Create `tests/test_pdf_trans_transport.py`:
 
@@ -223,7 +223,7 @@ def test_mineru_rejects_cross_origin_status_url(tmp_path: Path):
         client.submit(source)
 ```
 
-- [ ] **Step 2: Run the transport tests and verify missing contracts**
+- [x] **Step 2: Run the transport tests and verify missing contracts**
 
 Run:
 
@@ -233,7 +233,7 @@ Run:
 
 Expected: collection fails because `ArchiveLimits` and the new `limits` parameter do not exist.
 
-- [ ] **Step 3: Add bounded extraction**
+- [x] **Step 3: Add bounded extraction**
 
 Add this public contract to `pdf_trans/archive.py` and enforce it before writing any member:
 
@@ -252,7 +252,7 @@ def _is_symlink(info: ZipInfo) -> bool:
 
 Change `extract_zip` to accept `limits: ArchiveLimits = ArchiveLimits()`, reject member count, symlinks, oversized members, oversized totals, and abnormal compression ratios before creating output files. Keep all original path and reserved-name checks.
 
-- [ ] **Step 4: Restrict MinerU result URLs and transport behavior**
+- [x] **Step 4: Restrict MinerU result URLs and transport behavior**
 
 Add to `pdf_trans/client.py`:
 
@@ -270,7 +270,7 @@ def _same_origin(base_url: str, candidate: str) -> bool:
 
 Validate both returned URLs before creating `TaskSubmission`. Default clients must use `trust_env=False` and `follow_redirects=False`. Add optional constructor arguments `headers: dict[str, str] | None`, `task_timeout_seconds: float`, `cancelled: Callable[[], bool]`, and `status_callback: Callable[[str], None]`; send headers on every request, check cancellation before each request and sleep, and invoke the callback with every accepted status.
 
-- [ ] **Step 5: Add workflow progress and cancellation hooks without changing defaults**
+- [x] **Step 5: Add workflow progress and cancellation hooks without changing defaults**
 
 Define in `pdf_trans/workflow.py`:
 
@@ -291,11 +291,11 @@ def _progress(callback: ProgressCallback | None, stage: str, done: int, total: i
 
 Extend `process_pdf`, `_process_pdf_stages`, `_run_translation`, and `translate_content_list_file` with optional `progress=None` and `cancelled=None`. Check cancellation between every stage, during MinerU polling, before scheduling translation work, while collecting futures, before rendering, and before returning. Existing callers that omit hooks must retain upstream behavior.
 
-- [ ] **Step 6: Disable environment proxy inheritance in the translation client**
+- [x] **Step 6: Disable environment proxy inheritance in the translation client**
 
 Construct the default `httpx.Client` in `pdf_trans/translation_client.py` with `trust_env=False` and `follow_redirects=False`. Preserve explicit injected clients in tests.
 
-- [ ] **Step 7: Run upstream and security tests**
+- [x] **Step 7: Run upstream and security tests**
 
 Run:
 
@@ -305,7 +305,7 @@ Run:
 
 Expected: all tests pass; old upstream tests demonstrate backward-compatible default signatures.
 
-- [ ] **Step 8: Commit the bounded transport changes**
+- [x] **Step 8: Commit the bounded transport changes**
 
 ```bash
 git add pdf_trans/archive.py pdf_trans/client.py pdf_trans/translation_client.py pdf_trans/workflow.py pdf_trans/translation.py tests/test_pdf_trans_transport.py
@@ -327,7 +327,7 @@ git commit -m "fix: harden pdf-trans runtime transport"
 - Modify: `tests/test_admin_model_config.py`
 - Modify: `tests/test_model_profiles.py`
 
-- [ ] **Step 1: Write failing runtime-construction tests**
+- [x] **Step 1: Write failing runtime-construction tests**
 
 Create `tests/test_pdf_trans_runtime.py`:
 
@@ -380,7 +380,7 @@ def test_runtime_requires_tasks_backend_configuration():
         raise AssertionError("hybrid-http-client 必须要求独立 server_url")
 ```
 
-- [ ] **Step 2: Run tests and verify the adapter is absent**
+- [x] **Step 2: Run tests and verify the adapter is absent**
 
 Run:
 
@@ -390,7 +390,7 @@ Run:
 
 Expected: import fails for `core.pdf_trans_runtime`.
 
-- [ ] **Step 3: Implement immutable runtime mapping**
+- [x] **Step 3: Implement immutable runtime mapping**
 
 Create `core/pdf_trans_runtime.py` with this public interface:
 
@@ -433,7 +433,7 @@ def run_pdf_translation(source: Path, work_dir: Path, cfg: dict, *, progress, ca
 
 Use `role_limit` in the async worker wrapper, not inside synchronous upstream code. The adapter must never read secrets from environment variables.
 
-- [ ] **Step 4: Add explicit MinerU async configuration fields**
+- [x] **Step 4: Add explicit MinerU async configuration fields**
 
 Change the default `mineru_api` profile to include:
 
@@ -452,7 +452,7 @@ Change the default `mineru_api` profile to include:
 
 Allow `server_url` and `enable_thinking` in `config_store` normalization and public masked profiles. Validate backend enum and require `server_url` only for `hybrid-http-client`.
 
-- [ ] **Step 5: Update admin form and API tests**
+- [x] **Step 5: Update admin form and API tests**
 
 Add MinerU backend and remote inference URL fields to `web/templates/admin.html` and wire IDs `mineru-backend` and `mineru-server-url` in `web/static/admin_models.js`. Update admin tests to assert:
 
@@ -463,7 +463,7 @@ assert body["model_profiles"]["mineru_api"]["server_url"] == "http://gpu.interna
 
 The MinerU capability test must target `/tasks`; no `/file_parse` request is permitted for new PDF capability tests.
 
-- [ ] **Step 6: Run focused configuration tests**
+- [x] **Step 6: Run focused configuration tests**
 
 Run:
 
@@ -473,7 +473,7 @@ Run:
 
 Expected: all pass.
 
-- [ ] **Step 7: Commit only new adapter/configuration hunks**
+- [x] **Step 7: Commit only new adapter/configuration hunks**
 
 Stage the new files directly. For already dirty files use interactive hunk staging and verify the cached diff before committing:
 
@@ -492,7 +492,7 @@ git commit -m "feat: configure pdf-trans runtime"
 - Create: `tests/test_delivery_projection.py`
 - Create: `tests/test_comparison_manifest.py`
 
-- [ ] **Step 1: Write failing projection tests**
+- [x] **Step 1: Write failing projection tests**
 
 Create `tests/test_delivery_projection.py` with fixtures containing text, a cross-page text item, HTML table, image caption, equation, and one failed item. Assert:
 
@@ -526,7 +526,7 @@ assert "asset_root" not in str(manifest)
 assert "/private/" not in str(manifest)
 ```
 
-- [ ] **Step 2: Run projection tests and verify modules are absent**
+- [x] **Step 2: Run projection tests and verify modules are absent**
 
 Run:
 
@@ -536,7 +536,7 @@ Run:
 
 Expected: imports fail.
 
-- [ ] **Step 3: Implement delivery projection**
+- [x] **Step 3: Implement delivery projection**
 
 Create `core/delivery_projection.py` with public function:
 
@@ -573,7 +573,7 @@ Rules are deterministic:
 - source pages come from `source_page_indices`, falling back to `page_idx`;
 - missing PDF pages receive the fixed original-page fallback block.
 
-- [ ] **Step 4: Implement comparison manifest projection**
+- [x] **Step 4: Implement comparison manifest projection**
 
 Create `core/comparison_manifest.py` with:
 
@@ -595,7 +595,7 @@ def write_comparison_manifest(path: Path, manifest: dict) -> Path:
 
 Whitelist all output keys. Store asset references only as normalized relative paths. The writer uses a sibling temporary file and `os.replace`.
 
-- [ ] **Step 5: Run projection and existing exporter tests**
+- [x] **Step 5: Run projection and existing exporter tests**
 
 Run:
 
@@ -605,7 +605,7 @@ Run:
 
 Expected: all selected tests pass.
 
-- [ ] **Step 6: Commit the pure projection boundary**
+- [x] **Step 6: Commit the pure projection boundary**
 
 ```bash
 git add core/delivery_projection.py core/comparison_manifest.py tests/test_delivery_projection.py tests/test_comparison_manifest.py
@@ -622,7 +622,7 @@ git commit -m "feat: project pdf-trans delivery data"
 - Modify: `tests/test_docx_library.py`
 - Modify: `tests/test_document_pipeline.py`
 
-- [ ] **Step 1: Write a failing end-to-end worker contract**
+- [x] **Step 1: Write a failing end-to-end worker contract**
 
 Create `tests/test_pdf_trans_worker.py`. Build a database PDF translation task, monkeypatch `worker.run_pdf_translation` to write a realistic `translated_content_list.json` and `rendered.md`, and make legacy functions fail if called:
 
@@ -645,7 +645,7 @@ assert (Path(version.translated_ir_path).parent / "translated_content_list.json"
 assert (Path(version.translated_ir_path).parent / "comparison_manifest.json").is_file()
 ```
 
-- [ ] **Step 2: Run the worker test and verify it fails on the old path**
+- [x] **Step 2: Run the worker test and verify it fails on the old path**
 
 Run:
 
@@ -655,7 +655,7 @@ Run:
 
 Expected: failure because worker still calls `build_document_ir`.
 
-- [ ] **Step 3: Add a PDF-only orchestration branch**
+- [x] **Step 3: Add a PDF-only orchestration branch**
 
 In `worker.run_document_task_async`, replace only the `suffix == ".pdf"` parse/translate branch with this sequence:
 
@@ -701,7 +701,7 @@ write_comparison_manifest(
 
 Keep the non-PDF branch unchanged. Save derived `locked_english_ir.json` and `translated_ir.json` only after the authoritative content list exists. Generate exports from the derived IR exactly as today.
 
-- [ ] **Step 4: Record canonical artifact metadata**
+- [x] **Step 4: Record canonical artifact metadata**
 
 Add to PDF version stats:
 
@@ -717,11 +717,11 @@ stats.update({
 
 All paths in public stats are relative names. Preserve existing quality, page summary, package and storage-reference fields.
 
-- [ ] **Step 5: Make version signatures identify the new engine**
+- [x] **Step 5: Make version signatures identify the new engine**
 
 Add a PDF engine/prompt version constant based on the upstream commit. New PDF task signatures must change when the upstream commit, translator prompt, MinerU backend, server URL, or adapter version changes. Exclude API keys from fingerprints.
 
-- [ ] **Step 6: Run worker, task, export, and non-PDF regressions**
+- [x] **Step 6: Run worker, task, export, and non-PDF regressions**
 
 Run:
 
@@ -731,7 +731,7 @@ Run:
 
 Expected: new PDF tests and existing DOCX/TXT/MD tests pass; no new PDF task calls a legacy parse/translation function.
 
-- [ ] **Step 7: Stage only worker-cutover hunks and commit**
+- [x] **Step 7: Stage only worker-cutover hunks and commit**
 
 ```bash
 git add tests/test_pdf_trans_worker.py
@@ -750,7 +750,7 @@ git commit -m "feat: cut pdf tasks over to pdf-trans"
 - Create: `tests/test_pdf_comparison_reader.py`
 - Create: `tests/js/test_library_reader.js`
 
-- [ ] **Step 1: Write failing API and JavaScript contracts**
+- [x] **Step 1: Write failing API and JavaScript contracts**
 
 Create `tests/test_pdf_comparison_reader.py` to store a completed version with `stats["comparison_manifest"]`, then assert:
 
@@ -790,7 +790,7 @@ test("right-side navigation writes a PDF fragment", () => {
 });
 ```
 
-- [ ] **Step 2: Run reader tests and verify the old IR payload fails**
+- [x] **Step 2: Run reader tests and verify the old IR payload fails**
 
 Run:
 
@@ -801,7 +801,7 @@ node --test tests/js/*.js
 
 Expected: API assertion fails because the old `blocks/pages` payload is returned.
 
-- [ ] **Step 3: Add manifest-first API loading with legacy fallback**
+- [x] **Step 3: Add manifest-first API loading with legacy fallback**
 
 In the existing read endpoint:
 
@@ -819,15 +819,15 @@ return _public_reader_payload(DocumentIR.load(Path(version.translated_ir_path)))
 
 `trusted_version_artifact` must reject absolute paths, `..`, symlinks and files outside the version directory. `public_comparison_manifest` must rebuild a field whitelist rather than returning raw JSON.
 
-- [ ] **Step 4: Render manifest units in the existing reader shell**
+- [x] **Step 4: Render manifest units in the existing reader shell**
 
 Keep the source iframe on the left. Add a manifest renderer in `library_reader.js` that creates page sections from `source_pages`, renders source and translated spans, table cells, equations, images and warnings, and attaches `data-source-pages`. The visible right-side page or clicked unit drives `createPdfSynchronizer.showPdfPage`; no handler on the iframe drives the right pane.
 
-- [ ] **Step 5: Add responsive source/translation tabs**
+- [x] **Step 5: Add responsive source/translation tabs**
 
 At widths below 1050px, do not permanently hide the source pane. Add two buttons with `data-reader-pane="source"` and `data-reader-pane="translation"`; default to translation and switch visibility without reloading either pane. Desktop remains outline/source/translation.
 
-- [ ] **Step 6: Run reader API, JS, permissions, and security tests**
+- [x] **Step 6: Run reader API, JS, permissions, and security tests**
 
 Run:
 
@@ -838,7 +838,7 @@ node --test tests/js/*.js
 
 Expected: all pass.
 
-- [ ] **Step 7: Commit only reader-related hunks**
+- [x] **Step 7: Commit only reader-related hunks**
 
 ```bash
 git add tests/test_pdf_comparison_reader.py
@@ -860,7 +860,7 @@ git commit -m "feat: add pdf source comparison reader"
 - Modify: `tests/test_document_mode_ui.py`
 - Modify: `tests/test_service_capability_tests.py`
 
-- [ ] **Step 1: Write failing deployment-contract tests**
+- [x] **Step 1: Write failing deployment-contract tests**
 
 Extend packaging/UI tests with exact assertions:
 
@@ -877,7 +877,7 @@ def test_active_pdf_trans_deployment_contract():
     assert "/file_parse" not in active_pdf_contract_text
 ```
 
-- [ ] **Step 2: Run the deployment tests and verify they fail**
+- [x] **Step 2: Run the deployment tests and verify they fail**
 
 Run:
 
@@ -887,7 +887,7 @@ Run:
 
 Expected: failures for missing Node.js and `/tasks` documentation.
 
-- [ ] **Step 3: Add Node.js and active configuration documentation**
+- [x] **Step 3: Add Node.js and active configuration documentation**
 
 Add `nodejs` to the existing apt install line. Document these non-secret settings:
 
@@ -899,7 +899,7 @@ MINERU_SERVER_URL=
 
 Update active docs and rule files to state that new PDF tasks use the pinned `pdf_trans` `/tasks` workflow, no historical parse cache, images remain untranslated, and comparison is post-translation. Remove active claims that `/file_parse` or the legacy PDF translator is current; historical specs remain untouched.
 
-- [ ] **Step 4: Verify version-source consistency without building Docker**
+- [x] **Step 4: Verify version-source consistency without building Docker**
 
 Run:
 
@@ -909,7 +909,7 @@ Run:
 
 Expected: pass. Do not build an offline image during this task.
 
-- [ ] **Step 5: Stage only the documentation/dependency hunks and commit**
+- [x] **Step 5: Stage only the documentation/dependency hunks and commit**
 
 ```bash
 git add -p Dockerfile .env.example README.md docs/DOCKPILOT_DEPLOYMENT.md AGENTS.md CLAUDE.md tests/test_dockpilot_packaging.py tests/test_document_mode_ui.py tests/test_service_capability_tests.py
@@ -925,22 +925,44 @@ git commit -m "docs: activate pdf-trans pdf workflow"
 - Modify: `tests/test_document_quality.py`
 - Modify: `docs/superpowers/plans/2026-08-08-pdf-trans-phase-1-pdf-cutover.md`
 
-- [ ] **Step 1: Add a static legacy-path test**
+- [x] **Step 1: Add a static legacy-path test**
 
-Add this source-level assertion to `tests/test_enterprise_pipeline.py`; the runtime proof remains the monkeypatched task test from Task 5:
+Add an AST-based source assertion to `tests/test_enterprise_pipeline.py`; the runtime proof remains the monkeypatched task test from Task 5:
 
 ```python
-def test_new_pdf_worker_routes_to_pdf_trans_runtime():
-    source = Path("worker.py").read_text(encoding="utf-8")
-    assert "run_pdf_translation" in source
-    pdf_branch = source[source.index('if suffix == ".pdf"'):]
-    assert "await build_document_ir(" not in pdf_branch
-    assert "await translate_pdf_ir(" not in pdf_branch
+tree = ast.parse(worker_path.read_text(encoding="utf-8"))
+function = next(
+    node for node in tree.body
+    if isinstance(node, ast.AsyncFunctionDef)
+    and node.name == "run_document_task_async"
+)
+pdf_branch = _guarded_branch(function, "pdf_document", "run_pdf_translation")
+function_nodes = list(ast.walk(function))
+non_pdf_nodes = set(ast.walk(ast.Module(body=pdf_branch.orelse, type_ignores=[])))
+legacy_calls = [
+    node for node in function_nodes
+    if isinstance(node, ast.Call)
+    and _called_function_name(node) in {"build_document_ir", "translate_pdf_ir"}
+]
+assert legacy_calls
+assert all(
+    _called_function_name(node) == "build_document_ir"
+    and node in non_pdf_nodes
+    for node in legacy_calls
+)
+assert not any(
+    isinstance(node, ast.Constant)
+    and isinstance(node.value, str)
+    and "/file_parse" in node.value
+    for node in function_nodes
+)
 ```
+
+The structural helper must walk AST nodes rather than slice source strings. It must also prove that DOCX/TXT/MD retain `build_local_document_ir` plus the non-PDF `translate_ir` branch.
 
 Do not delete the old modules in phase 1 because old completed versions and non-PDF tests may still import compatibility constants.
 
-- [ ] **Step 2: Run the phase-focused suite**
+- [x] **Step 2: Run the phase-focused suite**
 
 Run:
 
@@ -961,7 +983,7 @@ node --test tests/js/*.js
 
 Expected: all pass.
 
-- [ ] **Step 3: Run mandatory repository validation**
+- [x] **Step 3: Run mandatory repository validation**
 
 Run:
 
@@ -972,7 +994,7 @@ Run:
 
 Expected: both commands exit 0. Do not suppress or waive failures.
 
-- [ ] **Step 4: Inspect secret and artifact leakage**
+- [x] **Step 4: Inspect secret and artifact leakage**
 
 Run:
 
@@ -984,7 +1006,7 @@ rg -n "(api_key|Authorization|Bearer)\s*[:=]\s*[^*\s]" pdf_trans core web tests 
 
 Expected: only variable names, masked fixtures, and deliberate test values; no real credentials, `data/`, task output, ZIP, or offline bundle is staged.
 
-- [ ] **Step 5: Mark completed checkboxes and commit the release-gate tests**
+- [x] **Step 5: Mark completed checkboxes and commit the release-gate tests**
 
 Update this plan's completed checkboxes only after the commands have actually passed, then stage the focused test/document hunks:
 

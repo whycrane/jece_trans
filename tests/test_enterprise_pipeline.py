@@ -1,3 +1,4 @@
+import ast
 import asyncio
 from pathlib import Path
 
@@ -38,6 +39,93 @@ def test_translation_batches_respect_configured_budget():
     batches = _make_batches(items, 300)
     assert len(batches) >= 3
     assert sorted(key for batch in batches for key in batch) == sorted(items)
+
+
+def _called_function_name(call: ast.Call) -> str:
+    if isinstance(call.func, ast.Name):
+        return call.func.id
+    if isinstance(call.func, ast.Attribute):
+        return call.func.attr
+    return ""
+
+
+def _guarded_branch(
+    function: ast.AsyncFunctionDef,
+    variable: str,
+    required_routed_callable: str,
+) -> ast.If:
+    candidates = []
+    for node in ast.walk(function):
+        if not (
+            isinstance(node, ast.If)
+            and isinstance(node.test, ast.Name)
+            and node.test.id == variable
+        ):
+            continue
+        for child in ast.walk(ast.Module(body=node.body, type_ignores=[])):
+            if not isinstance(child, ast.Call) or _called_function_name(child) != "to_thread":
+                continue
+            if (
+                child.args
+                and isinstance(child.args[0], ast.Name)
+                and child.args[0].id == required_routed_callable
+            ):
+                candidates.append(node)
+    assert len(candidates) == 1
+    return candidates[0]
+
+
+def test_new_pdf_worker_routes_only_to_pdf_trans_runtime():
+    worker_path = Path(__file__).resolve().parents[1] / "worker.py"
+    tree = ast.parse(worker_path.read_text(encoding="utf-8"), filename=str(worker_path))
+    functions = [
+        node for node in tree.body
+        if isinstance(node, ast.AsyncFunctionDef)
+        and node.name == "run_document_task_async"
+    ]
+    assert len(functions) == 1
+    function = functions[0]
+
+    pdf_branch = _guarded_branch(function, "pdf_document", "run_pdf_translation")
+    function_nodes = list(ast.walk(function))
+    non_pdf_nodes = set(ast.walk(ast.Module(body=pdf_branch.orelse, type_ignores=[])))
+    legacy_calls = [
+        node for node in function_nodes
+        if isinstance(node, ast.Call)
+        and _called_function_name(node) in {"build_document_ir", "translate_pdf_ir"}
+    ]
+    assert legacy_calls
+    assert all(
+        _called_function_name(node) == "build_document_ir"
+        and node in non_pdf_nodes
+        for node in legacy_calls
+    )
+    assert not any(
+        isinstance(node, ast.Constant)
+        and isinstance(node.value, str)
+        and "/file_parse" in node.value
+        for node in function_nodes
+    )
+
+    local_branch = _guarded_branch(function, "local_document", "build_local_document_ir")
+    assert local_branch is not pdf_branch
+    non_pdf_translation_branches = []
+    for node in function_nodes:
+        if not (
+            isinstance(node, ast.If)
+            and isinstance(node.test, ast.UnaryOp)
+            and isinstance(node.test.op, ast.Not)
+            and isinstance(node.test.operand, ast.Name)
+            and node.test.operand.id == "pdf_document"
+        ):
+            continue
+        if any(
+            isinstance(child, ast.Call)
+            and _called_function_name(child) == "translate_ir"
+            for child in ast.walk(ast.Module(body=node.body, type_ignores=[]))
+        ):
+            non_pdf_translation_branches.append(node)
+    assert len(non_pdf_translation_branches) == 1
 
 
 def test_translation_prompt_version_tracks_protected_token_retry_contract():
