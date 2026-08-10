@@ -13,6 +13,7 @@ import shutil
 import signal
 import stat
 import subprocess
+import sys
 import tempfile
 import time
 import zipfile
@@ -25,6 +26,7 @@ from core.ooxml_docx import scan_docx
 CancelledCb = Callable[[], bool]
 _POLL_SECONDS = 0.1
 _MAX_SOURCE_BYTES = 1024 * 1024 * 1024
+_MACOS_NETWORK_PROFILE = "(version 1) (allow default) (deny network-outbound (remote ip))"
 
 
 def _cancelled(callback: CancelledCb | None) -> None:
@@ -158,15 +160,33 @@ def _run(command: list[str], env: dict[str, str], timeout: float, cancelled: Can
 
 def _network_isolated_command(command: list[str]) -> list[str]:
     """Return an OS-enforced no-network invocation, or fail closed."""
+    if (
+        not command
+        or any(not isinstance(value, str) or not value or "\0" in value for value in command)
+        or not Path(command[0]).is_absolute()
+    ):
+        raise ValueError("DOC 转换隔离命令无效")
     system = platform.system()
     if system == "Linux":
-        binary = shutil.which("unshare")
-        if binary:
-            return [binary, "--net", "--", *command]
+        wrapper = Path(__file__).with_name("network_isolation_exec.py")
+        try:
+            wrapper_entry = wrapper.lstat()
+            interpreter = Path(sys.executable).resolve(strict=True)
+            interpreter_entry = interpreter.stat()
+        except OSError as exc:
+            raise ValueError("当前运行环境不支持无网络隔离的 DOC 转换") from exc
+        if (
+            stat.S_ISLNK(wrapper_entry.st_mode)
+            or not stat.S_ISREG(wrapper_entry.st_mode)
+            or not stat.S_ISREG(interpreter_entry.st_mode)
+            or not os.access(interpreter, os.X_OK)
+        ):
+            raise ValueError("当前运行环境不支持无网络隔离的 DOC 转换")
+        return [str(interpreter), str(wrapper), "--", *command]
     elif system == "Darwin":
         binary = shutil.which("sandbox-exec")
         if binary:
-            return [binary, "-p", "(version 1) (deny network*) (allow default)", *command]
+            return [binary, "-p", _MACOS_NETWORK_PROFILE, *command]
     raise ValueError("当前运行环境不支持无网络隔离的 DOC 转换")
 
 

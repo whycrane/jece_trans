@@ -138,6 +138,7 @@ def test_dockerfile_installs_office_runtime_for_non_root_user():
         "libreoffice-writer",
         "libreoffice-core",
         "fonts-noto-cjk",
+        "libseccomp2",
     ]:
         assert package in text
     assert "https://deb.debian.org" in text
@@ -152,6 +153,16 @@ def test_dockerfile_installs_office_runtime_for_non_root_user():
     entrypoint = (ROOT / "docker-entrypoint.sh").read_text(encoding="utf-8")
     assert "apt-get" not in entrypoint
     assert "pip install" not in entrypoint
+
+
+def test_doc_conversion_isolation_needs_no_container_privileges():
+    compose = load_yaml("docker-compose.yml")
+    assert "USER appuser" in (ROOT / "Dockerfile").read_text(encoding="utf-8")
+    for name in ("pid-translate", "worker"):
+        service = compose["services"][name]
+        assert "cap_add" not in service
+        assert service.get("privileged") is not True
+        assert "seccomp=unconfined" not in str(service.get("security_opt", ()))
 
 
 def test_active_pdf_trans_deployment_contract():
