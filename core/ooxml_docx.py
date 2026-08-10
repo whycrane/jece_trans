@@ -10,6 +10,7 @@ import codecs
 import copy
 import hashlib
 import os
+import stat
 import posixpath
 import re
 import tempfile
@@ -180,6 +181,10 @@ def _open_checked(path: Path) -> tuple[zipfile.ZipFile, tuple[zipfile.ZipInfo, .
         archive.close(); raise ValueError("DOCX 成员数量超过安全上限")
     for info in infos:
         _member_name(info.filename)
+        member_mode = info.external_attr >> 16
+        member_kind = stat.S_IFMT(member_mode)
+        if member_kind not in {0, stat.S_IFREG}:
+            archive.close(); raise ValueError("DOCX 包含不安全的特殊成员")
         if info.filename in names:
             archive.close(); raise ValueError("DOCX 包含重复成员")
         names.add(info.filename)
