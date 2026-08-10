@@ -4,22 +4,13 @@ JCEC 翻译中心以四服务 Compose 离线包部署，目标平台固定为 `l
 
 ## 1. 维护本地生产环境文件
 
-在受控构建机只使用 `scripts/prepare_dockpilot_env.py` 创建 `.env.dockpilot`；生成器要求显式传入目标环境的 LDAP、管理员和模型参数，生成随机生产密钥并设置 `0600`。不要手工编辑 `.env.dockpilot`，也不要维护、提交或在文档中记录这些值：
+在受控构建机只使用 `scripts/prepare_dockpilot_env.py` 创建 `.env.dockpilot`；生成器生成随机生产密钥并设置 `0600`。不要手工编辑 `.env.dockpilot`，也不要提交或在文档中记录这些值。参数及校验要求只查看现有生成器帮助，不在部署文档复述目标环境值：
 
 ```bash
-scripts/prepare_dockpilot_env.py \\
-  --ldap-url ldaps://ldap.test.example:636 \\
-  --ldap-bind-dn 'CN=service,OU=services,DC=test,DC=example' \\
-  --secrets-file /run/secrets/jcec-dockpilot.env \\
-  --ldap-search-base 'OU=users,DC=test,DC=example' \\
-  --ldap-admin-users test-admin \\
-  --llm-base-url https://translation.test.example/v1 \\
-  --llm-model test-translation-model \\
-  --mineru-api-url https://mineru.test.example \\
-  --mineru-backend hybrid-engine
+scripts/prepare_dockpilot_env.py --help
 ```
 
-`--secrets-file` 只能指向权限为 `0600` 的普通文件，文件固定包含 `LDAP_BIND_PASSWORD`、`LLM_API_KEY`、`MINERU_API_KEY` 三项；不得将密钥写入 argv、Shell 历史或部署文档。生成器固定写入 `SESSION_HTTPS_ONLY=true`。输出路径的父目录必须预先存在且受控，输出路径的父目录不得使用符号链接。
+生成器的 `--secrets-file` 只能指向权限为 `0600` 的受控普通文件；不得将密钥写入 argv、Shell 历史或部署文档。生成器固定写入 `SESSION_HTTPS_ONLY=true`。输出路径的父目录必须预先存在且受控，输出路径的父目录不得使用符号链接。不得记录密钥、业务内容或模型原始响应。
 
 构建机不连接 LDAP、PostgreSQL、Redis 或模型服务；发布脚本只校验配置格式和必填项。`.env.dockpilot` 由 Git 和 Docker 构建上下文忽略。
 
@@ -54,7 +45,11 @@ dist/dockpilot/jcec-protrans-1.2.3.dpcompose.tar.gz
 /admin   → 使用生成的ADMIN_PASSWORD
 ```
 
-当前生产流程只有 `mineru_api` 与 `translation_model` 两个激活角色：`mineru_api` 每次整篇解析 PDF；`translation_model` 只处理英译中纯文本，不读取图片、不负责 PDF 解析。新 PDF 任务固定执行 pinned `pdf_trans` `/tasks -> status_url -> result_url`；每次翻译请求都创建全新的解析与翻译版本，不检查或复用历史译文，也不共享 PDF 解析缓存。`translated_content_list.json` 是权威译文，`DocumentIR` 仅为导出兼容投影。本地 PyMuPDF 只读取页数、尺寸并生成失败页预览与对比导航，不校正或替换 MinerU 文本，也不参与翻译输入。MinerU `base_url` 必须支持 `/tasks`；`hybrid-engine` 不需要 `server_url`，只有 `hybrid-http-client` 使用独立 `server_url`。管理员固定小 PDF 验证 `/tasks`；镜像内置 Node.js 与本地 KaTeX，不依赖运行时 npm 或公网。DOCX/TXT/MD 在 Phase 1 仍走现有本地 DocumentIR 路径。
+当前生产流程只有 `mineru_api` 与 `translation_model` 两个激活角色：`mineru_api` 每次整篇解析 PDF；`translation_model` 只处理英译中纯文本，不读取图片、不负责 PDF 解析。新 PDF 任务固定执行 pinned `pdf_trans` `/tasks -> status_url -> result_url`；每次翻译请求都创建全新的解析与翻译版本，不检查或复用历史译文，也不共享 PDF 解析缓存。`translated_content_list.json` 是权威译文，`DocumentIR` 仅为导出兼容投影。本地 PyMuPDF 只读取页数、尺寸并生成失败页预览与对比导航，不校正或替换 MinerU 文本，也不参与翻译输入。MinerU `base_url` 必须支持 `/tasks`；`hybrid-engine` 不需要 `server_url`，只有 `hybrid-http-client` 使用独立 `server_url`。管理员固定小 PDF 验证 `/tasks`；镜像内置 Node.js 与本地 KaTeX，不依赖运行时 npm 或公网。
+
+PDF 固定使用 pinned `pdf_trans` 的 `/tasks -> status_url -> result_url`，由 `mineru_api` 每次整篇解析 PDF。`translated_content_list.json` 是权威译文；`DocumentIR` 只是在翻译完成后供下游导出兼容使用的派生投影，MinerU 不直接建立 `DocumentIR`。本地 PyMuPDF 只读取页数、尺寸并生成失败页预览与对比导航，不校正或替换 MinerU 文本，也不参与翻译输入。原始图片只展示、不翻译；右侧译文按页码单向同步到左侧 PDF，左侧不反向驱动右侧。生产只有 `mineru_api` 与 `translation_model` 两个激活角色；`translation_model` 只处理英译中纯文本。
+
+DOCX/DOC 使用本地安全 content-list adapter，DOCX/DOC 绝不调用 MinerU。DOC 先由受限的 LibreOffice 在私有目录转换为安全 DOCX，再进入同一路径；adapter 发布源 `content_list.json`、`docx_snapshot.json` 和 `assets/`，本地 `translation_model` 通过共享 `pdf_trans` 翻译内核生成权威 `translated_content_list.json`，writer 生成 `translated.docx`，`comparison_manifest.json` 驱动双栏对比。DOC 译文产物固定为 DOCX，结果包保留原始 DOC。图片只保留和展示，不发送给 `translation_model`。Markdown/TXT 仍保留 Phase 1 的现有本地 DocumentIR 路径；旧的 `DOCX/TXT/MD` 共线路径不再适用于 DOCX。
 
 原始图片只展示、不翻译；Markdown、页面状态和页码与原 PDF 保持近似对齐。右侧译文单向同步到左侧 PDF。解析失败页保留原始页面并显示“本页未提取到有效内容，当前显示原始页面，未翻译”，其他页面继续处理，不伪造译文。
 

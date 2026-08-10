@@ -12,7 +12,9 @@
 - 新 PDF 任务固定执行 pinned `pdf_trans` `/tasks -> status_url -> result_url`；每次翻译请求都创建全新的解析与翻译版本，不检查或复用历史译文，也不共享 PDF 解析缓存。
 - `translated_content_list.json` 是权威译文，`DocumentIR` 仅为导出兼容投影。本地 PyMuPDF 只读取页数、尺寸并生成失败页预览与对比导航，不校正或替换 MinerU 文本，也不参与翻译输入。
 - 原始图片只展示、不翻译；Markdown、页面状态和页码保持近似对齐。失败页显示“本页未提取到有效内容，当前显示原始页面，未翻译”，其他页面继续处理；右侧译文单向同步到左侧 PDF。
-- DOCX/TXT/MD 在 Phase 1 仍走现有本地 DocumentIR 路径，统一 content-list 覆盖留待后续阶段。MinerU `base_url` 必须支持 `/tasks`，`hybrid-engine` 不需要 `server_url`，仅 `hybrid-http-client` 使用独立 `server_url`；管理员提交固定小 PDF 到 `/tasks` 验证服务。翻译模型用固定英文样例和受保护的工程标记验证英译中，不测试视觉能力。镜像内置 Node.js 与本地 KaTeX 资源，不依赖运行时 npm 或公网。
+- PDF 固定使用 pinned `pdf_trans` 的 `/tasks -> status_url -> result_url`，由 `mineru_api` 每次整篇解析 PDF。`translated_content_list.json` 是权威译文；`DocumentIR` 只是在翻译完成后供下游导出兼容使用的派生投影，MinerU 不直接建立 `DocumentIR`。本地 PyMuPDF 只读取页数、尺寸并生成失败页预览与对比导航，不校正或替换 MinerU 文本，也不参与翻译输入。原始图片只展示、不翻译；右侧译文按页码单向同步到左侧 PDF，左侧不反向驱动右侧。生产只有 `mineru_api` 与 `translation_model` 两个激活角色；`translation_model` 只处理英译中纯文本。
+- DOCX/DOC 使用本地安全 content-list adapter，DOCX/DOC 绝不调用 MinerU。DOC 先由受限的 LibreOffice 在私有目录转换为安全 DOCX，再进入同一路径；adapter 发布源 `content_list.json`、`docx_snapshot.json` 和 `assets/`，本地 `translation_model` 通过共享 `pdf_trans` 翻译内核生成权威 `translated_content_list.json`，writer 生成 `translated.docx`，`comparison_manifest.json` 驱动双栏对比。DOC 译文产物固定为 DOCX，结果包保留原始 DOC。图片只保留和展示，不发送给 `translation_model`。Markdown/TXT 仍保留 Phase 1 的现有本地 DocumentIR 路径；旧的 `DOCX/TXT/MD` 共线路径不再适用于 DOCX。
+- MinerU `base_url` 必须支持 `/tasks`，`hybrid-engine` 不需要 `server_url`，仅 `hybrid-http-client` 使用独立 `server_url`；管理员提交固定小 PDF 到 `/tasks` 验证服务。翻译模型用固定英文样例和受保护的工程标记验证英译中，不测试视觉能力。镜像内置 Node.js 与本地 KaTeX 资源，不依赖运行时 npm 或公网。
 
 ## 目录约定
 ```
@@ -47,6 +49,7 @@ data/                 # 运行时数据（单卷持久化），不进版本库�
 - 接口返回 api_key 一律掩码（`********`）；保存时掩码占位不覆盖已存值（见 `app.py` 的 `_masked`/`_resolve`）。
 - 图纸/文档内容属内部资料，不走任何外部公共接口，只连管理员配置的院内 gpustack 端点。
 - `data/` 含业务数据与配置，不进版本库。
+- 不得记录密钥、业务内容或模型原始响应；测试、日志和报告只保留脱敏的结构化结果。
 
 ## 配置（两层）
 - **启动期固定**（`.env`，参考 `.env.example`，重启生效）：`ADMIN_PASSWORD`、`SESSION_SECRET`、批量/并发/超时。
@@ -68,5 +71,5 @@ uvicorn app:app --port 8000
 
 ## 范围
 - 已实现：工程 Excel 翻译；文档库中的 DOCX/PDF/TXT/MD 翻译；管理员模型配置；Docker 部署。
-- PDF 通过 MinerU 整篇解析建立按页、有序的 `DocumentIR`，只把文本单元交给翻译模型；原图、表格、公式和失败页均按上述现役合同处理。
+- PDF 整篇解析先形成 canonical content list，翻译后 `translated_content_list.json` 是权威译文。`DocumentIR` 仅为下游导出的兼容投影，MinerU 不直接建立 `DocumentIR`；原图、表格、公式和失败页均按上述现役合同处理。
 - 阅读页按页分组展示译文，保留近似页码对应并提供右到左的单向 PDF 定位。
