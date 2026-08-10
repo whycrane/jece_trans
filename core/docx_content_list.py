@@ -38,6 +38,7 @@ W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 R = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
 A = "http://schemas.openxmlformats.org/drawingml/2006/main"
 V = "urn:schemas-microsoft-com:vml"
+M = "http://schemas.openxmlformats.org/officeDocument/2006/math"
 NS = {"w": W}
 CancelledCb = Callable[[], bool]
 _HEADING = re.compile(r"heading\s*([1-9])", re.IGNORECASE)
@@ -53,6 +54,86 @@ _SAFE_IMAGE_TYPES = {
     ".tiff": "image/tiff",
 }
 _MAX_FROZEN_SOURCE_BYTES = 1024 * 1024 * 1024
+_MAX_OMML_NODES = 10_000
+_MAX_OMML_DEPTH = 64
+_MAX_OMML_DISPLAY = 20_000
+
+
+def _omml_display_text(equation: ET._Element) -> str:
+    """Serialize bounded OMML into deterministic, readable plain formula text."""
+    if sum(1 for _node in equation.iter()) > _MAX_OMML_NODES:
+        raise ValueError("DOCX 公式结构超过安全上限")
+
+    def children(node: ET._Element) -> list[ET._Element]:
+        return [child for child in node if not _lname(child.tag).endswith("Pr")]
+
+    def child(node: ET._Element | None, name: str) -> ET._Element | None:
+        if node is None:
+            return None
+        return next((value for value in children(node) if _lname(value.tag) == name), None)
+
+    def attribute(node: ET._Element | None, name: str, default: str) -> str:
+        if node is None:
+            return default
+        return next(
+            (str(value) for key, value in node.attrib.items() if _lname(key) == name),
+            default,
+        )
+
+    def bounded(value: str) -> str:
+        if len(value) > _MAX_OMML_DISPLAY:
+            raise ValueError("DOCX 公式显示文本超过安全上限")
+        return value
+
+    def render(node: ET._Element | None, depth: int = 0) -> str:
+        if node is None:
+            return ""
+        if depth > _MAX_OMML_DEPTH:
+            raise ValueError("DOCX 公式嵌套超过安全上限")
+        tag = _lname(node.tag)
+        if tag == "t":
+            return bounded(str(node.text or ""))
+        if tag.endswith("Pr") or tag == "ctrlPr":
+            return ""
+        if tag == "f":
+            return bounded(f"({render(child(node, 'num'), depth + 1)})/({render(child(node, 'den'), depth + 1)})")
+        if tag == "sSup":
+            return bounded(f"{render(child(node, 'e'), depth + 1)}^({render(child(node, 'sup'), depth + 1)})")
+        if tag == "sSub":
+            return bounded(f"{render(child(node, 'e'), depth + 1)}_({render(child(node, 'sub'), depth + 1)})")
+        if tag == "sSubSup":
+            return bounded(
+                f"{render(child(node, 'e'), depth + 1)}_({render(child(node, 'sub'), depth + 1)})"
+                f"^({render(child(node, 'sup'), depth + 1)})"
+            )
+        if tag == "rad":
+            degree = render(child(node, "deg"), depth + 1)
+            body = render(child(node, "e"), depth + 1)
+            return bounded(f"root({degree}, {body})" if degree else f"sqrt({body})")
+        if tag == "m":
+            rows = []
+            for row in (value for value in children(node) if _lname(value.tag) == "mr"):
+                rows.append(", ".join(render(value, depth + 1) for value in children(row) if _lname(value.tag) == "e"))
+            return bounded("[" + "; ".join(rows) + "]")
+        if tag == "d":
+            properties = next((value for value in node if _lname(value.tag) == "dPr"), None)
+            beginning = attribute(child(properties, "begChr"), "val", "(")
+            ending = attribute(child(properties, "endChr"), "val", ")")
+            return bounded(beginning + " | ".join(render(value, depth + 1) for value in children(node) if _lname(value.tag) == "e") + ending)
+        if tag == "nary":
+            properties = next((value for value in node if _lname(value.tag) == "naryPr"), None)
+            operator = attribute(child(properties, "chr"), "val", "∑")
+            lower = render(child(node, "sub"), depth + 1)
+            upper = render(child(node, "sup"), depth + 1)
+            body = render(child(node, "e"), depth + 1)
+            limits = (f"_({lower})" if lower else "") + (f"^({upper})" if upper else "")
+            return bounded(operator + limits + body)
+        return bounded("".join(render(value, depth + 1) for value in children(node)))
+
+    result = render(equation).strip()
+    if not result:
+        raise ValueError("DOCX 公式缺少安全的本地显示文本")
+    return result
 
 
 @dataclass(frozen=True)
@@ -781,9 +862,11 @@ def _build_items(
                 "paragraph_index": paragraph_index,
                 "equation_index": equation_index,
             }
+            formula_text = _omml_display_text(equation)
             equation_item: dict[str, object] = {
                 "source_id": equation_id,
                 "type": "equation",
+                "formula_text": formula_text,
                 "page_idx": 0,
                 "source_anchor": equation_anchor,
                 "translatable": False,

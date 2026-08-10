@@ -111,6 +111,107 @@ def test_manifest_schema_bool_and_failed_structured_translations_are_rejected_or
     assert not any(key.startswith("translated_") for key in projected["structured_content"])
 
 
+def test_manifest_rejects_empty_duplicate_ids_and_broken_semantic_associations(tmp_path):
+    root = tmp_path / "version"; root.mkdir(); path = root / "comparison_manifest.json"
+    for invalid in ("", "bad/id"):
+        manifest = _manifest(); manifest["units"][0]["id"] = invalid
+        path.write_text(json.dumps(manifest), encoding="utf-8")
+        with pytest.raises(document_api.HTTPException):
+            document_api.public_comparison_manifest(path, "doc", "version")
+
+    duplicate = _manifest(); duplicate["units"].append(dict(duplicate["units"][0]))
+    path.write_text(json.dumps(duplicate), encoding="utf-8")
+    with pytest.raises(document_api.HTTPException):
+        document_api.public_comparison_manifest(path, "doc", "version")
+
+
+def test_local_manifest_kind_binding_and_per_type_schema_are_fail_closed(tmp_path):
+    path = tmp_path / "comparison_manifest.json"
+    relabeled = _manifest()
+    path.write_text(json.dumps(relabeled), encoding="utf-8")
+    with pytest.raises(document_api.HTTPException):
+        document_api.public_comparison_manifest(
+            path, "doc", "version", expected_source_kind="docx",
+        )
+
+    equation = _manifest(); equation["source_kind"] = "docx"
+    unit = equation["units"][0]; unit["type"] = "equation"
+    unit["source_content"] = "x^(2)"; unit["translated_content"] = "x^(2)"
+    unit["structured_content"] = {
+        "source_anchor": {
+            "story_part": "word/document.xml", "paragraph_index": 0, "equation_index": 0,
+        },
+        "story_index": 0, "formula": {"equation_index": 0, "display_text": "x^(2)"},
+    }
+    path.write_text(json.dumps(equation), encoding="utf-8")
+    with pytest.raises(document_api.HTTPException):
+        document_api.public_comparison_manifest(
+            path, "doc", "version", expected_source_kind="docx",
+        )
+
+    for asset_ref, digest, media_type in (
+        ("assets/" + "b" * 64 + ".png", "a" * 64, "image/png"),
+        ("assets/" + "a" * 64 + ".jpg", "a" * 64, "image/png"),
+    ):
+        image = _manifest(); image["source_kind"] = "docx"
+        unit = image["units"][0]
+        unit.update(
+            type="image", source_content="", translated_content="",
+            translation_status="skipped", asset_ref=asset_ref,
+        )
+        unit["structured_content"] = {
+            "source_anchor": {
+                "story_part": "word/document.xml", "paragraph_index": 0,
+                "relationship_id": "rId1", "occurrence_index": 0,
+            },
+            "story_index": 0, "image": {"sha256": digest, "media_type": media_type},
+        }
+        path.write_text(json.dumps(image), encoding="utf-8")
+        with pytest.raises(document_api.HTTPException):
+            document_api.public_comparison_manifest(
+                path, "doc", "version", expected_source_kind="docx",
+            )
+
+    local = _manifest(); local["source_kind"] = "docx"
+    unit = local["units"][0]
+    unit["structured_content"] = {
+        "source_anchor": {"story_part": "word/document.xml", "paragraph_index": 0},
+        "story_index": 0, "story_kind": "document",
+        "formula": {"display_text": "injected"},
+    }
+    path.write_text(json.dumps(local), encoding="utf-8")
+    with pytest.raises(document_api.HTTPException):
+        document_api.public_comparison_manifest(
+            path, "doc", "version", expected_source_kind="docx",
+        )
+
+    unit["type"] = "figure"
+    unit["structured_content"].pop("formula")
+    path.write_text(json.dumps(local), encoding="utf-8")
+    with pytest.raises(document_api.HTTPException):
+        document_api.public_comparison_manifest(
+            path, "doc", "version", expected_source_kind="docx",
+        )
+
+    equation = _manifest(); unit = equation["units"][0]
+    equation["source_kind"] = "docx"; unit["type"] = "equation"
+    unit["source_content"] = "x + 1"; unit["structured_content"] = {}
+    path.write_text(json.dumps(equation), encoding="utf-8")
+    with pytest.raises(document_api.HTTPException):
+        document_api.public_comparison_manifest(path, "doc", "version")
+
+    caption = _manifest(); unit = caption["units"][0]
+    unit["type"] = "caption"
+    unit["structured_content"] = {
+        "source_anchor": {"story_part": "word/document.xml", "paragraph_index": 1},
+        "story_index": 1, "story_kind": "body",
+        "associated_source_id": "missing", "association_kind": "content_unit",
+    }
+    path.write_text(json.dumps(caption), encoding="utf-8")
+    with pytest.raises(document_api.HTTPException):
+        document_api.public_comparison_manifest(path, "doc", "version")
+
+
 def test_manifest_rejects_oversize_malformed_nonfinite_and_secret_payloads(tmp_path):
     root = tmp_path / "version"; root.mkdir()
     path = root / "comparison_manifest.json"

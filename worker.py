@@ -31,7 +31,15 @@ from core.document_package import (
     PackageInput, build_package, verify_manifest, verify_zip_against_manifest,
 )
 from core.document_quality import evaluate_release
-from core.document_ir import DocumentIR
+from core.document_ir import BlockIR, DocumentIR, PageIR
+from core.doc_converter import convert_doc_to_docx
+from core.docx_content_list import build_docx_content_list
+from core.docx_content_list_writer import write_translated_docx
+from core.content_list_translation import translate_content_list
+from core.document_comparison import (
+    DOCUMENT_CONTENT_LIST_PIPELINE_VERSION,
+    build_document_comparison_manifest,
+)
 from core.local_document_ir import (
     LOCAL_DOCUMENT_PIPELINE_VERSION, LOCAL_DOCUMENT_PROMPT_VERSION,
     build_local_document_ir, is_local_document_suffix,
@@ -42,8 +50,10 @@ from core.comparison_manifest import build_pdf_comparison_manifest, write_compar
 from core.pdf_markdown import export_translated_markdown
 from core.pdf_trans_runtime import (
     PDF_TRANS_PIPELINE_VERSION, PDF_TRANS_PROMPT_VERSION,
-    PDF_TRANS_UPSTREAM_COMMIT, run_pdf_translation,
+    PDF_TRANS_UPSTREAM_COMMIT, build_translator, run_pdf_translation,
+    translation_runtime_from_config,
 )
+from pdf_trans.translation_client import DEFAULT_TRANSLATION_MAX_RETRIES
 from core.production_acceptance import run_acceptance
 from core.versioned_translation import (
     glossary_fingerprint, model_fingerprint, PROMPT_VERSION,
@@ -400,6 +410,87 @@ def _load_pdf_translated_items(path: Path) -> list[dict]:
     return value
 
 
+def _run_document_content_list_translation(
+    source_path: Path,
+    translated_path: Path,
+    cfg: dict,
+    *,
+    progress,
+    cancelled,
+):
+    """Own the synchronous translation client inside the worker thread."""
+    runtime = translation_runtime_from_config(cfg)
+    with build_translator(runtime) as translator:
+        return translate_content_list(
+            source_path,
+            translated_path,
+            translator=translator,
+            progress=progress,
+            cancelled=cancelled,
+            concurrency=runtime.translation_concurrency,
+            max_retries=DEFAULT_TRANSLATION_MAX_RETRIES,
+        )
+
+
+def _document_ir_from_comparison_manifest(
+    manifest: dict, *, source_hash: str,
+) -> DocumentIR:
+    """Project authoritative local content-list results into export-only IR."""
+    blocks: list[BlockIR] = []
+    for unit in manifest["units"]:
+        structured = copy.deepcopy(unit["structured_content"])
+        if "source_rows" in structured:
+            structured["rows"] = copy.deepcopy(structured["source_rows"])
+        status = unit["translation_status"]
+        translated = unit["translated_content"] if status == "success" else ""
+        if unit["type"] == "table" and status == "success":
+            translated = ""
+        elif status == "skipped":
+            translated = unit["source_content"]
+        block_type = "figure" if unit["type"] == "image" else unit["type"]
+        blocks.append(BlockIR(
+            id=unit["id"],
+            type=block_type,
+            page=unit["source_pages"][0] - 1,
+            order=unit["order"],
+            bbox=unit["bbox"],
+            source="docx-content-list",
+            confidence=1.0,
+            source_content=unit["source_content"],
+            structured_content=structured,
+            asset_ref=unit["asset_ref"],
+            warnings=list(unit["warnings"]),
+            translation=translated,
+            translation_status=(
+                "translated" if status == "success"
+                else "not_required" if status == "skipped"
+                else "source_fallback"
+            ),
+            confidence_level="high",
+            locked=True,
+            coordinate_space="native",
+        ))
+    page_count = manifest["page_count"]
+    return DocumentIR(
+        parser_name="docx-content-list",
+        parser_version=DOCUMENT_CONTENT_LIST_PIPELINE_VERSION,
+        source_hash=source_hash,
+        page_count=page_count,
+        pages=[PageIR(index, 595.0, 842.0) for index in range(page_count)],
+        blocks=blocks,
+        stage_versions={"content_list": DOCUMENT_CONTENT_LIST_PIPELINE_VERSION},
+    )
+
+
+async def _settle_document_exports(*operations):
+    """Wait for every exporter thread before propagating the first failure."""
+    results = await asyncio.gather(*operations, return_exceptions=True)
+    for result in results:
+        if isinstance(result, BaseException):
+            raise result
+    return tuple(results)
+
+
 async def run_document_task_async(task_id: str) -> None:
     seed = _claim_document_task(task_id)
     if seed is None:
@@ -421,15 +512,18 @@ async def run_document_task_async(task_id: str) -> None:
         cfg = copy.deepcopy(config_store.get())
         glossary_snapshot = copy.deepcopy(load_glossary())
         pdf_document = suffix == ".pdf"
-        local_document = is_local_document_suffix(suffix)
+        content_list_document = suffix in {".docx", ".doc"}
+        local_document = is_local_document_suffix(suffix) and not content_list_document
         expected_model = model_fingerprint(cfg)
         expected_pipeline = (
             PDF_TRANS_PIPELINE_VERSION if pdf_document
+            else DOCUMENT_CONTENT_LIST_PIPELINE_VERSION if content_list_document
             else LOCAL_DOCUMENT_PIPELINE_VERSION if local_document
             else FOUR_MODEL_PIPELINE_VERSION
         )
         expected_prompt = (
             PDF_TRANS_PROMPT_VERSION if pdf_document
+            else PDF_TRANS_PROMPT_VERSION if content_list_document
             else LOCAL_DOCUMENT_PROMPT_VERSION if local_document
             else PROMPT_VERSION
         )
@@ -450,7 +544,8 @@ async def run_document_task_async(task_id: str) -> None:
             shutil.rmtree(out_dir)
         out_dir.mkdir(parents=True, exist_ok=True)
         src = _document_source_path(seed["source_path"], suffix)
-        if not local_document and not pdf_document:
+        package_source = src
+        if not local_document and not content_list_document and not pdf_document:
             raise ValueError("不支持的文档类型")
         runtime_result = None
         if pdf_document:
@@ -521,6 +616,82 @@ async def run_document_task_async(task_id: str) -> None:
                 "comparison_manifest": "comparison_manifest.json",
                 "translation_stats": translation_stats,
             }
+        elif content_list_document:
+            update_task(task_id, status="running", stage="准备本地内容清单…", done=0, total=1)
+            source_docx = src
+            if suffix == ".doc":
+                source_docx = await asyncio.to_thread(
+                    convert_doc_to_docx,
+                    src,
+                    out_dir / "converted",
+                    timeout_seconds=120.0,
+                    cancelled=cancel,
+                )
+            built = await asyncio.to_thread(
+                build_docx_content_list,
+                source_docx,
+                out_dir,
+                cancelled=cancel,
+            )
+            translated_content_path = out_dir / "translated_content_list.json"
+            async with role_limit("translation_model", cfg):
+                local_translation = await asyncio.to_thread(
+                    _run_document_content_list_translation,
+                    built.content_list_path,
+                    translated_content_path,
+                    cfg,
+                    progress=progress,
+                    cancelled=cancel,
+                )
+            if cancel():
+                raise asyncio.CancelledError
+            translated_items = _load_pdf_translated_items(translated_content_path)
+            word_path = out_dir / "translated.docx"
+            await asyncio.to_thread(
+                write_translated_docx,
+                built.source_path,
+                translated_items,
+                built.snapshot_path,
+                Path("translated.docx"),
+                cancelled=cancel,
+                destination_root=out_dir,
+            )
+            comparison = build_document_comparison_manifest(
+                translated_items,
+                source_kind=suffix.removeprefix("."),
+                engine="pdf_trans",
+                pipeline_version=DOCUMENT_CONTENT_LIST_PIPELINE_VERSION,
+            )
+            write_comparison_manifest(out_dir / "comparison_manifest.json", comparison)
+            translated = _document_ir_from_comparison_manifest(
+                comparison,
+                source_hash=source_hash,
+            )
+            ir = translated
+            locked = copy.deepcopy(translated)
+            for block in locked.blocks:
+                block.translation = ""
+                block.translation_status = "pending"
+                block.structured_content.pop("translated_rows", None)
+            ir_path = out_dir / "locked_english_ir.json"
+            locked.save(ir_path)
+            translated_path = out_dir / "translated_ir.json"
+            translated.save(translated_path)
+            local_stats = asdict(local_translation.stats)
+            untranslated = sum(
+                unit["translation_status"] not in {"success", "skipped"}
+                for unit in comparison["units"]
+                if unit["source_content"] or unit["type"] == "table"
+            )
+            stats = {
+                "total": len(comparison["units"]),
+                "untranslated": untranslated,
+                "engine": "pdf_trans",
+                "canonical_translation": "translated_content_list.json",
+                "comparison_manifest": "comparison_manifest.json",
+                "translation_stats": local_stats,
+                "source_kind": suffix.removeprefix("."),
+            }
         elif local_document:
             update_task(task_id, status="running", stage="解析本地文档…", done=0, total=1)
             ir = await asyncio.to_thread(build_local_document_ir, src, source_hash)
@@ -534,10 +705,11 @@ async def run_document_task_async(task_id: str) -> None:
         if cancel():
             raise asyncio.CancelledError
         if not pdf_document:
-            translated, stats = await translate_ir(
-                ir, progress, cancel, out_dir / "raw_responses",
-                cfg=cfg, glossary=glossary_snapshot, allow_partial_delivery=True,
-            )
+            if not content_list_document:
+                translated, stats = await translate_ir(
+                    ir, progress, cancel, out_dir / "raw_responses",
+                    cfg=cfg, glossary=glossary_snapshot, allow_partial_delivery=True,
+                )
         if pdf_document:
             page_summary = {
                 "total": len(translated.pages),
@@ -581,7 +753,7 @@ async def run_document_task_async(task_id: str) -> None:
         stats["fallback_count"] = len(fallback_events)
         stats["fallback_events"] = fallback_events
         stats["parse_warnings"] = list(translated.warnings)[:100]
-        if not pdf_document:
+        if not pdf_document and not content_list_document:
             translated_path = out_dir / "translated_ir.json"
             translated.save(translated_path)
         layout_path = out_dir / "fixed-layout.pdf"
@@ -591,7 +763,7 @@ async def run_document_task_async(task_id: str) -> None:
         markdown_path = out_dir / "translated.md" if suffix == ".pdf" else None
         web_dir = out_dir / "bilingual-web"
         completed_exports = 0
-        export_total = 6 if suffix == ".pdf" else 5
+        export_total = 4 if content_list_document else 6 if suffix == ".pdf" else 5
         export_lock = asyncio.Lock()
 
         async def run_export(stage_name, function, *args, **kwargs):
@@ -614,13 +786,22 @@ async def run_document_task_async(task_id: str) -> None:
         layout_kwargs = {} if suffix == ".pdf" else {"base_dir": out_dir}
         image_export = export_original_images if suffix == ".pdf" else export_image_pairs
         image_stage = "整理原始图片…" if suffix == ".pdf" else "生成中文图片…"
-        layout, reader, word, images, web = await asyncio.gather(
-            run_export("生成中文原版式PDF…", layout_export, *layout_args, **layout_kwargs),
-            run_export("生成中文阅读版PDF…", export_reader_pdf, translated, reader_path, base_dir=out_dir),
-            run_export("生成可编辑Word…", export_editable_docx, translated, word_path, base_dir=out_dir),
-            run_export(image_stage, image_export, translated, images_dir, base_dir=out_dir),
-            run_export("生成双语网页…", export_bilingual_web, translated, web_dir, base_dir=out_dir),
-        )
+        if content_list_document:
+            layout, reader, images, web = await _settle_document_exports(
+                run_export("生成中文原版式PDF…", layout_export, *layout_args, **layout_kwargs),
+                run_export("生成中文阅读版PDF…", export_reader_pdf, translated, reader_path, base_dir=out_dir),
+                run_export(image_stage, image_export, translated, images_dir, base_dir=out_dir),
+                run_export("生成双语网页…", export_bilingual_web, translated, web_dir, base_dir=out_dir),
+            )
+            word = word_path
+        else:
+            layout, reader, word, images, web = await _settle_document_exports(
+                run_export("生成中文原版式PDF…", layout_export, *layout_args, **layout_kwargs),
+                run_export("生成中文阅读版PDF…", export_reader_pdf, translated, reader_path, base_dir=out_dir),
+                run_export("生成可编辑Word…", export_editable_docx, translated, word_path, base_dir=out_dir),
+                run_export(image_stage, image_export, translated, images_dir, base_dir=out_dir),
+                run_export("生成双语网页…", export_bilingual_web, translated, web_dir, base_dir=out_dir),
+            )
         if markdown_path is not None:
             await run_export(
                 "生成Markdown译文…",
@@ -656,7 +837,7 @@ async def run_document_task_async(task_id: str) -> None:
         stats.update(quality)
         update_task(task_id, status="running", stage="核验并打包结果…", done=0, total=1)
         package_artifacts = {
-            "source": src,
+            "source": package_source,
             "layout_pdf": layout.path,
             "reader_pdf": reader,
             "editable_docx": word,
@@ -668,7 +849,7 @@ async def run_document_task_async(task_id: str) -> None:
         package = await asyncio.to_thread(
             build_package,
             PackageInput(
-                source_name=src.name,
+                source_name=package_source.name,
                 source_root=DATA_DIR,
                 artifacts=package_artifacts,
                 quality=quality,
@@ -740,10 +921,12 @@ async def run_document_task_async(task_id: str) -> None:
         )
         raise
     except _DocumentCommittedInvalid as err:
+        if published_dir is not None and suffix in {".docx", ".doc"}:
+            shutil.rmtree(published_dir, ignore_errors=True)
         logging.getLogger("uvicorn.error").warning(
             "文档翻译发布校验失败 task_id=%s type=%s", task_id, type(err).__name__
         )
-    except asyncio.CancelledError:
+    except (asyncio.CancelledError, InterruptedError):
         if out_dir is not None:
             shutil.rmtree(out_dir, ignore_errors=True)
         if published_dir is not None:
@@ -754,6 +937,8 @@ async def run_document_task_async(task_id: str) -> None:
     except Exception as err:
         if out_dir is not None:
             shutil.rmtree(out_dir, ignore_errors=True)
+        if published_dir is not None and suffix in {".docx", ".doc"}:
+            shutil.rmtree(published_dir, ignore_errors=True)
         logging.getLogger("uvicorn.error").warning(
             "文档翻译任务失败 task_id=%s type=%s", task_id, type(err).__name__
         )

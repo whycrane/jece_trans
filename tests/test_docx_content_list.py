@@ -10,9 +10,10 @@ import zipfile
 from pathlib import Path
 
 import pytest
+from lxml import etree as ET
 
 import core.docx_content_list as content_list_module
-from core.docx_content_list import build_docx_content_list
+from core.docx_content_list import _omml_display_text, build_docx_content_list
 from core.ooxml_docx import scan_docx
 
 
@@ -20,6 +21,20 @@ W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 R = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
 REL = "http://schemas.openxmlformats.org/package/2006/relationships"
 M = "http://schemas.openxmlformats.org/officeDocument/2006/math"
+
+
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        ("<m:f><m:num><m:r><m:t>1</m:t></m:r></m:num><m:den><m:r><m:t>2</m:t></m:r></m:den></m:f>", "(1)/(2)"),
+        ("<m:sSup><m:e><m:r><m:t>x</m:t></m:r></m:e><m:sup><m:r><m:t>2</m:t></m:r></m:sup></m:sSup>", "x^(2)"),
+        ("<m:sSub><m:e><m:r><m:t>x</m:t></m:r></m:e><m:sub><m:r><m:t>i</m:t></m:r></m:sub></m:sSub>", "x_(i)"),
+        ("<m:m><m:mr><m:e><m:r><m:t>a</m:t></m:r></m:e><m:e><m:r><m:t>b</m:t></m:r></m:e></m:mr><m:mr><m:e><m:r><m:t>c</m:t></m:r></m:e><m:e><m:r><m:t>d</m:t></m:r></m:e></m:mr></m:m>", "[a, b; c, d]"),
+    ],
+)
+def test_omml_display_preserves_formula_structure(body: str, expected: str):
+    equation = ET.fromstring(f'<m:oMath xmlns:m="{M}">{body}</m:oMath>')
+    assert _omml_display_text(equation) == expected
 V = "urn:schemas-microsoft-com:vml"
 A = "http://schemas.openxmlformats.org/drawingml/2006/main"
 PNG = base64.b64decode(
@@ -140,7 +155,7 @@ def test_build_maps_supported_content_without_leaking_skipped_text(rich_docx: Pa
     assert "Deleted Result" not in rendered
     assert "Field Result" not in rendered
     assert "Orphan Footnote" not in rendered
-    assert "x + 1" not in rendered
+    assert all(item.get("text") != "x + 1" for item in items)
     assert next(item for item in texts if item["text"] == "FC-101")["translatable"] is False
     assert next(item for item in texts if item["text"] == "中文说明 123")["translatable"] is False
 
@@ -150,6 +165,7 @@ def test_build_maps_supported_content_without_leaking_skipped_text(rich_docx: Pa
     assert not ({"Flow <Rate>", "Design Pressure"} & {item["text"] for item in texts})
     equation = next(item for item in items if item["type"] == "equation")
     assert equation["translatable"] is False and "text" not in equation
+    assert equation["formula_text"] == "x + 1"
 
     caption = next(item for item in texts if item["text"] == "Figure Caption")
     image = next(item for item in items if item["type"] == "image")
@@ -228,7 +244,7 @@ def test_json_items_use_strict_type_specific_fields(rich_docx: Path, tmp_path: P
     allowed = {
         "text": {"source_id", "type", "text", "text_level", "page_idx", "story_index", "source_anchor", "translatable", "role", "story_kind", "associated_source_id"},
         "table": {"source_id", "type", "table_body", "rows", "page_idx", "story_index", "source_anchor", "translatable"},
-        "equation": {"source_id", "type", "page_idx", "story_index", "source_anchor", "translatable"},
+        "equation": {"source_id", "type", "formula_text", "page_idx", "story_index", "source_anchor", "translatable"},
         "image": {"source_id", "type", "image_ref", "page_idx", "story_index", "source_anchor", "translatable"},
     }
     for item in result.items:

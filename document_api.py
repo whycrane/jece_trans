@@ -8,6 +8,7 @@ import json
 import logging
 import math
 import os
+import re
 import stat
 import tempfile
 import unicodedata
@@ -24,6 +25,10 @@ import config_store
 from config import OUTPUT_DIR, PARSE_DIR, settings
 from auth import authenticate, current_admin, current_user, find_directory_user, normalize_username
 from core.document_ir import DocumentIR, PAGE_TRANSLATION_DISPOSITIONS
+from core.document_comparison import (
+    DOCUMENT_CONTENT_LIST_PIPELINE_VERSION,
+    MAX_DOCUMENT_COMPARISON_MANIFEST_BYTES,
+)
 from core.formula_display import normalize_formula_payload
 from core.local_document_ir import (
     LOCAL_DOCUMENT_PIPELINE_VERSION, LOCAL_DOCUMENT_PROMPT_VERSION,
@@ -195,6 +200,12 @@ def _provisional_signature(asset: Asset) -> tuple[str, str, str]:
             asset.sha256, PDF_TRANS_PIPELINE_VERSION, model, glossary,
             PDF_TRANS_PROMPT_VERSION,
         ])
+    elif asset.suffix in {".docx", ".doc"}:
+        model = model_fingerprint(cfg)
+        raw = "|".join([
+            asset.sha256, DOCUMENT_CONTENT_LIST_PIPELINE_VERSION, model, glossary,
+            PDF_TRANS_PROMPT_VERSION,
+        ])
     elif is_local_document_suffix(asset.suffix):
         model = model_fingerprint(cfg)
         raw = "|".join([
@@ -227,7 +238,9 @@ async def create_translation(
         model_fingerprint=model_fp,
         glossary_version=glossary_fp,
         parser_version=(
-            LOCAL_DOCUMENT_PIPELINE_VERSION if is_local_document_suffix(asset.suffix) else ""
+            DOCUMENT_CONTENT_LIST_PIPELINE_VERSION
+            if asset.suffix in {".docx", ".doc"}
+            else LOCAL_DOCUMENT_PIPELINE_VERSION if is_local_document_suffix(asset.suffix) else ""
         ),
     )
     db.add(version)
@@ -236,10 +249,12 @@ async def create_translation(
     task.result = {
         "pipeline_version": (
             PDF_TRANS_PIPELINE_VERSION if asset.suffix == ".pdf"
+            else DOCUMENT_CONTENT_LIST_PIPELINE_VERSION if asset.suffix in {".docx", ".doc"}
             else LOCAL_DOCUMENT_PIPELINE_VERSION
         ),
         "prompt_version": (
-            PDF_TRANS_PROMPT_VERSION if asset.suffix == ".pdf" else LOCAL_DOCUMENT_PROMPT_VERSION
+            PDF_TRANS_PROMPT_VERSION if asset.suffix in {".pdf", ".docx", ".doc"}
+            else LOCAL_DOCUMENT_PROMPT_VERSION
         ),
         "config_fingerprint": model_fp,
     }
@@ -384,6 +399,7 @@ async def reader_page(request: Request, document_id: str, version_id: str,
             markdown_ready = False
     return _templates(request).TemplateResponse(request, "library_reader.html", {
         "document_id": doc.id, "version_id": version.id, "filename": doc.filename,
+        "source_iframe_ready": not doc.filename.lower().endswith((".docx", ".doc")),
         "pdf_ready": bool(version.pdf_path and Path(version.pdf_path).is_file()),
         "package_ready": _package_ready(version),
         "markdown_ready": markdown_ready,
@@ -397,7 +413,7 @@ async def reader_data(document_id: str, version_id: str, db: Session = Depends(g
     if not version or version.asset_id != doc.asset_id or version.status != "done" or version.deleted_at is not None or not version.translated_ir_path:
         raise HTTPException(404, "阅读数据不存在")
     stats = version.stats if isinstance(version.stats, dict) else {}
-    if doc.filename.lower().endswith(".pdf") and "comparison_manifest" in stats:
+    if "comparison_manifest" in stats:
         manifest_name = stats.get("comparison_manifest")
         # Only a missing field is historical legacy. Present fields are a
         # manifest contract and must never silently fall through to IR.
@@ -408,7 +424,13 @@ async def reader_data(document_id: str, version_id: str, db: Session = Depends(g
         version_fd = open_trusted_version_dir(root)
         try:
             manifest_fd, _ = open_trusted_version_file_at(version_fd, manifest_name)
-            return JSONResponse(public_comparison_manifest(manifest_fd, doc.id, version.id))
+            asset = db.get(Asset, doc.asset_id)
+            if not asset:
+                raise _reader_not_found()
+            return JSONResponse(public_comparison_manifest(
+                manifest_fd, doc.id, version.id,
+                expected_source_kind=asset.suffix.removeprefix(".").casefold(),
+            ))
         finally:
             os.close(version_fd)
     payload = _public_reader_payload(DocumentIR.load(Path(version.translated_ir_path)))
@@ -427,12 +449,13 @@ async def reader_data(document_id: str, version_id: str, db: Session = Depends(g
     return JSONResponse(payload)
 
 
-MAX_COMPARISON_MANIFEST_BYTES = 4 * 1024 * 1024
-_MANIFEST_STATUSES = {"success", "failed", "skipped", "pending", "unknown"}
+MAX_COMPARISON_MANIFEST_BYTES = MAX_DOCUMENT_COMPARISON_MANIFEST_BYTES
+_MANIFEST_STATUSES = {"success", "failed", "fallback", "skipped", "pending", "unknown"}
 _MANIFEST_TYPES = {"title", "paragraph", "table", "equation", "image", "figure", "chart", "list", "caption", "footnote"}
 _IMAGE_MEDIA_TYPES = {
     ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
-    ".gif": "image/gif", ".webp": "image/webp",
+    ".gif": "image/gif", ".webp": "image/webp", ".bmp": "image/bmp",
+    ".tif": "image/tiff", ".tiff": "image/tiff",
 }
 
 
@@ -603,12 +626,88 @@ def _manifest_strings(value: object, *, maximum: int = 128, item_maximum: int = 
     return [_manifest_string(item, maximum=item_maximum) for item in value]
 
 
+_DOCUMENT_ANCHOR_FIELDS = {
+    "story_part", "paragraph_index", "segment_index", "in_textbox",
+    "table_index", "row_index", "cell_index", "equation_index",
+    "relationship_id", "occurrence_index", "node_ordinal", "reference_index",
+    "note_kind", "note_id", "carrier_kind", "relationship_attribute",
+}
+
+
+def _manifest_source_anchor(value: object) -> dict:
+    if not isinstance(value, dict) or not value:
+        raise ValueError
+    output = {}
+    for key, item in value.items():
+        if key not in _DOCUMENT_ANCHOR_FIELDS:
+            continue
+        if key == "in_textbox":
+            if type(item) is not bool:
+                raise ValueError
+        elif key.endswith("_index") or key in {"node_ordinal", "reference_index"}:
+            if type(item) is not int or item < 0:
+                raise ValueError
+        else:
+            item = _manifest_string(item, maximum=256)
+            relative = Path(item)
+            if relative.is_absolute() or ".." in relative.parts:
+                raise ValueError
+        output[key] = item
+    if not output:
+        raise ValueError
+    return output
+
+
 def _manifest_structured(value: object, page_count: int) -> dict:
     if value is None:
         return {}
     if not isinstance(value, dict):
         raise ValueError
     output: dict = {}
+    if "source_anchor" in value:
+        output["source_anchor"] = _manifest_source_anchor(value["source_anchor"])
+    if "story_index" in value:
+        story_index = value["story_index"]
+        if type(story_index) is not int or story_index < 0:
+            raise ValueError
+        output["story_index"] = story_index
+    if "story_kind" in value:
+        output["story_kind"] = _manifest_string(value["story_kind"], maximum=32)
+    if "associated_source_id" in value:
+        output["associated_source_id"] = _manifest_string(
+            value["associated_source_id"], maximum=256,
+        )
+    if "association_kind" in value:
+        association_kind = value["association_kind"]
+        if association_kind not in {"content_unit", "story_reference"}:
+            raise ValueError
+        output["association_kind"] = association_kind
+    if "formula" in value:
+        formula = value["formula"]
+        if not isinstance(formula, dict) or set(formula) - {"equation_index", "display_text"}:
+            raise ValueError
+        equation_index = formula.get("equation_index")
+        if equation_index is not None and (type(equation_index) is not int or equation_index < 0):
+            raise ValueError
+        display_text = _manifest_string(formula.get("display_text", ""), maximum=20_000)
+        if not display_text:
+            raise ValueError
+        output["formula"] = {"display_text": display_text}
+        if equation_index is not None:
+            output["formula"]["equation_index"] = equation_index
+    if "image" in value:
+        image = value["image"]
+        if (
+            not isinstance(image, dict) or set(image) != {"sha256", "media_type"}
+            or not isinstance(image.get("sha256"), str)
+            or len(image["sha256"]) != 64
+            or any(character not in "0123456789abcdef" for character in image["sha256"])
+            or image.get("media_type") not in {
+                "image/png", "image/jpeg", "image/gif", "image/bmp", "image/tiff",
+            }
+        ):
+            raise ValueError
+        output["image"] = dict(image)
     if "level" in value:
         level = value["level"]
         if type(level) is not int or not 1 <= level <= 9:
@@ -640,7 +739,10 @@ def _manifest_structured(value: object, page_count: int) -> dict:
     return output
 
 
-def public_comparison_manifest(path: Path | int, document_id: str, version_id: str) -> dict:
+def public_comparison_manifest(
+    path: Path | int, document_id: str, version_id: str, *,
+    expected_source_kind: str | None = None,
+) -> dict:
     """Validate and rebuild the narrow public comparison representation."""
     owned_fd = path if isinstance(path, int) else None
     try:
@@ -657,9 +759,16 @@ def public_comparison_manifest(path: Path | int, document_id: str, version_id: s
             raise ValueError
         engine = _manifest_string(data.get("engine"), maximum=64)
         source_kind = _manifest_string(data.get("source_kind"), maximum=16)
-        page_count = data.get("page_count")
-        if source_kind != "pdf" or type(page_count) is not int or not 0 <= page_count <= 100_000:
+        if expected_source_kind is not None and source_kind != expected_source_kind:
             raise ValueError
+        page_count = data.get("page_count")
+        if source_kind not in {"pdf", "docx", "doc"} or type(page_count) is not int or not 0 <= page_count <= 100_000:
+            raise ValueError
+        if source_kind in {"docx", "doc"} and page_count < 1:
+            raise ValueError
+        pipeline_version = data.get("pipeline_version")
+        if pipeline_version is not None:
+            pipeline_version = _manifest_string(pipeline_version, maximum=128)
         failed_pages = data.get("failed_pages", [])
         if not isinstance(failed_pages, list) or any(type(item) is not int or not 1 <= item <= page_count for item in failed_pages):
             raise ValueError
@@ -667,15 +776,54 @@ def public_comparison_manifest(path: Path | int, document_id: str, version_id: s
         if not isinstance(raw_units, list) or len(raw_units) > 100_000:
             raise ValueError
         units = []
+        unit_ids: set[str] = set()
+        local_allowed = {
+            "title": {"source_anchor", "story_index", "story_kind", "level"},
+            "paragraph": {"source_anchor", "story_index", "story_kind"},
+            "caption": {
+                "source_anchor", "story_index", "story_kind",
+                "associated_source_id", "association_kind",
+            },
+            "footnote": {
+                "source_anchor", "story_index", "story_kind",
+                "associated_source_id", "association_kind",
+            },
+            "table": {"source_anchor", "story_index", "source_rows", "translated_rows"},
+            "equation": {"source_anchor", "story_index", "formula"},
+            "image": {"source_anchor", "story_index", "image"},
+        }
+        local_required = {
+            "title": {"source_anchor", "story_index", "level"},
+            "paragraph": {"source_anchor", "story_index"},
+            "caption": {
+                "source_anchor", "story_index", "associated_source_id", "association_kind",
+            },
+            "footnote": {"source_anchor", "story_index"},
+            "table": {"source_anchor", "story_index", "source_rows"},
+            "equation": {"source_anchor", "story_index", "formula"},
+            "image": {"source_anchor", "story_index", "image"},
+        }
         for item in raw_units:
             if not isinstance(item, dict):
                 raise ValueError
             status = item.get("translation_status")
             if status not in _MANIFEST_STATUSES:
                 raise ValueError
+            if source_kind in {"docx", "doc"} and status not in {"success", "failed", "fallback", "skipped"}:
+                raise ValueError
             unit_type = item.get("type")
             if unit_type not in _MANIFEST_TYPES or type(item.get("order")) is not int:
                 raise ValueError
+            raw_structured = item.get("structured_content")
+            if source_kind in {"docx", "doc"}:
+                if unit_type not in local_allowed or not isinstance(raw_structured, dict):
+                    raise ValueError
+                raw_keys = set(raw_structured)
+                required = set(local_required[unit_type])
+                if unit_type == "table" and item.get("translation_status") == "success":
+                    required.add("translated_rows")
+                if not required <= raw_keys or not raw_keys <= local_allowed[unit_type]:
+                    raise ValueError
             warnings = _manifest_strings(item.get("warnings", []), maximum=20, item_maximum=512)
             source = _manifest_string(item.get("source_content"))
             translated = _manifest_string(item.get("translated_content", ""))
@@ -684,11 +832,27 @@ def public_comparison_manifest(path: Path | int, document_id: str, version_id: s
                 translated = ""
             asset = _safe_relative_path(item.get("asset_ref"))
             structured = _manifest_structured(item.get("structured_content"), page_count)
+            if source_kind in {"docx", "doc"} and unit_type == "image":
+                image = structured.get("image", {})
+                suffix = Path(asset).suffix.casefold()
+                expected_media = _IMAGE_MEDIA_TYPES.get(suffix)
+                if (
+                    not expected_media or image.get("media_type") != expected_media
+                    or asset != f"assets/{image.get('sha256', '')}{suffix}"
+                ):
+                    raise ValueError
             if status != "success":
                 for key in ("translated_rows", "translated_caption", "translated_footnote"):
                     structured.pop(key, None)
+            unit_id = _manifest_string(item.get("id"), maximum=256)
+            if (
+                not unit_id or unit_id in unit_ids
+                or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,255}", unit_id) is None
+            ):
+                raise ValueError
+            unit_ids.add(unit_id)
             unit = {
-                "id": _manifest_string(item.get("id"), maximum=256), "type": unit_type,
+                "id": unit_id, "type": unit_type,
                 "order": item["order"], "source_pages": _manifest_pages(item.get("source_pages"), page_count),
                 "bbox": _manifest_bbox(item.get("bbox")), "source_content": source,
                 "translated_content": translated, "translation_status": status, "warnings": warnings,
@@ -699,10 +863,54 @@ def public_comparison_manifest(path: Path | int, document_id: str, version_id: s
                 "structured_content": structured,
             }
             units.append(unit)
-        return {
-            "schema_version": 1, "engine": engine, "source_kind": "pdf", "page_count": page_count,
+        for unit in units:
+            structured = unit["structured_content"]
+            associated = structured.get("associated_source_id")
+            association_kind = structured.get("association_kind")
+            if associated is not None and (
+                re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,255}", associated) is None
+            ):
+                raise ValueError
+            if source_kind in {"docx", "doc"} and unit["type"] == "caption":
+                target = next((candidate for candidate in units if candidate["id"] == associated), None)
+                if association_kind != "content_unit" or not target or target["type"] != "image":
+                    raise ValueError
+            elif associated is not None:
+                if association_kind == "content_unit" and associated not in unit_ids:
+                    raise ValueError
+                if association_kind not in {"content_unit", "story_reference"}:
+                    raise ValueError
+            elif association_kind is not None:
+                raise ValueError
+            if source_kind in {"docx", "doc"}:
+                if structured.get("story_index") != unit["order"]:
+                    raise ValueError
+                if unit["type"] == "equation" and (
+                    structured.get("formula", {}).get("display_text") != unit["source_content"]
+                ):
+                    raise ValueError
+                if unit["type"] == "image" and (
+                    "image" not in structured or not unit["asset_ref"] or unit["source_content"]
+                ):
+                    raise ValueError
+                if unit["type"] == "table" and "source_rows" not in structured:
+                    raise ValueError
+                if unit["type"] == "footnote" and associated is not None and association_kind != "story_reference":
+                    raise ValueError
+                if unit["type"] in {"image", "equation"}:
+                    if unit["translation_status"] != "skipped":
+                        raise ValueError
+                if unit["type"] != "image" and unit["asset_ref"]:
+                    raise ValueError
+                if unit["type"] not in {"image", "table"} and not unit["source_content"].strip():
+                    raise ValueError
+        output = {
+            "schema_version": 1, "engine": engine, "source_kind": source_kind, "page_count": page_count,
             "failed_pages": list(dict.fromkeys(failed_pages)), "units": units,
         }
+        if pipeline_version is not None:
+            output["pipeline_version"] = pipeline_version
+        return output
     except (OSError, UnicodeError, json.JSONDecodeError, TypeError, ValueError):
         raise _reader_not_found() from None
     finally:
@@ -989,6 +1197,7 @@ async def source_document(document_id: str, db: Session = Depends(get_db), user:
     media = {
         ".pdf": "application/pdf",
         ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        ".doc": "application/msword",
         ".txt": "text/plain; charset=utf-8",
         ".md": "text/markdown; charset=utf-8",
         ".markdown": "text/markdown; charset=utf-8",
@@ -1100,7 +1309,13 @@ async def reader_asset(document_id: str, version_id: str, name: str,
             if not manifest_name:
                 raise ValueError
             manifest_fd, _ = open_trusted_version_file_at(version_fd, manifest_name)
-            payload = public_comparison_manifest(manifest_fd, doc.id, version.id)
+            asset = db.get(Asset, doc.asset_id)
+            if not asset:
+                raise ValueError
+            payload = public_comparison_manifest(
+                manifest_fd, doc.id, version.id,
+                expected_source_kind=asset.suffix.removeprefix(".").casefold(),
+            )
             expected = f"/api/documents/{quote(doc.id, safe='')}/assets/{quote(version.id, safe='')}/{quote(relative, safe='/')}"
             if expected not in {str(unit.get("asset_ref") or "") for unit in payload["units"]}:
                 raise ValueError

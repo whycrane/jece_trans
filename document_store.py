@@ -19,8 +19,12 @@ from sqlalchemy import or_, select, text
 from sqlalchemy.orm import Session
 
 from config import CONTENT_DIR, OUTPUT_DIR, PARSE_DIR, TRASH_DIR, settings
+from core.document_package import validate_legacy_doc
 from core.local_document_ir import is_local_document_suffix
 from models import Asset, AuditEvent, DocumentGrant, TaskRecord, TranslationVersion, User, UserDocument, utcnow
+
+
+_CFB_MAGIC = bytes.fromhex("d0cf11e0a1b11ae1")
 
 
 @dataclass
@@ -118,6 +122,15 @@ async def store_document_upload(upload: UploadFile) -> StoredDocumentUpload:
                 await asyncio.to_thread(scan_docx, staged)
             except ValueError as exc:
                 raise HTTPException(400, str(exc)) from exc
+        elif magic.startswith(_CFB_MAGIC) and requested_suffix == ".doc":
+            try:
+                await asyncio.to_thread(validate_legacy_doc, staged)
+            except ValueError as exc:
+                raise HTTPException(400, str(exc) + "。") from exc
+            suffix = ".doc"
+            doc_staged = staged.with_suffix(".doc")
+            os.replace(staged, doc_staged)
+            staged = doc_staged
         elif requested_suffix in {".txt", ".md", ".markdown"}:
             suffix = requested_suffix
             try:
@@ -127,7 +140,7 @@ async def store_document_upload(upload: UploadFile) -> StoredDocumentUpload:
             if not is_local_document_suffix(suffix):  # Keep accepted types centralised.
                 raise HTTPException(400, "不支持的本地文档类型。")
         else:
-            raise HTTPException(400, "仅支持未加密的 PDF、DOCX、UTF-8 TXT 或 Markdown 文件。")
+            raise HTTPException(400, "仅支持未加密的 PDF、DOCX、DOC、UTF-8 TXT 或 Markdown 文件。")
         sha = digest.hexdigest()
         lock_dir = CONTENT_DIR / ".locks"
         lock_dir.mkdir(parents=True, exist_ok=True)

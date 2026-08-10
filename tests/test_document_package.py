@@ -1,3 +1,5 @@
+import base64
+import gzip
 import json
 from pathlib import Path
 import re
@@ -17,7 +19,7 @@ from core.document_export import (
 from core.document_images import export_image_pairs
 from core.document_images import export_original_images
 from core.document_ir import BlockCandidate, BlockIR, DocumentIR, PageIR
-from core.document_package import PackageInput, build_package, verify_manifest
+from core.document_package import PackageInput, build_package, validate_legacy_doc, verify_manifest
 from core.pdf_markdown import export_translated_markdown
 
 
@@ -30,6 +32,11 @@ def _ir(*blocks: BlockIR, pages=None) -> DocumentIR:
         pages or [PageIR(0, 240, 160)],
         list(blocks),
     )
+
+
+def _legacy_doc_bytes() -> bytes:
+    fixture = Path(__file__).with_name("fixtures") / "minimal_word97.doc.gz.b64"
+    return gzip.decompress(base64.b64decode(fixture.read_bytes()))
 
 
 def test_image_export_keeps_original_and_translated_pair(tmp_path):
@@ -299,6 +306,12 @@ def _package_input(tmp_path, injected=None, source_suffix=".pdf"):
         pdf.new_page().insert_text((20, 40), "source")
         pdf.save(artifacts["source"])
         pdf.close()
+    elif source_suffix == ".docx":
+        source_document = Document()
+        source_document.add_paragraph("Flow meter")
+        source_document.save(artifacts["source"])
+    elif source_suffix == ".doc":
+        artifacts["source"].write_bytes(_legacy_doc_bytes())
     else:
         artifacts["source"].write_text("Flow meter", encoding="utf-8")
     document = Document()
@@ -340,6 +353,117 @@ def test_package_accepts_utf8_text_as_source_artifact(tmp_path):
     assert verify_manifest(result.manifest).ok is True
     assert (result.root / "source/source.md").read_text(encoding="utf-8") == "Flow meter"
     assert "translated_markdown" not in {item["role"] for item in manifest["artifacts"]}
+
+
+def test_package_accepts_converted_docx_source_and_publishes_only_editable_docx(tmp_path):
+    result = build_package(_package_input(tmp_path, source_suffix=".docx"), tmp_path / "publish")
+    manifest = json.loads(result.manifest.read_text(encoding="utf-8"))
+
+    assert verify_manifest(result.manifest).ok is True
+    source = next(item for item in manifest["artifacts"] if item["role"] == "source")
+    editable = next(item for item in manifest["artifacts"] if item["role"] == "editable_docx")
+    assert source["path"].endswith(".docx")
+    assert editable["path"].endswith(".docx")
+
+
+def test_package_retains_original_doc_source_and_translated_editable_docx(tmp_path):
+    result = build_package(_package_input(tmp_path, source_suffix=".doc"), tmp_path / "publish")
+    manifest = json.loads(result.manifest.read_text(encoding="utf-8"))
+    source = next(item for item in manifest["artifacts"] if item["role"] == "source")
+    editable = next(item for item in manifest["artifacts"] if item["role"] == "editable_docx")
+
+    assert verify_manifest(result.manifest).ok is True
+    assert source["path"].endswith(".doc")
+    assert (result.root / source["path"]).read_bytes() == _legacy_doc_bytes()
+    assert editable["path"].endswith(".docx")
+
+
+def _directory_record_offset(payload: bytearray, name: str) -> int:
+    sector_size = 1 << int.from_bytes(payload[30:32], "little")
+    directory_sector = int.from_bytes(payload[48:52], "little")
+    offset = payload.find(name.encode("utf-16le"), (directory_sector + 1) * sector_size)
+    assert offset >= 512 and offset % 128 == 0
+    return offset
+
+
+def _fat_entry_offset(payload: bytearray, sector_id: int) -> int:
+    sector_size = 1 << int.from_bytes(payload[30:32], "little")
+    fat_sector = int.from_bytes(payload[76:80], "little")
+    return (fat_sector + 1) * sector_size + sector_id * 4
+
+
+def _break_difat_termination(payload: bytearray) -> None:
+    payload[68:72] = (0).to_bytes(4, "little")
+
+
+def _break_fat_marker(payload: bytearray) -> None:
+    fat_sector = int.from_bytes(payload[76:80], "little")
+    offset = _fat_entry_offset(payload, fat_sector)
+    payload[offset : offset + 4] = (0xFFFFFFFE).to_bytes(4, "little")
+
+
+def _orphan_directory_tree(payload: bytearray) -> None:
+    offset = _directory_record_offset(payload, "Root Entry") + 76
+    payload[offset : offset + 4] = (0xFFFFFFFF).to_bytes(4, "little")
+
+
+def _loop_root_stream_chain(payload: bytearray) -> None:
+    root = _directory_record_offset(payload, "Root Entry")
+    start_sector = int.from_bytes(payload[root + 116 : root + 120], "little")
+    offset = _fat_entry_offset(payload, start_sector)
+    payload[offset : offset + 4] = start_sector.to_bytes(4, "little")
+
+
+def _mismatch_word_stream_size(payload: bytearray) -> None:
+    word = _directory_record_offset(payload, "WordDocument")
+    size = int.from_bytes(payload[word + 120 : word + 128], "little")
+    payload[word + 120 : word + 128] = (size + 512).to_bytes(8, "little")
+
+
+def _break_word_fib(payload: bytearray) -> None:
+    offset = payload.find(b"\xec\xa5")
+    assert offset >= 0
+    payload[offset : offset + 2] = b"\x00\x00"
+
+
+def _nest_root_word_inventory(payload: bytearray) -> None:
+    root = _directory_record_offset(payload, "Root Entry")
+    nested = root + 7 * 128
+    assert payload[nested + 66] == 0
+    encoded = "Nested\x00".encode("utf-16le")
+    payload[nested : nested + len(encoded)] = encoded
+    payload[nested + 64 : nested + 66] = len(encoded).to_bytes(2, "little")
+    payload[nested + 66 : nested + 68] = bytes((1, 1))
+    payload[nested + 68 : nested + 76] = (0xFFFFFFFF).to_bytes(4, "little") * 2
+    payload[nested + 76 : nested + 80] = payload[root + 76 : root + 80]
+    payload[nested + 116 : nested + 120] = (0xFFFFFFFE).to_bytes(4, "little")
+    payload[root + 76 : root + 80] = (7).to_bytes(4, "little")
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    (
+        _break_difat_termination,
+        _break_fat_marker,
+        _orphan_directory_tree,
+        _loop_root_stream_chain,
+        _mismatch_word_stream_size,
+        _break_word_fib,
+        _nest_root_word_inventory,
+    ),
+    ids=(
+        "difat-termination", "fat-marker", "orphan-directory", "fat-loop",
+        "stream-size", "word-fib", "nested-word-inventory",
+    ),
+)
+def test_legacy_doc_validator_rejects_malformed_allocation_graphs(tmp_path, mutation):
+    payload = bytearray(_legacy_doc_bytes())
+    mutation(payload)
+    source = tmp_path / "malformed.doc"
+    source.write_bytes(payload)
+
+    with pytest.raises(ValueError, match="DOC 文件容器无效"):
+        validate_legacy_doc(source)
 
 
 def test_package_accepts_optional_translated_markdown(tmp_path):

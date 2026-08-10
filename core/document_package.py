@@ -3,8 +3,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import shutil
+import stat
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -27,6 +29,11 @@ _SENSITIVE_KEY = re.compile(
     re.IGNORECASE,
 )
 _ADDRESS = re.compile(r"(?:https?://|wss?://|\b(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?\b)", re.IGNORECASE)
+_CFB_MAGIC = bytes.fromhex("d0cf11e0a1b11ae1")
+_CFB_FREE = 0xFFFFFFFF
+_CFB_END = 0xFFFFFFFE
+_CFB_FAT = 0xFFFFFFFD
+_CFB_DIFAT = 0xFFFFFFFC
 
 
 @dataclass(frozen=True)
@@ -51,6 +58,283 @@ class PackageInput:
 class ManifestVerification:
     ok: bool
     errors: tuple[str, ...] = ()
+
+
+def validate_legacy_doc(path: Path) -> None:
+    """Validate the complete CFB graph and required Word binary streams."""
+    source = Path(path)
+    descriptor: int | None = None
+    try:
+        entry = source.lstat()
+        if stat.S_ISLNK(entry.st_mode) or not stat.S_ISREG(entry.st_mode):
+            raise ValueError
+        descriptor = os.open(
+            source,
+            os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0),
+        )
+        opened = os.fstat(descriptor)
+        if (
+            not stat.S_ISREG(opened.st_mode)
+            or (opened.st_dev, opened.st_ino, opened.st_size)
+            != (entry.st_dev, entry.st_ino, entry.st_size)
+        ):
+            raise ValueError
+        with os.fdopen(os.dup(descriptor), "rb") as stream:
+            header = stream.read(512)
+            if len(header) != 512 or header[:8] != _CFB_MAGIC or header[28:30] != b"\xfe\xff":
+                raise ValueError
+            major = int.from_bytes(header[26:28], "little")
+            sector_shift = int.from_bytes(header[30:32], "little")
+            if (major, sector_shift) not in {(3, 9), (4, 12)} or int.from_bytes(header[32:34], "little") != 6:
+                raise ValueError
+            sector_size = 1 << sector_shift
+            if entry.st_size < sector_size * 3 or entry.st_size % sector_size:
+                raise ValueError
+            sector_count = entry.st_size // sector_size - 1
+
+            def read_sector(sector_id: int) -> bytes:
+                if type(sector_id) is not int or not 0 <= sector_id < sector_count:
+                    raise ValueError
+                data = os.pread(descriptor, sector_size, (sector_id + 1) * sector_size)
+                if len(data) != sector_size:
+                    raise ValueError
+                return data
+
+            fat_count = int.from_bytes(header[44:48], "little")
+            if not 0 < fat_count <= sector_count:
+                raise ValueError
+            header_difat = [
+                int.from_bytes(header[offset : offset + 4], "little")
+                for offset in range(76, 512, 4)
+            ]
+            fat_sectors = [value for value in header_difat if value != _CFB_FREE]
+            difat_sector = int.from_bytes(header[68:72], "little")
+            difat_count = int.from_bytes(header[72:76], "little")
+            if difat_count > sector_count:
+                raise ValueError
+            visited_difat: set[int] = set()
+            for _ in range(difat_count):
+                if difat_sector in visited_difat:
+                    raise ValueError
+                visited_difat.add(difat_sector)
+                data = read_sector(difat_sector)
+                values = [
+                    int.from_bytes(data[offset : offset + 4], "little")
+                    for offset in range(0, sector_size, 4)
+                ]
+                fat_sectors.extend(value for value in values[:-1] if value != _CFB_FREE)
+                difat_sector = values[-1]
+            if difat_sector != _CFB_END or len(fat_sectors) != fat_count:
+                raise ValueError
+            if len(set(fat_sectors)) != len(fat_sectors):
+                raise ValueError
+            fat: list[int] = []
+            for sector_id in fat_sectors:
+                data = read_sector(sector_id)
+                fat.extend(
+                    int.from_bytes(data[offset : offset + 4], "little")
+                    for offset in range(0, sector_size, 4)
+                )
+            if len(fat) < sector_count:
+                raise ValueError
+            if any(value != _CFB_FREE for value in fat[sector_count:]):
+                raise ValueError
+            if any(fat[sector_id] != _CFB_FAT for sector_id in fat_sectors):
+                raise ValueError
+            if any(fat[sector_id] != _CFB_DIFAT for sector_id in visited_difat):
+                raise ValueError
+            claimed_regular = set(fat_sectors) | visited_difat
+
+            def chain(
+                start: int, allocation: list[int], limit: int,
+                reserved: set[int] | frozenset[int] = frozenset(),
+            ) -> list[int]:
+                if start == _CFB_END:
+                    return []
+                result: list[int] = []
+                current = start
+                seen: set[int] = set()
+                while current != _CFB_END:
+                    if current in seen or not 0 <= current < limit or current >= len(allocation):
+                        raise ValueError
+                    if current in reserved:
+                        raise ValueError
+                    seen.add(current)
+                    result.append(current)
+                    current = allocation[current]
+                    if current in {_CFB_FREE, _CFB_FAT, _CFB_DIFAT}:
+                        raise ValueError
+                return result
+
+            directory_sector = int.from_bytes(header[48:52], "little")
+            directory_chain = chain(directory_sector, fat, sector_count, claimed_regular)
+            if not directory_chain:
+                raise ValueError
+            claimed_regular.update(directory_chain)
+            declared_directory_count = int.from_bytes(header[40:44], "little")
+            if major == 3 and declared_directory_count != 0:
+                raise ValueError
+            if major == 4 and declared_directory_count != len(directory_chain):
+                raise ValueError
+            directory = b"".join(read_sector(value) for value in directory_chain)
+
+            mini_fat_count = int.from_bytes(header[64:68], "little")
+            mini_fat_start = int.from_bytes(header[60:64], "little")
+            mini_fat_chain = chain(mini_fat_start, fat, sector_count, claimed_regular)
+            if len(mini_fat_chain) != mini_fat_count:
+                raise ValueError
+            claimed_regular.update(mini_fat_chain)
+            mini_fat = [
+                int.from_bytes(data[offset : offset + 4], "little")
+                for sector_id in mini_fat_chain
+                for data in (read_sector(sector_id),)
+                for offset in range(0, sector_size, 4)
+            ]
+
+        records: list[dict] = []
+        for offset in range(0, len(directory), 128):
+            record = directory[offset : offset + 128]
+            if len(record) != 128:
+                raise ValueError
+            name_size = int.from_bytes(record[64:66], "little")
+            object_type = record[66]
+            if object_type == 0:
+                records.append({"type": 0})
+                continue
+            if object_type not in {1, 2, 5} or name_size < 2 or name_size > 64 or name_size % 2:
+                raise ValueError
+            if record[name_size - 2 : name_size] != b"\x00\x00":
+                raise ValueError
+            name = bytes(record[: name_size - 2]).decode("utf-16le")
+            if not name:
+                raise ValueError
+            records.append({
+                "name": name, "type": object_type,
+                "left": int.from_bytes(record[68:72], "little"),
+                "right": int.from_bytes(record[72:76], "little"),
+                "child": int.from_bytes(record[76:80], "little"),
+                "start": int.from_bytes(record[116:120], "little"),
+                "size": int.from_bytes(record[120:128], "little"),
+            })
+        if (
+            not records or records[0].get("name") != "Root Entry" or records[0].get("type") != 5
+            or records[0].get("left") != _CFB_FREE or records[0].get("right") != _CFB_FREE
+            or any(record.get("type") == 5 for record in records[1:])
+        ):
+            raise ValueError
+
+        reachable = {0}
+        children_by_parent: dict[int, list[int]] = {}
+        pending = [(records[0]["child"], 0, 0)]
+        while pending:
+            index, parent, depth = pending.pop()
+            if index == _CFB_FREE:
+                continue
+            if (
+                depth > len(records) or not 0 <= index < len(records)
+                or records[index].get("type") == 0 or index in reachable
+            ):
+                raise ValueError
+            reachable.add(index)
+            children_by_parent.setdefault(parent, []).append(index)
+            record = records[index]
+            pending.append((record["right"], parent, depth + 1))
+            pending.append((record["left"], parent, depth + 1))
+            if record["type"] == 1:
+                pending.append((record["child"], index, depth + 1))
+            elif record["child"] != _CFB_FREE:
+                raise ValueError
+        if any(record.get("type", 0) and index not in reachable for index, record in enumerate(records)):
+            raise ValueError
+        for children in children_by_parent.values():
+            names = [records[index]["name"].casefold() for index in children]
+            if len(names) != len(set(names)):
+                raise ValueError
+        if any(
+            record["type"] == 1 and record["size"] != 0
+            for record in (records[index] for index in reachable)
+        ):
+            raise ValueError
+
+        def regular_stream(record: dict) -> bytes:
+            size = record["size"]
+            sectors = chain(record["start"], fat, sector_count, claimed_regular)
+            expected = (size + sector_size - 1) // sector_size if size else 0
+            if len(sectors) != expected:
+                raise ValueError
+            claimed_regular.update(sectors)
+            return b"".join(read_sector(value) for value in sectors)[:size]
+
+        mini_stream = regular_stream(records[0])
+        mini_sector_size = 1 << int.from_bytes(header[32:34], "little")
+        mini_cutoff = int.from_bytes(header[56:60], "little")
+        if mini_cutoff != 4096 or len(mini_stream) % mini_sector_size:
+            raise ValueError
+        mini_sector_count = len(mini_stream) // mini_sector_size
+        claimed_mini: set[int] = set()
+
+        def stream_data(record: dict) -> bytes:
+            size = record["size"]
+            if size == 0:
+                if record["start"] != _CFB_END:
+                    raise ValueError
+                return b""
+            if size >= mini_cutoff:
+                return regular_stream(record)
+            mini_chain = chain(record["start"], mini_fat, mini_sector_count, claimed_mini)
+            expected = (size + mini_sector_size - 1) // mini_sector_size
+            if len(mini_chain) != expected:
+                raise ValueError
+            claimed_mini.update(mini_chain)
+            data = bytearray()
+            for sector_id in mini_chain:
+                start = sector_id * mini_sector_size
+                end = start + mini_sector_size
+                if end > len(mini_stream):
+                    raise ValueError
+                data.extend(mini_stream[start:end])
+            return bytes(data[:size])
+
+        stream_payloads = {
+            index: stream_data(records[index])
+            for index in sorted(reachable)
+            if records[index]["type"] == 2
+        }
+        if any(
+            (sector_id in claimed_regular) != (fat[sector_id] != _CFB_FREE)
+            for sector_id in range(sector_count)
+        ):
+            raise ValueError
+        if any(
+            (sector_id in claimed_mini) != (mini_fat[sector_id] != _CFB_FREE)
+            for sector_id in range(mini_sector_count)
+        ) or any(value != _CFB_FREE for value in mini_fat[mini_sector_count:]):
+            raise ValueError
+
+        root_entries = {
+            records[index]["name"]: index for index in children_by_parent.get(0, [])
+        }
+        word_index = root_entries.get("WordDocument")
+        if word_index is None or records[word_index].get("type") != 2:
+            raise ValueError
+        word_data = stream_payloads[word_index]
+        if len(word_data) < 32 or int.from_bytes(word_data[:2], "little") != 0xA5EC:
+            raise ValueError
+        n_fib = int.from_bytes(word_data[2:4], "little")
+        if not 0x0065 <= n_fib <= 0x0200:
+            raise ValueError
+        table_name = "1Table" if int.from_bytes(word_data[10:12], "little") & 0x0200 else "0Table"
+        table_index = root_entries.get(table_name)
+        if (
+            table_index is None or records[table_index].get("type") != 2
+            or not stream_payloads.get(table_index)
+        ):
+            raise ValueError
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
+        raise ValueError("DOC 文件容器无效或不是 Word 97-2003 文档") from exc
+    finally:
+        if descriptor is not None:
+            os.close(descriptor)
 
 
 def build_package(value: PackageInput, output_root: Path) -> PackageResult:
@@ -297,6 +581,8 @@ def _validate_source_document(path: Path) -> None:
             Document(path)
         except Exception as exc:
             raise ValueError(f"source DOCX 无法读取：{exc}") from exc
+    elif suffix == ".doc":
+        validate_legacy_doc(path)
     elif suffix in {".txt", ".md", ".markdown"}:
         try:
             path.read_text(encoding="utf-8")

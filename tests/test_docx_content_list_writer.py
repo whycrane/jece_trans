@@ -42,7 +42,8 @@ def _source_docx(path: Path) -> Path:
                 body = root.find(f"{{{W}}}body")
                 paragraph = ET.Element(f"{{{W}}}p")
                 math = ET.SubElement(paragraph, f"{{{M}}}oMath")
-                ET.SubElement(math, f"{{{M}}}r")
+                run = ET.SubElement(math, f"{{{M}}}r")
+                ET.SubElement(run, f"{{{M}}}t").text = "x + 1"
                 body.insert(len(body) - 1, paragraph)
                 data = ET.tostring(root, xml_declaration=True, encoding="UTF-8")
             target.writestr(info, data)
@@ -158,6 +159,29 @@ def test_writer_fails_closed_for_mismatch_unsafe_destination_cancellation_and_ro
     assert destination.read_bytes() == b"old destination"
 
 
+def test_writer_accepts_only_a_relative_filename_below_explicit_trusted_root(tmp_path: Path):
+    source = _source_docx(tmp_path / "source.docx")
+    items, snapshot = _translated_items(source, tmp_path / "work")
+    trusted = tmp_path / "private-version"
+    trusted.mkdir()
+
+    result = write_translated_docx(
+        source, items, snapshot, Path("translated.docx"), destination_root=trusted,
+    )
+
+    assert result == trusted / "translated.docx"
+    assert result.is_file()
+    with pytest.raises(ValueError, match="不安全"):
+        write_translated_docx(
+            source, items, snapshot, tmp_path / "absolute.docx",
+            destination_root=trusted,
+        )
+    with pytest.raises(ValueError, match="不安全"):
+        write_translated_docx(
+            source, items, snapshot, Path("nested/translated.docx"),
+            destination_root=trusted,
+        )
+
 def test_writer_retains_path_free_cleanup_marker(tmp_path: Path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     source = _source_docx(tmp_path / "source.docx")
@@ -168,6 +192,19 @@ def test_writer_retains_path_free_cleanup_marker(tmp_path: Path, monkeypatch):
     stages = list(tmp_path.glob(".result.docx.write-*"))
     assert len(stages) == 1
     assert (stages[0] / "retained_cleanup_pending").read_text() == "cleanup_pending\n"
+
+
+@pytest.mark.parametrize("kind", ["equation", "image"])
+def test_writer_rejects_non_skipped_equation_and_image(tmp_path: Path, monkeypatch, kind: str):
+    monkeypatch.chdir(tmp_path)
+    source = _source_docx(tmp_path / "source.docx")
+    items, snapshot = _translated_items(source, tmp_path / "work")
+    item = next(value for value in items if value["type"] == kind)
+    item["translation_status"] = "success"
+
+    with pytest.raises(ValueError, match="跳过"):
+        write_translated_docx(source, items, snapshot, Path("translated.docx"))
+    assert not (tmp_path / "translated.docx").exists()
 
 
 def test_writer_rejects_multi_paragraph_table_cell_and_change_after_anchor_read(tmp_path: Path, monkeypatch):

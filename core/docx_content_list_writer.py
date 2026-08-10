@@ -327,6 +327,10 @@ def _validate_items(items: list[dict], snapshot: dict, baseline: list[dict], sou
         status = item.get("translation_status")
         if not isinstance(status, str) or status not in _STATUSES:
             raise ValueError("译文内容清单翻译状态无效")
+        if item.get("translatable") is False and status != "skipped":
+            raise ValueError("DOCX 不可翻译内容必须保持跳过状态")
+        if kind in {"equation", "image"} and status != "skipped":
+            raise ValueError("DOCX 公式和图片必须保持跳过状态")
         if kind == "image":
             ref = item.get("image_ref")
             if not isinstance(ref, str) or ref not in expected_assets:
@@ -372,11 +376,18 @@ def _validate_items(items: list[dict], snapshot: dict, baseline: list[dict], sou
     return replacements
 
 
-def _safe_destination(source: Path, destination: Path) -> Path:
+def _safe_destination(
+    source: Path, destination: Path, destination_root: Path | None = None,
+) -> Path:
     value = Path(destination)
     if value.is_absolute() or value.suffix.casefold() != ".docx" or ".." in value.parts:
         raise ValueError("DOCX 输出路径不安全")
-    parent = _safe_directory(value.parent, "DOCX 输出")
+    if destination_root is not None:
+        if len(value.parts) != 1:
+            raise ValueError("DOCX 输出路径不安全")
+        parent = _safe_directory(Path(destination_root), "DOCX 输出")
+    else:
+        parent = _safe_directory(value.parent, "DOCX 输出")
     result = parent / value.name
     try:
         entry = result.lstat()
@@ -413,6 +424,7 @@ def write_translated_docx(
     destination: Path,
     *,
     cancelled: CancelledCb | None = None,
+    destination_root: Path | None = None,
 ) -> Path:
     """Patch successful source IDs atomically and verify the original snapshot."""
     source = Path(source_docx)
@@ -420,7 +432,7 @@ def write_translated_docx(
         raise ValueError("仅支持 .docx 源文件")
     _regular(source, "DOCX 源文件")
     _safe_directory(source.parent, "DOCX 源")
-    output = _safe_destination(source, Path(destination))
+    output = _safe_destination(source, Path(destination), destination_root)
     _cancelled(cancelled)
     snapshot, baseline = _load_snapshot(Path(snapshot_path))
     scan = _validate_snapshot_for_source(snapshot, source, cancelled)
