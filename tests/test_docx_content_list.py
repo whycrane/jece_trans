@@ -10,6 +10,7 @@ import zipfile
 from pathlib import Path
 
 import pytest
+from docx import Document
 from lxml import etree as ET
 
 import core.docx_content_list as content_list_module
@@ -249,7 +250,36 @@ def test_json_items_use_strict_type_specific_fields(rich_docx: Path, tmp_path: P
     }
     for item in result.items:
         assert set(item) <= allowed[item["type"]]
+        if item["type"] == "table":
+            for row in item["rows"]:
+                assert set(row) == {"source_id", "cells"}
+                for cell in row["cells"]:
+                    assert set(cell) == {
+                        "source_id", "text", "source_anchor", "translatable",
+                        "writeback_safe",
+                    }
         json.dumps(item, ensure_ascii=False, allow_nan=False)
+
+
+def test_table_cells_publish_static_writeback_capability(tmp_path: Path):
+    source = tmp_path / "mixed-table.docx"
+    document = Document()
+    table = document.add_table(rows=1, cols=2)
+    table.cell(0, 0).text = "English description"
+    table.cell(0, 0).add_paragraph("FC-101")
+    table.cell(0, 1).text = "Service description FC-102"
+    document.save(source)
+
+    built = build_docx_content_list(source, tmp_path / "work")
+    table_item = next(item for item in built.items if item["type"] == "table")
+    first, second = table_item["rows"][0]["cells"]
+
+    assert first["translatable"] is True
+    assert first["writeback_safe"] is False
+    assert second["translatable"] is True
+    assert second["writeback_safe"] is True
+    persisted = json.loads(built.content_list_path.read_text(encoding="utf-8"))
+    assert persisted == list(built.items)
 
 
 def test_heading_level_requires_verified_styles_definition(rich_docx: Path, tmp_path: Path):

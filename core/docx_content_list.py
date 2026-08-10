@@ -560,22 +560,18 @@ def _table_item(
                 "row_index": row_index, "cell_index": cell_index,
             }
             anchors[cell_id] = cell_anchor
-            values: list[str] = []
-            for paragraph in cell.iter(f"{{{W}}}p"):
-                paragraph_index = paragraph_indexes.get(paragraph)
-                if paragraph_index is None:
-                    continue
-                # A nested table is emitted as its own structural item.  Its
-                # paragraphs must not also be folded into the outer cell.
-                if _ancestor(paragraph, "tbl") is not table:
-                    continue
-                values.extend(value["text"] for value in segments.get(paragraph_index, ()))
-            text = " ".join(value for value in values if value)
-            translatable = any(
-                bool(value["translatable"])
+            cell_segments = [
+                value
                 for paragraph in cell.iter(f"{{{W}}}p")
                 if _ancestor(paragraph, "tbl") is table
                 for value in segments.get(paragraph_indexes.get(paragraph, -1), ())
+            ]
+            values = [str(value["text"]) for value in cell_segments]
+            text = " ".join(value for value in values if value)
+            translatable = any(bool(value["translatable"]) for value in cell_segments)
+            writeback_safe = (
+                len(cell_segments) == 1
+                and bool(cell_segments[0]["translatable"])
             )
             table_translatable = table_translatable or translatable
             if text:
@@ -585,6 +581,7 @@ def _table_item(
                 "text": text,
                 "source_anchor": cell_anchor,
                 "translatable": translatable,
+                "writeback_safe": writeback_safe,
             })
             html_cells.append(f"<td>{html.escape(text, quote=True)}</td>")
         rows_json.append({"source_id": row_id, "cells": cells_json})
