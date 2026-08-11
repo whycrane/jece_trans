@@ -678,11 +678,15 @@ async def run_document_task_async(task_id: str) -> None:
             translated_path = out_dir / "translated_ir.json"
             translated.save(translated_path)
             local_stats = asdict(local_translation.stats)
-            untranslated = sum(
+            unit_failures = sum(
                 unit["translation_status"] not in {"success", "skipped"}
                 for unit in comparison["units"]
                 if unit["source_content"] or unit["type"] == "table"
             )
+            raw_fallback_cells = local_stats.get("fallback_count", 0)
+            if type(raw_fallback_cells) is not int or raw_fallback_cells < 0:
+                raise ValueError("DOCX 表格 fallback 统计无效")
+            untranslated = unit_failures + raw_fallback_cells
             stats = {
                 "total": len(comparison["units"]),
                 "untranslated": untranslated,

@@ -52,6 +52,17 @@ def _docx_bytes(text: str = "DCS Distributed Control System") -> bytes:
     return stream.getvalue()
 
 
+def _partial_table_docx_bytes() -> bytes:
+    stream = io.BytesIO()
+    document = Document()
+    table = document.add_table(rows=1, cols=2)
+    table.cell(0, 0).text = "English description"
+    table.cell(0, 0).add_paragraph("FC-101")
+    table.cell(0, 1).text = "Service English"
+    document.save(stream)
+    return stream.getvalue()
+
+
 def _pdf_bytes() -> bytes:
     stream = io.BytesIO()
     document = fitz.open()
@@ -358,6 +369,106 @@ def test_docx_worker_real_adapter_and_writer_publish_inside_private_version_root
     output = Path(version.translated_ir_path).parent / "translated.docx"
     assert output.is_file()
     assert "流量计" in "\n".join(paragraph.text for paragraph in Document(output).paragraphs)
+
+
+def test_docx_worker_partial_table_cell_fallback_is_visible_and_counted(
+    db_session, library_env, monkeypatch,
+):
+    client = _client(db_session, library_env.alice)
+    uploaded = _upload(
+        client,
+        name="partial-table.docx",
+        payload=_partial_table_docx_bytes(),
+    ).json()
+    document_id = uploaded["document_id"]
+    created = client.post(
+        f"/api/documents/{document_id}/translations"
+    ).json()
+
+    def translate_partial_table(
+        source_path: Path, translated_path: Path, **_kwargs,
+    ):
+        items = json.loads(Path(source_path).read_text(encoding="utf-8"))
+        table = next(item for item in items if item["type"] == "table")
+        first, second = table["rows"][0]["cells"]
+        assert first["writeback_safe"] is False
+        assert second["writeback_safe"] is True
+        table.update(
+            translation_status="success",
+            translated_table_body=table["table_body"].replace(
+                "Service English", "介质说明"
+            ),
+            table_translation_partial=True,
+            table_translation_success_cell_count=1,
+            table_translation_fallback_cell_count=1,
+            table_translation_fallbacks=[{
+                "cell_id": "cell-0001",
+                "error": "单元格无法安全回写，已保留原文",
+            }],
+        )
+        for item in items:
+            item.setdefault("translation_status", "skipped")
+        Path(translated_path).write_text(
+            json.dumps(items, ensure_ascii=False), encoding="utf-8"
+        )
+        stats = ContentListTranslationStats(
+            total_count=len(items), translated_unit_count=1,
+            success_count=1, failed_count=0,
+            skipped_count=max(0, len(items) - 1), fallback_count=1,
+            equation_count=0, table_count=1, table_failed_count=0,
+            auxiliary_count=0, model_call_count=1,
+        )
+        return ContentListTranslationResult(
+            Path(source_path), Path(translated_path), stats,
+            TranslationStats(1, 1, 0, 1, 0, 0),
+        )
+
+    monkeypatch.setattr(worker, "translate_content_list", translate_partial_table)
+    monkeypatch.setattr(
+        worker, "run_pdf_translation",
+        lambda *_args, **_kwargs: pytest.fail("PDF branch called"),
+    )
+    monkeypatch.setattr(
+        worker, "build_local_document_ir",
+        lambda *_args, **_kwargs: pytest.fail("legacy branch called"),
+    )
+    monkeypatch.setattr(
+        worker, "translate_ir",
+        lambda *_args, **_kwargs: pytest.fail("legacy translation called"),
+    )
+
+    asyncio.run(worker.run_document_task_async(created["task_id"]))
+    db_session.expire_all()
+    version = db_session.get(TranslationVersion, created["version"]["id"])
+
+    assert version.status == "done"
+    assert version.stats["untranslated"] == 1
+    assert version.stats["translation_stats"]["fallback_count"] == 1
+    published = Path(version.translated_ir_path).parent
+    rendered = Document(published / "translated.docx")
+    values = [
+        paragraph.text
+        for cell in rendered.tables[0].rows[0].cells
+        for paragraph in cell.paragraphs
+    ]
+    assert values.count("FC-101") == 1
+    assert "English description" in values
+    assert "介质说明" in values
+
+    manifest = json.loads(
+        (published / "comparison_manifest.json").read_text(encoding="utf-8")
+    )
+    table = next(unit for unit in manifest["units"] if unit["type"] == "table")
+    assert table["structured_content"]["fallback_cell_count"] == 1
+    assert table["structured_content"]["translated_rows"][0][1] == "介质说明"
+    assert table["warnings"] == ["表格有 1 个单元格未翻译，已保留原文"]
+
+    public = client.get(
+        f"/api/documents/{document_id}/read/{version.id}"
+    ).json()
+    public_table = next(unit for unit in public["units"] if unit["type"] == "table")
+    assert public_table["structured_content"]["fallback_cell_count"] == 1
+    assert public_table["structured_content"]["translated_rows"][0][1] == "介质说明"
 
 
 def test_doc_converts_privately_publishes_docx_and_retains_original_download(
