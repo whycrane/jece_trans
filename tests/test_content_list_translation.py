@@ -83,8 +83,16 @@ def _source_items() -> list[dict]:
                 {
                     "source_id": "row-1",
                     "cells": [
-                        {"source_id": "cell-1", "text": "Flow rate", "source_anchor": {"cell": 0}},
-                        {"source_id": "cell-2", "text": "$Q$", "source_anchor": {"cell": 1}},
+                        {
+                            "source_id": "cell-1", "text": "Flow rate",
+                            "source_anchor": {"cell": 0}, "translatable": True,
+                            "writeback_safe": True,
+                        },
+                        {
+                            "source_id": "cell-2", "text": "$Q$",
+                            "source_anchor": {"cell": 1}, "translatable": False,
+                            "writeback_safe": False,
+                        },
                     ],
                 }
             ],
@@ -438,6 +446,156 @@ def test_table_metadata_is_whitelisted_and_fallback_errors_are_sanitized(tmp_pat
     assert table["table_translation_fallbacks"] == [{"cell_id": "cell-0001", "error": "[已隐藏]"}]
     assert "raw_model_response" not in table
     assert "api_key=private" not in output.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("kernel_reports_fallback", [False, True])
+def test_unsafe_table_cell_forces_single_cell_fallback_and_deduplicates_kernel_fallback(
+    tmp_path: Path, monkeypatch, kernel_reports_fallback: bool,
+):
+    source = tmp_path / "content_list.json"
+    output = tmp_path / "translated_content_list.json"
+    items = _source_items()
+    items[4].pop("image_caption")
+    items[4].pop("image_footnote")
+    table = items[3]
+    table["table_body"] = (
+        "<table><tbody><tr><td>English description FC-101</td>"
+        "<td>Service description</td></tr></tbody></table>"
+    )
+    first, second = table["rows"][0]["cells"]
+    first.update(
+        text="English description FC-101",
+        translatable=True,
+        writeback_safe=False,
+    )
+    second.update(
+        text="Service description",
+        translatable=True,
+        writeback_safe=True,
+    )
+    _write(source, items)
+
+    def kernel(kernel_source, kernel_output, *_args, **_kwargs):
+        produced = _read(kernel_source)
+        produced_table = next(item for item in produced if item["type"] == "table")
+        protected_body = produced_table["table_body"]
+        produced_table.update(
+            translation_status="success",
+            translated_table_body=(
+                protected_body
+                .replace("English description", "中文说明")
+                .replace("Service description", "介质说明")
+            ),
+            table_translation_partial=kernel_reports_fallback,
+            table_translation_success_cell_count=(1 if kernel_reports_fallback else 2),
+            table_translation_fallback_cell_count=(1 if kernel_reports_fallback else 0),
+            table_translation_fallbacks=(
+                [{"cell_id": "cell-0001", "error": "kernel timeout"}]
+                if kernel_reports_fallback else []
+            ),
+        )
+        _write(kernel_output, produced)
+        return content_list_translation.TranslationStats(2, 2, 0, 1, 0, 0)
+
+    monkeypatch.setattr(content_list_translation, "translate_content_list_file", kernel)
+    result = translate_content_list(
+        source, output, translator=FakeTranslator({}), concurrency=1, max_retries=1,
+    )
+    translated = next(item for item in _read(output) if item["type"] == "table")
+
+    assert "<td>English description FC-101</td>" in translated["translated_table_body"]
+    assert "<td>介质说明</td>" in translated["translated_table_body"]
+    assert translated["table_translation_partial"] is True
+    assert translated["table_translation_success_cell_count"] == 1
+    assert translated["table_translation_fallback_cell_count"] == 1
+    assert [entry["cell_id"] for entry in translated["table_translation_fallbacks"]] == [
+        "cell-0001"
+    ]
+    assert len(translated["table_translation_fallbacks"]) == 1
+    assert result.stats.fallback_count == 1
+    if not kernel_reports_fallback:
+        assert translated["table_translation_fallbacks"][0]["error"] == (
+            "单元格无法安全回写，已保留原文"
+        )
+
+
+def test_all_unsafe_table_cells_remain_a_successful_partial_table(
+    tmp_path: Path, monkeypatch,
+):
+    source = tmp_path / "content_list.json"
+    output = tmp_path / "translated_content_list.json"
+    items = _source_items()
+    items[4].pop("image_caption")
+    items[4].pop("image_footnote")
+    table = items[3]
+    table["table_body"] = (
+        "<table><tbody><tr><td>English description FC-101</td></tr></tbody></table>"
+    )
+    table["rows"][0]["cells"] = [
+        {
+            "source_id": "cell-1",
+            "text": "English description FC-101",
+            "source_anchor": {"cell": 0},
+            "translatable": True,
+            "writeback_safe": False,
+        }
+    ]
+    _write(source, items)
+
+    def kernel(kernel_source, kernel_output, *_args, **_kwargs):
+        produced = _read(kernel_source)
+        produced_table = next(item for item in produced if item["type"] == "table")
+        produced_table.update(
+            translation_status="success",
+            translated_table_body=produced_table["table_body"].replace(
+                "English description", "中文说明"
+            ),
+            table_translation_partial=False,
+            table_translation_success_cell_count=1,
+            table_translation_fallback_cell_count=0,
+            table_translation_fallbacks=[],
+        )
+        _write(kernel_output, produced)
+        return content_list_translation.TranslationStats(1, 1, 0, 1, 0, 0)
+
+    monkeypatch.setattr(content_list_translation, "translate_content_list_file", kernel)
+    translate_content_list(
+        source, output, translator=FakeTranslator({}), concurrency=1, max_retries=1,
+    )
+    translated = next(item for item in _read(output) if item["type"] == "table")
+
+    assert translated["translation_status"] == "success"
+    assert translated["translated_table_body"] == table["table_body"]
+    assert translated["table_translation_partial"] is True
+    assert translated["table_translation_success_cell_count"] == 0
+    assert translated["table_translation_fallback_cell_count"] == 1
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        lambda cell: cell.pop("writeback_safe"),
+        lambda cell: cell.__setitem__("writeback_safe", "yes"),
+        lambda cell: cell.update(translatable=False, writeback_safe=True),
+    ],
+)
+def test_rejects_invalid_table_cell_writeback_contract_before_model_calls(
+    tmp_path: Path, mutate,
+):
+    source = tmp_path / "content_list.json"
+    output = tmp_path / "translated_content_list.json"
+    items = _source_items()
+    mutate(items[3]["rows"][0]["cells"][0])
+    _write(source, items)
+    translator = FakeTranslator({})
+
+    with pytest.raises(TranslationContentError, match="回写合同"):
+        translate_content_list(
+            source, output, translator=translator, concurrency=1, max_retries=1,
+        )
+
+    assert translator.received == []
+    assert not output.exists()
 
 
 def test_rejects_table_metadata_with_unexpected_fallback_cell_id(tmp_path: Path, monkeypatch):

@@ -268,6 +268,14 @@ def _validate_rows(
                 raise TranslationContentError(f"本地内容清单第 {index} 项表格单元格无效")
             if cell_id in seen_ids:
                 raise TranslationContentError(f"本地内容清单第 {index} 项表格单元格重复")
+            if (
+                type(cell.get("translatable")) is not bool
+                or type(cell.get("writeback_safe")) is not bool
+                or (cell["writeback_safe"] and not cell["translatable"])
+            ):
+                raise TranslationContentError(
+                    f"本地内容清单第 {index} 项表格单元格回写合同无效"
+                )
             seen_ids.add(cell_id)
     if tuple(row_shape) != table_shape:
         raise TranslationContentError(f"本地内容清单第 {index} 项表格行列与 HTML 不一致")
@@ -694,6 +702,75 @@ def _safe_table_metadata(
     return partial, success_count, fallback_count, clean_fallbacks
 
 
+def _table_cell_matches(value: str) -> tuple[re.Match[str], ...]:
+    expected = sum(_table_shape(value))
+    matches = tuple(_TABLE_CELL_CONTENT.finditer(value))
+    if len(matches) != expected:
+        raise TranslationContentError("表格单元格结构无效")
+    return matches
+
+
+def _replace_table_cell_contents(
+    body: str,
+    replacements: dict[int, str],
+) -> str:
+    matches = _table_cell_matches(body)
+    chunks: list[str] = []
+    cursor = 0
+    for ordinal, match in enumerate(matches, start=1):
+        chunks.append(body[cursor:match.start(2)])
+        chunks.append(replacements.get(ordinal, match.group(2)))
+        cursor = match.end(2)
+    chunks.append(body[cursor:])
+    return "".join(chunks)
+
+
+def _force_unsafe_table_cell_fallbacks(
+    source: dict[str, Any],
+    translated: str,
+    success_count: int,
+    fallbacks: list[dict[str, str]],
+) -> tuple[str, bool, int, int, list[dict[str, str]]]:
+    cells = [cell for row in source["rows"] for cell in row["cells"]]
+    source_matches = _table_cell_matches(source["table_body"])
+    translated_matches = _table_cell_matches(translated)
+    if len(cells) != len(source_matches) or len(cells) != len(translated_matches):
+        raise TranslationContentError("表格单元格结构无效")
+
+    fallback_by_id = {entry["cell_id"]: entry for entry in fallbacks}
+    replacements: dict[int, str] = {}
+    for ordinal, (cell, source_match) in enumerate(
+        zip(cells, source_matches), start=1
+    ):
+        if cell["writeback_safe"]:
+            continue
+        replacements[ordinal] = source_match.group(2)
+        if not cell["translatable"]:
+            continue
+        cell_id = f"cell-{ordinal:04d}"
+        if cell_id in fallback_by_id:
+            continue
+        fallback_by_id[cell_id] = {
+            "cell_id": cell_id,
+            "error": "单元格无法安全回写，已保留原文",
+        }
+        success_count = max(0, success_count - 1)
+
+    if replacements:
+        translated = _replace_table_cell_contents(translated, replacements)
+    ordered_fallbacks = [fallback_by_id[key] for key in sorted(fallback_by_id)]
+    fallback_count = len(ordered_fallbacks)
+    if success_count + fallback_count > len(cells):
+        raise TranslationContentError("表格翻译元数据无效")
+    return (
+        translated,
+        fallback_count > 0,
+        success_count,
+        fallback_count,
+        ordered_fallbacks,
+    )
+
+
 def _copy_table_outcome(
     source: dict[str, Any],
     produced: dict[str, Any],
@@ -708,18 +785,34 @@ def _copy_table_outcome(
             translated = _restore_table_value(translated, protected)
         except ValueError:
             translated = None
-    valid = (
+    structurally_valid = (
         status == "success"
         and isinstance(translated, str)
         and bool(translated.strip())
-        and translated != source_body
         and _table_shape(translated) == _table_shape(source_body)
         and all(formula in translated for formula in _FORMULA_LITERAL.findall(source_body))
     )
-    if valid:
+    partial = False
+    success_count = 0
+    fallback_count = 0
+    fallbacks: list[dict[str, str]] = []
+    if structurally_valid:
         partial, success_count, fallback_count, fallbacks = _safe_table_metadata(
             source, produced
         )
+        translated, partial, success_count, fallback_count, fallbacks = (
+            _force_unsafe_table_cell_fallbacks(
+                source, translated, success_count, fallbacks
+            )
+        )
+    valid = (
+        structurally_valid
+        and isinstance(translated, str)
+        and _table_shape(translated) == _table_shape(source_body)
+        and all(formula in translated for formula in _FORMULA_LITERAL.findall(source_body))
+        and (translated != source_body or fallback_count > 0)
+    )
+    if valid:
         target["translated_table_body"] = translated
         target["translation_status"] = "success"
         target["table_translation_partial"] = partial
