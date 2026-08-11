@@ -43,7 +43,7 @@ from core.term_memory import (
     normalize_term_source, update_managed_term,
 )
 from core.versioned_translation import (
-    glossary_fingerprint, model_fingerprint,
+    docx_model_fingerprint, glossary_fingerprint, model_fingerprint,
 )
 from core.pdf_trans_runtime import PDF_TRANS_PIPELINE_VERSION, PDF_TRANS_PROMPT_VERSION
 from database import SessionLocal, get_db
@@ -201,7 +201,7 @@ def _provisional_signature(asset: Asset) -> tuple[str, str, str]:
             PDF_TRANS_PROMPT_VERSION,
         ])
     elif asset.suffix in {".docx", ".doc"}:
-        model = model_fingerprint(cfg)
+        model = docx_model_fingerprint(cfg)
         raw = "|".join([
             asset.sha256, DOCUMENT_CONTENT_LIST_PIPELINE_VERSION, model, glossary,
             PDF_TRANS_PROMPT_VERSION,

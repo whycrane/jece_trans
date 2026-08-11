@@ -1491,6 +1491,64 @@ def test_queued_docx_rejects_changed_config_without_output(db_session, library_e
     assert not (library_env.outputs / "documents" / version.asset_id / version.id).exists()
 
 
+@pytest.mark.parametrize("suffix", [".docx", ".doc"])
+def test_docx_signature_ignores_mineru_but_tracks_translation_model(
+    library_env, suffix,
+):
+    asset = SimpleNamespace(suffix=suffix, sha256="a" * 64)
+    initial_signature, initial_model, _glossary = (
+        document_api._provisional_signature(asset)
+    )
+
+    library_env.cfg["model_profiles"]["mineru_api"] = {
+        "enabled": True,
+        "base_url": "http://changed-mineru.internal:7100",
+        "backend": "hybrid-engine",
+        "server_url": "",
+        "timeout": 900,
+        "concurrency": 4,
+    }
+    mineru_signature, mineru_model, _glossary = (
+        document_api._provisional_signature(asset)
+    )
+    assert (mineru_signature, mineru_model) == (
+        initial_signature, initial_model,
+    )
+
+    library_env.cfg["model_profiles"]["translation_model"]["model"] = (
+        "changed-translation-model"
+    )
+    translated_signature, translated_model, _glossary = (
+        document_api._provisional_signature(asset)
+    )
+    assert translated_signature != initial_signature
+    assert translated_model != initial_model
+
+
+def test_queued_docx_ignores_mineru_change_after_queue(
+    db_session, library_env, monkeypatch,
+):
+    client = _client(db_session, library_env.alice)
+    document_id = _upload(client).json()["document_id"]
+    created = client.post(f"/api/documents/{document_id}/translations").json()
+    _content_list_boundaries(monkeypatch)
+    library_env.cfg["model_profiles"]["mineru_api"] = {
+        "enabled": True,
+        "base_url": "http://changed-mineru.internal:7100",
+        "backend": "hybrid-engine",
+        "server_url": "",
+        "timeout": 900,
+        "concurrency": 4,
+    }
+
+    asyncio.run(worker.run_document_task_async(created["task_id"]))
+    db_session.expire_all()
+
+    task = db_session.get(TaskRecord, created["task_id"])
+    version = db_session.get(TranslationVersion, created["version"]["id"])
+    assert task.status == version.status == "done"
+
+
 def test_running_docx_uses_one_frozen_config_snapshot(db_session, library_env, monkeypatch):
     client = _client(db_session, library_env.alice)
     document_id = _upload(client).json()["document_id"]
@@ -1518,7 +1576,7 @@ def _create_pdf_translation(client, db):
     return document_id, created
 
 
-@pytest.mark.parametrize("changed", ["config", "glossary"])
+@pytest.mark.parametrize("changed", ["translation", "mineru", "glossary"])
 def test_queued_pdf_rejects_changed_snapshot(db_session, library_env, monkeypatch, changed):
     client = _client(db_session, library_env.alice)
     _document_id, created = _create_pdf_translation(client, db_session)
@@ -1530,8 +1588,17 @@ def test_queued_pdf_rejects_changed_snapshot(db_session, library_env, monkeypatc
         called = True
         raise AssertionError
     monkeypatch.setattr(worker, "build_document_ir", must_not_parse)
-    if changed == "config":
+    if changed == "translation":
         library_env.cfg["model_profiles"]["translation_model"]["model"] = "changed-pdf-model"
+    elif changed == "mineru":
+        library_env.cfg["model_profiles"]["mineru_api"] = {
+            "enabled": True,
+            "base_url": "http://changed-mineru.internal:7100",
+            "backend": "hybrid-engine",
+            "server_url": "",
+            "timeout": 900,
+            "concurrency": 4,
+        }
     else:
         glossary["flow meter"] = "流量计"
     asyncio.run(worker.run_document_task_async(created["task_id"]))

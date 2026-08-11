@@ -56,7 +56,7 @@ from core.pdf_trans_runtime import (
 from pdf_trans.translation_client import DEFAULT_TRANSLATION_MAX_RETRIES
 from core.production_acceptance import run_acceptance
 from core.versioned_translation import (
-    glossary_fingerprint, model_fingerprint, PROMPT_VERSION,
+    docx_model_fingerprint, glossary_fingerprint, model_fingerprint, PROMPT_VERSION,
     TranslationIncomplete, translate_ir,
 )
 from database import SessionLocal
@@ -546,7 +546,11 @@ async def run_document_task_async(task_id: str) -> None:
         pdf_document = suffix == ".pdf"
         content_list_document = suffix in {".docx", ".doc"}
         local_document = is_local_document_suffix(suffix) and not content_list_document
-        expected_model = model_fingerprint(cfg)
+        expected_model = (
+            docx_model_fingerprint(cfg)
+            if content_list_document
+            else model_fingerprint(cfg)
+        )
         expected_pipeline = (
             PDF_TRANS_PIPELINE_VERSION if pdf_document
             else DOCUMENT_CONTENT_LIST_PIPELINE_VERSION if content_list_document
