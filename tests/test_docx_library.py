@@ -239,6 +239,29 @@ def _content_list_boundaries(monkeypatch, *, cancel_at: str = "", fail_at: str =
     return calls
 
 
+def test_content_list_untranslated_count_cross_checks_manifest_and_adapter_stats():
+    comparison = {
+        "units": [{
+            "type": "table",
+            "source_content": "Tag\tService",
+            "translation_status": "success",
+            "structured_content": {"fallback_cell_count": 1},
+        }]
+    }
+
+    assert worker._content_list_untranslated_count(
+        comparison, {"fallback_count": 1},
+    ) == 1
+    with pytest.raises(ValueError, match="fallback 统计"):
+        worker._content_list_untranslated_count(
+            comparison, {"fallback_count": 0},
+        )
+    with pytest.raises(ValueError, match="fallback 统计"):
+        worker._content_list_untranslated_count(
+            comparison, {"fallback_count": True},
+        )
+
+
 async def _fake_translate(source, output, *, report_path, progress, cancelled, **_kwargs):
     progress("解析文档", 1, 2)
     if cancelled():

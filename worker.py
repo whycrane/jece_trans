@@ -482,6 +482,38 @@ def _document_ir_from_comparison_manifest(
     )
 
 
+def _content_list_untranslated_count(comparison: dict, local_stats: dict) -> int:
+    """Cross-check private adapter fallback totals against the public projection."""
+    units = comparison.get("units")
+    if not isinstance(units, list):
+        raise ValueError("DOCX 对比清单统计无效")
+    unit_failures = sum(
+        unit.get("translation_status") not in {"success", "skipped"}
+        for unit in units
+        if isinstance(unit, dict)
+        and (unit.get("source_content") or unit.get("type") == "table")
+    )
+    projected_fallback_cells = 0
+    for unit in units:
+        if not isinstance(unit, dict) or unit.get("type") != "table":
+            continue
+        structured = unit.get("structured_content")
+        if not isinstance(structured, dict):
+            raise ValueError("DOCX 表格 fallback 统计无效")
+        count = structured.get("fallback_cell_count", 0)
+        if type(count) is not int or count < 0:
+            raise ValueError("DOCX 表格 fallback 统计无效")
+        projected_fallback_cells += count
+    raw_fallback_cells = local_stats.get("fallback_count", 0)
+    if (
+        type(raw_fallback_cells) is not int
+        or raw_fallback_cells < 0
+        or raw_fallback_cells != projected_fallback_cells
+    ):
+        raise ValueError("DOCX 表格 fallback 统计无效")
+    return unit_failures + projected_fallback_cells
+
+
 async def _settle_document_exports(*operations):
     """Wait for every exporter thread before propagating the first failure."""
     results = await asyncio.gather(*operations, return_exceptions=True)
@@ -678,15 +710,7 @@ async def run_document_task_async(task_id: str) -> None:
             translated_path = out_dir / "translated_ir.json"
             translated.save(translated_path)
             local_stats = asdict(local_translation.stats)
-            unit_failures = sum(
-                unit["translation_status"] not in {"success", "skipped"}
-                for unit in comparison["units"]
-                if unit["source_content"] or unit["type"] == "table"
-            )
-            raw_fallback_cells = local_stats.get("fallback_count", 0)
-            if type(raw_fallback_cells) is not int or raw_fallback_cells < 0:
-                raise ValueError("DOCX 表格 fallback 统计无效")
-            untranslated = unit_failures + raw_fallback_cells
+            untranslated = _content_list_untranslated_count(comparison, local_stats)
             stats = {
                 "total": len(comparison["units"]),
                 "untranslated": untranslated,
