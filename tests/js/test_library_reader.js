@@ -126,6 +126,8 @@ test("partial successful table keeps translated rows and shows its bounded warni
   assert.deepEqual(block.structured_content.translated_rows, [["位号","Service"]]);
   assert.equal(comparisonWarning(block), "表格有 1 个单元格未翻译，已保留原文");
   assert.equal(isRiskBlock(block), true);
+  const fallbackHtml = renderManifestText({units:[unit]});
+  assert.match(fallbackHtml, /表格有 1 个单元格未翻译，已保留原文/);
 });
 
 test("legacy equations retain the supplied formula formatter", () => {

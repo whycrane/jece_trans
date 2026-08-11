@@ -111,6 +111,22 @@ def test_manifest_schema_bool_and_failed_structured_translations_are_rejected_or
     assert not any(key.startswith("translated_") for key in projected["structured_content"])
 
 
+def test_pdf_manifest_rejects_docx_only_partial_table_metadata(tmp_path):
+    path = tmp_path / "comparison_manifest.json"
+    manifest = _manifest()
+    manifest["units"][0]["structured_content"].update({
+        "translation_partial": True,
+        "success_cell_count": 1,
+        "fallback_cell_count": 1,
+    })
+    path.write_text(json.dumps(manifest), encoding="utf-8")
+
+    with pytest.raises(document_api.HTTPException) as caught:
+        document_api.public_comparison_manifest(path, "doc", "version")
+
+    assert caught.value.status_code == 404
+
+
 def test_manifest_rejects_empty_duplicate_ids_and_broken_semantic_associations(tmp_path):
     root = tmp_path / "version"; root.mkdir(); path = root / "comparison_manifest.json"
     for invalid in ("", "bad/id"):

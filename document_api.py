@@ -846,10 +846,12 @@ def public_comparison_manifest(
                 translated = ""
             asset = _safe_relative_path(item.get("asset_ref"))
             structured = _manifest_structured(item.get("structured_content"), page_count)
+            partial_fields = {
+                "translation_partial", "success_cell_count", "fallback_cell_count",
+            }
+            if source_kind == "pdf" and partial_fields & set(structured):
+                raise ValueError
             if source_kind in {"docx", "doc"} and unit_type == "table":
-                partial_fields = {
-                    "translation_partial", "success_cell_count", "fallback_cell_count",
-                }
                 present_partial_fields = partial_fields & set(structured)
                 if present_partial_fields:
                     if present_partial_fields != partial_fields or status != "success":

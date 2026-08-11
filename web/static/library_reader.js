@@ -18,7 +18,8 @@
     return units.map(unit=>{
       const status=String(unit?.translation_status||"unknown"),failed=["failed","pending","unknown"].includes(status);
       const translation=failed?"翻译失败，未提供译文":status==="success"?String(unit?.translated_content||""):String(unit?.source_content||"");
-      return `<section class="ir-block" data-source-pages="${sourcePageForUnit(unit)}"><p class="zh">${esc(translation)}</p><p class="en">${esc(unit?.source_content||"")}</p></section>`;
+      const warning=status==="success"?comparisonWarning(unit):"";
+      return `<section class="ir-block" data-source-pages="${sourcePageForUnit(unit)}"><p class="zh">${esc(translation)}</p><p class="en">${esc(unit?.source_content||"")}</p>${warning?`<small class="ir-warning">${esc(warning)}</small>`:""}</section>`;
     }).join("");
   }
 
