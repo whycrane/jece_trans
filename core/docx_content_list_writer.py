@@ -368,7 +368,10 @@ def _validate_items(items: list[dict], snapshot: dict, baseline: list[dict], sou
                 for cell, translated in zip(flat_cells, flat_translated):
                     scan_items = table_scans.get(cell["source_id"], ())
                     if translated != cell.get("text", ""):
-                        if len(scan_items) != 1:
+                        if (
+                            cell.get("writeback_safe") is not True
+                            or len(scan_items) != 1
+                        ):
                             raise ValueError("DOCX 表格单元格无法安全回写")
                         replacements[scan_items[0].id] = translated
     if set(seen) != set(expected):

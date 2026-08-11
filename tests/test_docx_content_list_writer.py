@@ -50,6 +50,16 @@ def _source_docx(path: Path) -> Path:
     return path
 
 
+def _mixed_table_docx(path: Path) -> Path:
+    document = Document()
+    table = document.add_table(rows=1, cols=2)
+    table.cell(0, 0).text = "English description"
+    table.cell(0, 0).add_paragraph("FC-101")
+    table.cell(0, 1).text = "Service English"
+    document.save(path)
+    return path
+
+
 def _translated_items(source: Path, work_dir: Path) -> tuple[list[dict], Path]:
     built = build_docx_content_list(source, work_dir)
     items = copy.deepcopy(list(built.items))
@@ -221,6 +231,77 @@ def test_writer_rejects_multi_paragraph_table_cell_and_change_after_anchor_read(
     destination = Path("existing.docx"); destination.write_bytes(b"old")
     with pytest.raises(ValueError, match="表格单元格"):
         write_translated_docx(source, items, snapshot, destination)
+    assert destination.read_bytes() == b"old"
+
+
+def test_writer_falls_back_only_ambiguous_cell_and_never_duplicates_marker(
+    tmp_path: Path, monkeypatch,
+):
+    monkeypatch.chdir(tmp_path)
+    source = _mixed_table_docx(tmp_path / "source.docx")
+    built = build_docx_content_list(source, tmp_path / "work")
+    items = copy.deepcopy(list(built.items))
+    table = next(item for item in items if item["type"] == "table")
+    first, second = table["rows"][0]["cells"]
+    assert first["writeback_safe"] is False
+    assert second["writeback_safe"] is True
+    table.update(
+        translation_status="success",
+        translated_table_body=table["table_body"].replace(
+            "Service English", "介质说明"
+        ),
+        table_translation_partial=True,
+        table_translation_success_cell_count=1,
+        table_translation_fallback_cell_count=1,
+        table_translation_fallbacks=[{
+            "cell_id": "cell-0001",
+            "error": "单元格无法安全回写，已保留原文",
+        }],
+    )
+    for item in items:
+        item.setdefault("translation_status", "skipped")
+
+    output = write_translated_docx(
+        source, items, built.snapshot_path, Path("translated.docx")
+    )
+    rendered = Document(output)
+    values = [
+        paragraph.text
+        for cell in rendered.tables[0].rows[0].cells
+        for paragraph in cell.paragraphs
+    ]
+    assert values.count("FC-101") == 1
+    assert "English description" in values
+    assert "介质说明" in values
+
+
+def test_writer_rejects_changed_unsafe_cell_even_with_one_translatable_scan_item(
+    tmp_path: Path, monkeypatch,
+):
+    monkeypatch.chdir(tmp_path)
+    source = _mixed_table_docx(tmp_path / "source.docx")
+    built = build_docx_content_list(source, tmp_path / "work")
+    items = copy.deepcopy(list(built.items))
+    table = next(item for item in items if item["type"] == "table")
+    table.update(
+        translation_status="success",
+        translated_table_body=table["table_body"].replace(
+            "English description FC-101", "中文说明 FC-101"
+        ),
+    )
+    for item in items:
+        item.setdefault("translation_status", "skipped")
+    destination = Path("existing.docx")
+    destination.write_bytes(b"old")
+
+    with pytest.raises(ValueError, match="表格单元格"):
+        write_translated_docx(source, items, built.snapshot_path, destination)
+
+    assert destination.read_bytes() == b"old"
+
+    table["rows"][0]["cells"][0]["writeback_safe"] = True
+    with pytest.raises(ValueError, match="快照源内容"):
+        write_translated_docx(source, items, built.snapshot_path, destination)
     assert destination.read_bytes() == b"old"
 
 
