@@ -1,6 +1,10 @@
 (() => {
   const esc=s=>String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
   const structured=b=>(b.structured_content&&typeof b.structured_content==="object")?b.structured_content:{};
+  const comparisonWarning=block=>{
+    const warnings=Array.isArray(block?.warnings)?block.warnings:[];
+    return warnings.length?String(warnings[0]).slice(0,512):"";
+  };
 
   function sourcePageForUnit(unit){
     const pages=Array.isArray(unit?.source_pages)?unit.source_pages:[];
@@ -87,6 +91,8 @@
           if(typeof block.asset_ref==="string"&&block.asset_ref.startsWith(assetPrefix)&&!block.asset_ref.split("/").includes("..")){const image=document.createElement("img");image.src=block.asset_ref;image.alt=String(block.source_content||"原始图片");image.loading="lazy";item.append(image);}pair(item,block.translation,block.source_content,failed);
         }else {pair(item,block.translation,block.source_content,failed);}
         if(fallback){const warning=document.createElement("small");warning.className="ir-warning";warning.textContent=(block.warnings||[])[0]||"翻译未完成，已保留原文";item.append(warning);}
+        const warningText=comparisonWarning(block);
+        if(warningText&&status==="success"){const warning=document.createElement("small");warning.className="ir-warning";warning.textContent=warningText;item.append(warning);}
         const button=document.createElement("button");button.type="button";button.className="reader-source-link";button.textContent=manifest.source_kind==="pdf"?"查看原页":"查看原文";item.append(button);section.append(item);
       }
       flow.append(section);
@@ -269,7 +275,7 @@
   }
 
   if(typeof module!=="undefined"&&module.exports){
-    module.exports={banner,isRiskBlock,shouldHideBlock,createRenderer,createPdfSynchronizer,connectPageSync,bindBlockClicks,bindManifestCrossPane,sourcePageForUnit,renderManifestText,comparisonAsReaderData,isComparisonManifest,createPaneController};
+    module.exports={banner,isRiskBlock,shouldHideBlock,createRenderer,createPdfSynchronizer,connectPageSync,bindBlockClicks,bindManifestCrossPane,sourcePageForUnit,renderManifestText,comparisonAsReaderData,isComparisonManifest,createPaneController,comparisonWarning};
     return;
   }
 

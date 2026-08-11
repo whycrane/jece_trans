@@ -238,6 +238,60 @@ def _translated_rows(value: Any, source_rows: list[list[str]]) -> list[list[str]
     return parser.rows
 
 
+def _table_partial_metadata(
+    item: dict[str, Any],
+    source_rows: list[list[str]],
+    translated_rows: list[list[str]],
+) -> tuple[int, int] | None:
+    names = {
+        "table_translation_partial",
+        "table_translation_success_cell_count",
+        "table_translation_fallback_cell_count",
+        "table_translation_fallbacks",
+    }
+    present = names & set(item)
+    if not present:
+        return None
+    if present != names:
+        raise DocumentComparisonError("表格部分翻译元数据无效")
+    partial = item["table_translation_partial"]
+    success_count = item["table_translation_success_cell_count"]
+    fallback_count = item["table_translation_fallback_cell_count"]
+    fallbacks = item["table_translation_fallbacks"]
+    cell_count = sum(len(row) for row in source_rows)
+    if (
+        type(partial) is not bool
+        or type(success_count) is not int
+        or type(fallback_count) is not int
+        or success_count < 0
+        or fallback_count < 0
+        or success_count + fallback_count > cell_count
+        or partial != (fallback_count > 0)
+        or not isinstance(fallbacks, list)
+        or len(fallbacks) != fallback_count
+    ):
+        raise DocumentComparisonError("表格部分翻译元数据无效")
+    expected_ids = {f"cell-{index:04d}" for index in range(1, cell_count + 1)}
+    flat_source = [cell for row in source_rows for cell in row]
+    flat_translated = [cell for row in translated_rows for cell in row]
+    seen: set[str] = set()
+    for fallback in fallbacks:
+        if (
+            not isinstance(fallback, dict)
+            or set(fallback) != {"cell_id", "error"}
+            or fallback.get("cell_id") not in expected_ids
+            or fallback["cell_id"] in seen
+            or not isinstance(fallback.get("error"), str)
+            or not fallback["error"].strip()
+        ):
+            raise DocumentComparisonError("表格部分翻译元数据无效")
+        ordinal = int(fallback["cell_id"].removeprefix("cell-"))
+        if flat_translated[ordinal - 1] != flat_source[ordinal - 1]:
+            raise DocumentComparisonError("表格 fallback 单元格未保留原文")
+        seen.add(fallback["cell_id"])
+    return (success_count, fallback_count) if partial else None
+
+
 def _asset(value: Any) -> tuple[str, dict[str, str]]:
     if not isinstance(value, str) or value != value.strip() or "\\" in value:
         raise DocumentComparisonError("图片资源引用无效")
@@ -307,6 +361,7 @@ def build_document_comparison_manifest(
         structured: dict[str, Any] = {"source_anchor": anchor, "story_index": story_index}
         asset_ref = ""
         translated_content = ""
+        warnings = _warning(status)
 
         if kind == "text":
             source_content = _safe_text(item.get("text"), "来源文本")
@@ -341,8 +396,28 @@ def build_document_comparison_manifest(
             source_rows = _source_rows(item, seen_ids)
             structured["source_rows"] = source_rows
             source_content = "\n".join("\t".join(row) for row in source_rows)
+            if status != "success" and any(
+                key.startswith("table_translation_") for key in item
+            ):
+                raise DocumentComparisonError("非成功表格不能包含部分翻译元数据")
             if status == "success":
-                structured["translated_rows"] = _translated_rows(item.get("translated_table_body"), source_rows)
+                translated_rows = _translated_rows(
+                    item.get("translated_table_body"), source_rows
+                )
+                structured["translated_rows"] = translated_rows
+                partial = _table_partial_metadata(
+                    item, source_rows, translated_rows
+                )
+                if partial is not None:
+                    success_count, fallback_count = partial
+                    structured.update({
+                        "translation_partial": True,
+                        "success_cell_count": success_count,
+                        "fallback_cell_count": fallback_count,
+                    })
+                    warnings = [
+                        f"表格有 {fallback_count} 个单元格未翻译，已保留原文"
+                    ]
         elif kind == "equation":
             unit_type = "equation"
             source_content = _safe_text(item.get("formula_text"), "公式显示文本", allow_empty=False)
@@ -367,7 +442,7 @@ def build_document_comparison_manifest(
             "source_content": source_content,
             "translated_content": translated_content,
             "translation_status": status,
-            "warnings": _warning(status),
+            "warnings": warnings,
             "asset_ref": asset_ref,
             "structured_content": structured,
         })

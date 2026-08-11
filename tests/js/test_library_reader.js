@@ -5,7 +5,7 @@ const assert = require("node:assert/strict");
 const {
   sourcePageForUnit, createPdfSynchronizer, renderManifestText, createPaneController,
   comparisonAsReaderData, isComparisonManifest,
-  bindManifestCrossPane, isRiskBlock,
+  bindManifestCrossPane, isRiskBlock, comparisonWarning,
 } = require("../../web/static/library_reader.js");
 
 test("comparison unit uses the first one-based source page", () => {
@@ -110,6 +110,22 @@ test("skipped and fallback units preserve source semantics without false failure
   assert.match(html, /Flow meter/);
   assert.equal(isRiskBlock({translation_status:"skipped",warnings:[]}), false);
   assert.equal(isRiskBlock({translation_status:"fallback",warnings:["翻译未完成，已保留原文"]}), true);
+});
+
+test("partial successful table keeps translated rows and shows its bounded warning", () => {
+  const unit = {
+    type:"table", translation_status:"success",
+    warnings:["表格有 1 个单元格未翻译，已保留原文"],
+    structured_content:{
+      source_rows:[["Tag","Service"]],
+      translated_rows:[["位号","Service"]],
+      translation_partial:true, success_cell_count:1, fallback_cell_count:1,
+    },
+  };
+  const block = comparisonAsReaderData({source_kind:"docx",page_count:1,units:[unit]}).blocks[0];
+  assert.deepEqual(block.structured_content.translated_rows, [["位号","Service"]]);
+  assert.equal(comparisonWarning(block), "表格有 1 个单元格未翻译，已保留原文");
+  assert.equal(isRiskBlock(block), true);
 });
 
 test("legacy equations retain the supplied formula formatter", () => {

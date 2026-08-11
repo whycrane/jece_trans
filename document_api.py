@@ -731,6 +731,17 @@ def _manifest_structured(value: object, page_count: int) -> dict:
             if not isinstance(rows, list) or len(rows) > 512:
                 raise ValueError
             output[name] = [_manifest_strings(row, maximum=512) for row in rows]
+    if "translation_partial" in value:
+        partial = value["translation_partial"]
+        if type(partial) is not bool:
+            raise ValueError
+        output["translation_partial"] = partial
+    for name in ("success_cell_count", "fallback_cell_count"):
+        if name in value:
+            count = value[name]
+            if type(count) is not int or count < 0:
+                raise ValueError
+            output[name] = count
     for name in ("caption", "translated_caption", "footnote", "translated_footnote"):
         if name in value:
             output[name] = _manifest_strings(value[name])
@@ -788,7 +799,10 @@ def public_comparison_manifest(
                 "source_anchor", "story_index", "story_kind",
                 "associated_source_id", "association_kind",
             },
-            "table": {"source_anchor", "story_index", "source_rows", "translated_rows"},
+            "table": {
+                "source_anchor", "story_index", "source_rows", "translated_rows",
+                "translation_partial", "success_cell_count", "fallback_cell_count",
+            },
             "equation": {"source_anchor", "story_index", "formula"},
             "image": {"source_anchor", "story_index", "image"},
         }
@@ -832,6 +846,53 @@ def public_comparison_manifest(
                 translated = ""
             asset = _safe_relative_path(item.get("asset_ref"))
             structured = _manifest_structured(item.get("structured_content"), page_count)
+            if source_kind in {"docx", "doc"} and unit_type == "table":
+                partial_fields = {
+                    "translation_partial", "success_cell_count", "fallback_cell_count",
+                }
+                present_partial_fields = partial_fields & set(structured)
+                if present_partial_fields:
+                    if present_partial_fields != partial_fields or status != "success":
+                        raise ValueError
+                    partial = structured["translation_partial"]
+                    success_count = structured["success_cell_count"]
+                    fallback_count = structured["fallback_cell_count"]
+                    source_rows = structured.get("source_rows")
+                    translated_rows = structured.get("translated_rows")
+                    cell_count = (
+                        sum(len(row) for row in source_rows)
+                        if isinstance(source_rows, list) else -1
+                    )
+                    same_shape = (
+                        isinstance(translated_rows, list)
+                        and [len(row) for row in translated_rows]
+                        == [len(row) for row in source_rows]
+                    )
+                    unchanged_count = (
+                        sum(
+                            source_cell == translated_cell
+                            for source_row, translated_row in zip(
+                                source_rows, translated_rows
+                            )
+                            for source_cell, translated_cell in zip(
+                                source_row, translated_row
+                            )
+                        )
+                        if same_shape else -1
+                    )
+                    expected_warning = (
+                        f"表格有 {fallback_count} 个单元格未翻译，已保留原文"
+                    )
+                    if (
+                        partial is not True
+                        or fallback_count <= 0
+                        or success_count + fallback_count > cell_count
+                        or fallback_count > unchanged_count
+                        or warnings != [expected_warning]
+                    ):
+                        raise ValueError
+                elif status == "success" and warnings:
+                    raise ValueError
             if source_kind in {"docx", "doc"} and unit_type == "image":
                 image = structured.get("image", {})
                 suffix = Path(asset).suffix.casefold()

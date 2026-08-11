@@ -6,6 +6,7 @@ import json
 
 import pytest
 from docx import Document
+from fastapi import HTTPException
 
 import document_api
 from core.document_comparison import (
@@ -112,6 +113,90 @@ def test_builds_path_free_stable_anchor_manifest_with_structured_metadata():
     rendered = json.dumps(manifest, ensure_ascii=False)
     assert "package_part" not in rendered
     assert "/Users/" not in rendered and "model_response" not in rendered
+
+
+def _partial_table_items() -> list[dict]:
+    table = copy.deepcopy(_items()[1])
+    table.update(
+        translated_table_body=(
+            "<table><tbody><tr><td>位号</td><td>Service</td></tr></tbody></table>"
+        ),
+        table_translation_partial=True,
+        table_translation_success_cell_count=1,
+        table_translation_fallback_cell_count=1,
+        table_translation_fallbacks=[{
+            "cell_id": "cell-0002",
+            "error": "单元格翻译失败，已保留原文",
+        }],
+    )
+    return [table]
+
+
+def test_partial_table_keeps_translated_rows_and_exposes_only_bounded_counts(
+    tmp_path,
+):
+    manifest = _build(_partial_table_items())
+    unit = manifest["units"][0]
+
+    assert unit["translation_status"] == "success"
+    assert unit["structured_content"]["translated_rows"] == [["位号", "Service"]]
+    assert unit["structured_content"]["translation_partial"] is True
+    assert unit["structured_content"]["success_cell_count"] == 1
+    assert unit["structured_content"]["fallback_cell_count"] == 1
+    assert unit["warnings"] == ["表格有 1 个单元格未翻译，已保留原文"]
+    assert "单元格翻译失败" not in json.dumps(manifest, ensure_ascii=False)
+
+    path = tmp_path / "comparison_manifest.json"
+    path.write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+    public = document_api.public_comparison_manifest(
+        path, "doc", "version", expected_source_kind="docx",
+    )
+    public_table = public["units"][0]
+    assert public_table["structured_content"]["translated_rows"] == [
+        ["位号", "Service"]
+    ]
+    assert public_table["structured_content"]["fallback_cell_count"] == 1
+    rendered = json.dumps(public_table, ensure_ascii=False)
+    assert "table_translation_fallbacks" not in rendered
+    assert "error" not in rendered
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        lambda value: value.__setitem__("translation_partial", "yes"),
+        lambda value: value.__setitem__("fallback_cell_count", -1),
+        lambda value: value.__setitem__("fallback_cell_count", 3),
+        lambda value: value.__setitem__("translation_partial", False),
+        lambda value: value.__setitem__("success_cell_count", 2),
+        lambda value: value.__setitem__(
+            "translated_rows", [["位号", "介质"]]
+        ),
+        lambda value: value.__setitem__("private_partial_detail", "hidden"),
+    ],
+)
+def test_public_manifest_rejects_invalid_partial_table_metadata(
+    tmp_path, mutate,
+):
+    manifest = _build(_partial_table_items())
+    mutate(manifest["units"][0]["structured_content"])
+    path = tmp_path / "comparison_manifest.json"
+    path.write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+
+    with pytest.raises(HTTPException) as caught:
+        document_api.public_comparison_manifest(
+            path, "doc", "version", expected_source_kind="docx",
+        )
+
+    assert caught.value.status_code == 404
+
+
+def test_private_manifest_rejects_fallback_id_that_does_not_preserve_source_cell():
+    items = _partial_table_items()
+    items[0]["table_translation_fallbacks"][0]["cell_id"] = "cell-0001"
+
+    with pytest.raises(DocumentComparisonError, match="保留原文"):
+        _build(items)
 
 
 def test_real_docx_adapter_source_id_is_deterministically_opaque_and_accepted(tmp_path):
