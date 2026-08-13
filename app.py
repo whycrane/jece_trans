@@ -210,32 +210,70 @@ async def _cleanup_loop() -> None:
 # ===================== 普通用户：翻译 =====================
 def _page_ctx(active: str) -> dict:
     cfg = config_store.get()
+    profile = get_profile("translation_model", cfg)
     status = _model_status(cfg)
     return {
         "mock": cfg["use_mock"],
-        "model": cfg["model"],
+        "model": profile.get("model", ""),
         "model_status": status,
         "active": active,
     }
 
 
 def _model_status(cfg: dict) -> dict:
-    """Human-facing connection state. Configuration alone never means connected."""
+    """Summarize verified translation capabilities for the global sidebar."""
     if cfg.get("use_mock"):
-        return {"key": "mock", "label": "MOCK", "class": "mock", "detail": "当前使用占位译文"}
-    if not (cfg.get("base_url") or "").strip() or not (cfg.get("model") or "").strip():
-        return {"key": "missing", "label": "未配置", "class": "missing", "detail": "缺少网关地址或模型"}
-    status = cfg.get("connection_status") or "unverified"
+        return {
+            "key": "mock",
+            "label": "MOCK",
+            "class": "mock",
+            "detail": "当前使用占位译文",
+        }
+    profile = get_profile("translation_model", cfg)
+    if (
+        not profile.get("enabled")
+        or not (profile.get("base_url") or "").strip()
+        or not (profile.get("model") or "").strip()
+    ):
+        return {
+            "key": "missing",
+            "label": "未配置",
+            "class": "missing",
+            "detail": "翻译模型未启用或缺少网关地址、模型名称",
+        }
+    view = config_store.service_test_view(
+        "translation_model",
+        _capability_fingerprint_profile("translation_model", cfg),
+        cfg,
+    )
+    status = view["status"]
     if status == "connected":
-        return {"key": "connected", "label": "已连接", "class": "connected", "detail": "最近一次测试成功"}
+        return {
+            "key": "connected",
+            "label": "测试通过",
+            "class": "connected",
+            "detail": "最近一次模型连接与英译中测试均通过",
+        }
+    if status == "partial":
+        return {
+            "key": "partial",
+            "label": "部分通过",
+            "class": "unverified",
+            "detail": "最近一次测试仅部分通过，请在管理员配置中完成全部测试",
+        }
     if status == "failed":
         return {
             "key": "failed",
-            "label": "连接失败",
+            "label": "测试失败",
             "class": "failed",
-            "detail": cfg.get("connection_error") or "最近一次测试失败",
+            "detail": "最近一次翻译模型能力测试未通过",
         }
-    return {"key": "unverified", "label": "未验证", "class": "unverified", "detail": "保存后尚未测试连接"}
+    return {
+        "key": "unverified",
+        "label": "未验证",
+        "class": "unverified",
+        "detail": "当前配置尚未完成模型连接与英译中测试",
+    }
 
 
 @app.get("/", response_class=HTMLResponse)

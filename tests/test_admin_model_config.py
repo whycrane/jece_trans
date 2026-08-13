@@ -937,6 +937,113 @@ def test_runtime_resolution_drops_persisted_retired_workflow_fields(tmp_path, mo
     assert "four_model_workflow" in json.loads(path.read_text(encoding="utf-8"))
 
 
+def _sidebar_translation_cfg() -> dict:
+    return {
+        "use_mock": False,
+        "temperature": 0.2,
+        "json_mode": False,
+        "base_url": "http://retired/v1",
+        "model": "retired-model",
+        "connection_status": "connected",
+        "connection_error": "",
+        "model_profiles": {
+            "translation_model": {
+                "enabled": True,
+                "base_url": "http://translation/v1",
+                "api_key": "secret",
+                "model": "canonical-model",
+                "timeout": 60,
+                "concurrency": 2,
+                "enable_thinking": False,
+            },
+        },
+        "service_test_results": {},
+    }
+
+
+def _sidebar_cfg_with_results(capabilities: dict[str, str]) -> dict:
+    cfg = _sidebar_translation_cfg()
+    fingerprint_profile = app_module._capability_fingerprint_profile(
+        "translation_model", cfg
+    )
+    cfg["service_test_results"] = {
+        "translation_model": {
+            "fingerprint": config_store.service_fingerprint(fingerprint_profile),
+            "capabilities": {
+                capability: {
+                    "status": status,
+                    "latency_ms": 1,
+                    "tested_at": "2026-08-13T00:00:00+00:00",
+                    "error": "private failure detail" if status == "failed" else "",
+                }
+                for capability, status in capabilities.items()
+            },
+        }
+    }
+    return cfg
+
+
+@pytest.mark.parametrize(
+    ("capabilities", "expected"),
+    [
+        (
+            {"connectivity": "connected", "translation": "connected"},
+            ("connected", "测试通过", "connected"),
+        ),
+        ({"connectivity": "connected"}, ("partial", "部分通过", "unverified")),
+        (
+            {"connectivity": "failed", "translation": "failed"},
+            ("failed", "测试失败", "failed"),
+        ),
+        ({}, ("unverified", "未验证", "unverified")),
+    ],
+)
+def test_sidebar_uses_canonical_translation_capability_status(capabilities, expected):
+    cfg = _sidebar_cfg_with_results(capabilities)
+
+    status = app_module._model_status(cfg)
+
+    assert (status["key"], status["label"], status["class"]) == expected
+    assert "retired" not in status["detail"]
+    assert "private failure detail" not in status["detail"]
+
+
+def test_sidebar_invalidates_results_for_a_changed_translation_profile():
+    cfg = _sidebar_cfg_with_results({
+        "connectivity": "connected",
+        "translation": "connected",
+    })
+    cfg["model_profiles"]["translation_model"]["model"] = "changed-model"
+
+    assert app_module._model_status(cfg)["key"] == "unverified"
+
+
+def test_sidebar_page_context_uses_the_canonical_translation_model(monkeypatch):
+    cfg = _sidebar_cfg_with_results({
+        "connectivity": "failed",
+        "translation": "failed",
+    })
+    monkeypatch.setattr(app_module.config_store, "get", lambda: cfg)
+
+    context = app_module._page_ctx("admin")
+
+    assert context["model"] == "canonical-model"
+    assert context["model_status"]["label"] == "测试失败"
+
+
+def test_sidebar_preserves_mock_and_missing_configuration_states():
+    mock_cfg = _sidebar_translation_cfg()
+    mock_cfg["use_mock"] = True
+    disabled_cfg = _sidebar_translation_cfg()
+    disabled_cfg["model_profiles"]["translation_model"]["enabled"] = False
+    incomplete_cfg = _sidebar_translation_cfg()
+    incomplete_cfg["model_profiles"]["translation_model"]["base_url"] = ""
+
+    assert app_module._model_status(mock_cfg)["label"] == "MOCK"
+    assert app_module._model_status(disabled_cfg)["label"] == "未配置"
+    assert app_module._model_status(incomplete_cfg)["label"] == "未配置"
+
+
 def test_legacy_ocr_values_do_not_affect_page_context_or_templates(monkeypatch):
     active = {
         "use_mock": False,
