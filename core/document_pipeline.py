@@ -10,10 +10,16 @@ from pathlib import Path
 import fitz
 
 from core.document_ir import BlockIR, DocumentIR, FallbackEvent, PageIR
+from core.document_quality import requires_chinese
 from core.mineru_client import parse_document, safe_exception_detail
+from core.native_pdf_reconciliation import reconcile_native_pdf_text
+from core.translation_scope import (
+    IMAGE_ONLY_SKIPPED_PAGE,
+    apply_page_translation_dispositions,
+)
 
 
-PDF_MINERU_PIPELINE_VERSION = "mineru-full-document:1"
+PDF_MINERU_PIPELINE_VERSION = "mineru-full-document+native-text+text-only:3"
 # Compatibility for workers and cached task records that still import the old name.
 FOUR_MODEL_PIPELINE_VERSION = PDF_MINERU_PIPELINE_VERSION
 _RENDER_DPI = 150
@@ -54,7 +60,7 @@ async def build_document_ir(
             parser_dir,
             source_hash,
             cfg,
-            effort="high",
+            effort="medium",
             cancelled=cancelled,
         )
     except asyncio.CancelledError:
@@ -76,12 +82,35 @@ async def build_document_ir(
         raise asyncio.CancelledError
     await _report(progress, "整理页码与图片…", 0, metadata.page_count)
     _align_ir_to_pdf(ir, metadata)
-    _promote_mineru_assets(ir, parser_dir, root)
+    await _report(progress, "校验原生文字层…", 0, total)
+    native_stats = await asyncio.to_thread(
+        reconcile_native_pdf_text,
+        ir,
+        source,
+        cancelled=cancelled,
+    )
+    ir.stage_versions["native_text_stats"] = (
+        f"pages={native_stats.pages_with_native_text};"
+        f"chars={native_stats.native_text_chars};"
+        f"corrected={native_stats.corrected_blocks};"
+        f"conflicts={native_stats.protected_token_conflicts}"
+    )
+    await _report(progress, "校验原生文字层…", total, total)
+    promoted_asset_refs = _promote_mineru_assets(ir, parser_dir, root)
     await asyncio.to_thread(
         _classify_and_fill_pages,
         ir,
         source,
         root,
+        cancelled=cancelled,
+    )
+    apply_page_translation_dispositions(ir, requires_translation=requires_chinese)
+    await asyncio.to_thread(
+        _replace_image_only_pages,
+        ir,
+        source,
+        root,
+        promoted_asset_refs=promoted_asset_refs,
         cancelled=cancelled,
     )
     _raise_if_cancelled(cancelled)
@@ -165,9 +194,14 @@ def _align_ir_to_pdf(ir: DocumentIR, metadata: _PdfMetadata) -> None:
     ir.page_profiles = []
 
 
-def _promote_mineru_assets(ir: DocumentIR, parser_dir: Path, out_dir: Path) -> None:
+def _promote_mineru_assets(
+    ir: DocumentIR,
+    parser_dir: Path,
+    out_dir: Path,
+) -> set[str]:
     """Copy trusted normalized MinerU assets into the parse cache asset root."""
     target_root = out_dir / "assets"
+    promoted_refs: set[str] = set()
     for block in ir.blocks:
         if block.source != "mineru" or not block.asset_ref:
             continue
@@ -186,6 +220,8 @@ def _promote_mineru_assets(ir: DocumentIR, parser_dir: Path, out_dir: Path) -> N
         if not target.exists():
             shutil.copy2(source, target)
         block.asset_ref = f"assets/{target.name}"
+        promoted_refs.add(block.asset_ref)
+    return promoted_refs
 
 
 def _classify_and_fill_pages(
@@ -220,7 +256,13 @@ def _classify_and_fill_pages(
         for page_number in failed_pages:
             if cancelled():
                 raise asyncio.CancelledError
-            _append_failed_page(ir, document, page_number, root)
+            _append_failed_page(
+                ir,
+                document,
+                page_number,
+                root,
+                cancelled=cancelled,
+            )
     finally:
         document.close()
 
@@ -230,16 +272,27 @@ def _block_has_usable_content(block: BlockIR, root: Path) -> bool:
         return True
 
     structured = block.structured_content or {}
-    values: list[object] = [block.source_content]
-    values.extend(structured.get("items") or [])
-    values.extend(cell for row in structured.get("rows") or [] for cell in row)
-    values.extend(structured.get("caption") or [])
-    values.extend(structured.get("footnote") or [])
-    values.append(structured.get("formula") or "")
-    values.append(structured.get("latex") or "")
-    values.append(structured.get("analysis") or "")
-    if not (structured.get("rows") or []):
-        values.append(_HTML_TAG_RE.sub("", str(structured.get("html") or "")))
+    values: list[object] = []
+    if block.type in {"title", "paragraph"}:
+        values.append(block.source_content)
+    elif block.type == "equation":
+        values.extend([
+            block.source_content,
+            structured.get("formula") or "",
+            structured.get("latex") or "",
+        ])
+    elif block.type == "list":
+        values.extend(structured.get("items") or [])
+    elif block.type == "table":
+        rows = structured.get("rows") or []
+        values.extend(cell for row in rows for cell in row)
+        values.extend(structured.get("caption") or [])
+        values.extend(structured.get("footnote") or [])
+        if not rows:
+            values.append(_HTML_TAG_RE.sub("", str(structured.get("html") or "")))
+    elif block.type in {"figure", "chart", "drawing"}:
+        values.extend(structured.get("caption") or [])
+        values.extend(structured.get("footnote") or [])
     return any(_is_usable_text(value) for value in values)
 
 
@@ -266,22 +319,23 @@ def _append_failed_page(
     document: fitz.Document,
     page_number: int,
     root: Path,
+    *,
+    cancelled=lambda: False,
 ) -> None:
-    assets = root / "assets"
-    assets.mkdir(parents=True, exist_ok=True)
-    name = f"unparsed-page-{page_number + 1:04d}.png"
-    target = assets / name
-    page = document[page_number]
-    page.get_pixmap(
-        matrix=fitz.Matrix(_RENDER_DPI / 72, _RENDER_DPI / 72),
-        alpha=False,
-    ).save(target)
+    asset_ref = _render_original_page_preview(
+        document,
+        page_number,
+        root,
+        preview_kind="failed",
+        cancelled=cancelled,
+    )
 
     warning = f"第{page_number + 1}页未提取到有效内容，当前显示原始页面，未翻译"
     page_ir = ir.pages[page_number]
     page_ir.parse_status = "failed"
     page_ir.warnings = _unique_strings([*page_ir.warnings, warning])
     orders = [block.order for block in ir.blocks if block.page == page_number]
+    ir.blocks = [block for block in ir.blocks if block.page != page_number]
     ir.blocks.append(BlockIR(
         id=f"p{page_number}-pdf-page-fallback",
         type="figure",
@@ -290,11 +344,150 @@ def _append_failed_page(
         bbox=[0, 0, 1000, 1000],
         source="pdf_page_fallback",
         structured_content={"unparsed_page": True, "caption": []},
-        asset_ref=f"assets/{name}",
+        asset_ref=asset_ref,
         warnings=[warning],
         confidence_level="failed",
         coordinate_space="normalized",
     ))
+
+
+def _replace_image_only_pages(
+    ir: DocumentIR,
+    source: Path,
+    root: Path,
+    *,
+    promoted_asset_refs: set[str] | None = None,
+    cancelled=lambda: False,
+) -> None:
+    skipped_pages = [
+        page
+        for page in ir.pages
+        if (
+            page.translation_disposition == IMAGE_ONLY_SKIPPED_PAGE
+            and page.parse_status != "failed"
+        )
+    ]
+    if not skipped_pages:
+        return
+
+    _raise_if_cancelled(cancelled)
+    warning = "本页仅包含图片内容，按当前文本翻译模式未翻译"
+    previews: list[BlockIR] = []
+    document = fitz.open(source)
+    try:
+        for page_ir in skipped_pages:
+            asset_ref = _render_original_page_preview(
+                document,
+                page_ir.index,
+                root,
+                preview_kind="image_only",
+                cancelled=cancelled,
+            )
+            previews.append(BlockIR(
+                id=f"p{page_ir.index}-pdf-page-scope-skip",
+                type="figure",
+                page=page_ir.index,
+                order=0,
+                bbox=[0, 0, 1000, 1000],
+                source="pdf_page_scope_skip",
+                structured_content={"image_only_page": True, "caption": []},
+                asset_ref=asset_ref,
+                warnings=[warning],
+                confidence_level="high",
+                coordinate_space="normalized",
+            ))
+    finally:
+        document.close()
+
+    _raise_if_cancelled(cancelled)
+    skipped_page_numbers = {page.index for page in skipped_pages}
+    removed_blocks = [
+        block for block in ir.blocks if block.page in skipped_page_numbers
+    ]
+    retained_blocks = [
+        block for block in ir.blocks if block.page not in skipped_page_numbers
+    ]
+    ir.blocks = [*retained_blocks, *previews]
+    _delete_unreferenced_promoted_assets(
+        root,
+        removed_blocks,
+        ir.blocks,
+        promoted_asset_refs or set(),
+    )
+    for page_ir in skipped_pages:
+        page_ir.warnings = _unique_strings([*page_ir.warnings, warning])
+
+
+def _render_original_page_preview(
+    document: fitz.Document,
+    page_number: int,
+    root: Path,
+    *,
+    preview_kind: str,
+    cancelled=lambda: False,
+) -> str:
+    _raise_if_cancelled(cancelled)
+    if not 0 <= page_number < document.page_count:
+        raise IndexError(f"PDF页码超出范围：{page_number}")
+    prefixes = {
+        "failed": "unparsed-page",
+        "image_only": "image-only-page",
+    }
+    try:
+        prefix = prefixes[preview_kind]
+    except KeyError as error:
+        raise ValueError(f"未知原页预览类型：{preview_kind}") from error
+
+    assets = root / "assets"
+    previews = assets / "page-previews"
+    if assets.is_symlink() or previews.is_symlink():
+        raise ValueError("原页预览目录不可使用符号链接")
+    previews.mkdir(parents=True, exist_ok=True)
+    try:
+        previews.resolve().relative_to(root.resolve())
+    except ValueError as error:
+        raise ValueError("原页预览目录必须位于任务输出目录内") from error
+
+    name = f"{prefix}-{page_number + 1:04d}.png"
+    target = previews / name
+    if target.is_symlink():
+        raise ValueError("原页预览文件不可使用符号链接")
+    pixmap = document[page_number].get_pixmap(
+        matrix=fitz.Matrix(_RENDER_DPI / 72, _RENDER_DPI / 72),
+        alpha=False,
+    )
+    _raise_if_cancelled(cancelled)
+    pixmap.save(target)
+    _raise_if_cancelled(cancelled)
+    asset_ref = f"assets/page-previews/{name}"
+    if not _trusted_asset_is_file(root, asset_ref):
+        raise OSError("原页预览未写入可信任务目录")
+    return asset_ref
+
+
+def _delete_unreferenced_promoted_assets(
+    root: Path,
+    removed_blocks: list[BlockIR],
+    retained_blocks: list[BlockIR],
+    promoted_asset_refs: set[str],
+) -> None:
+    removed_refs = {
+        block.asset_ref
+        for block in removed_blocks
+        if block.source == "mineru" and block.asset_ref in promoted_asset_refs
+    }
+    retained_refs = {
+        block.asset_ref for block in retained_blocks if block.asset_ref
+    }
+    for asset_ref in removed_refs - retained_refs:
+        if not _trusted_asset_is_file(root, asset_ref):
+            continue
+        target = (root / asset_ref).resolve(strict=True)
+        try:
+            target.relative_to(root.resolve())
+        except ValueError:
+            continue
+        target.unlink()
 
 
 def _is_usable_text(value: object) -> bool:

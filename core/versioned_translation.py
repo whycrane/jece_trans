@@ -21,7 +21,7 @@ from core.document_quality import is_real_chinese, requires_chinese
 from core.engineering_context import detect_domain, plan_terms
 
 
-PROMPT_VERSION = "document-ir-v3"
+PROMPT_VERSION = "document-ir-v4"
 DOCX_PIPELINE_VERSION = "layout_docx:1"
 DOCX_PROMPT_VERSION = "layout-docx-v1"
 
@@ -142,7 +142,7 @@ async def translate_ir(ir: DocumentIR, progress=None, cancelled=lambda: False,
         for key, value in _unit_contexts(output, slots).items()
     }
     protected = {key: protect(value) for key, value in units.items()}
-    gp, context_stats = await _task_translation_context(units, glossary, cfg)
+    gp, context_stats = await build_task_translation_context(units, glossary, cfg)
     from core.model_profiles import role_limit
     translatable = {
         key: value for key, value in protected.items() if requires_chinese(units[key])
@@ -285,11 +285,11 @@ async def translate_ir(ir: DocumentIR, progress=None, cancelled=lambda: False,
     }
 
 
-async def _task_translation_context(
+async def build_task_translation_context(
     units: dict[str, str], glossary: dict[str, str], cfg: dict
 ) -> tuple[str, dict]:
     base_prompt = build_glossary_prompt(list(units.values()), glossary)
-    if not cfg.get("enable_document_context") or cfg.get("use_mock"):
+    if not units or not cfg.get("enable_document_context") or cfg.get("use_mock"):
         return base_prompt, {
             "domain": {"prompt_profile": "化工通用工程", "confidence": 0.0},
             "term_plan": {"term_count": len(glossary), "conflict_count": 0},

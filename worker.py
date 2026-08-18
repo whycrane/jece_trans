@@ -765,8 +765,20 @@ async def run_document_task_async(task_id: str) -> None:
             no_effective_translation = mineru_total_failure or (
                 int(stats.get("total") or 0) == int(stats.get("untranslated") or 0)
             )
+            profile_counts: dict[str, int] = {}
+            for profile in translated.page_profiles:
+                profile_counts[profile.kind] = profile_counts.get(profile.kind, 0) + 1
             stats.update({
                 "page_summary": page_summary,
+                "native_text_summary": {
+                    "kinds": profile_counts,
+                    "pages_with_text": sum(
+                        1 for profile in translated.page_profiles if profile.text_chars > 0
+                    ),
+                    "text_chars": sum(
+                        profile.text_chars for profile in translated.page_profiles
+                    ),
+                },
                 "mineru_total_failure": mineru_total_failure,
                 "no_effective_translation": no_effective_translation,
             })

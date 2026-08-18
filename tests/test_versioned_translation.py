@@ -1,3 +1,5 @@
+import asyncio
+
 from core.document_ir import BlockIR, DocumentIR, PageIR
 import core.versioned_translation as versioned_translation
 from core.versioned_translation import assign_translation, translation_units
@@ -137,3 +139,25 @@ def test_unit_contexts_exclude_titles_and_paragraphs_from_skipped_pages():
     assert "Allowed section" in combined
     assert "EXCLUDED SECRET TITLE" not in combined
     assert "EXCLUDED OCR PARAGRAPH" not in combined
+
+
+def test_empty_task_context_skips_domain_and_term_planning(monkeypatch):
+    async def unexpected_call(*_args, **_kwargs):
+        raise AssertionError("empty translation scope must not invoke context planning")
+
+    monkeypatch.setattr(versioned_translation, "detect_domain", unexpected_call)
+    monkeypatch.setattr(versioned_translation, "plan_terms", unexpected_call)
+
+    prompt, stats = asyncio.run(
+        versioned_translation.build_task_translation_context(
+            {},
+            {"Pump": "泵"},
+            {"enable_document_context": True, "use_mock": False},
+        )
+    )
+
+    assert prompt == ""
+    assert stats == {
+        "domain": {"prompt_profile": "化工通用工程", "confidence": 0.0},
+        "term_plan": {"term_count": 1, "conflict_count": 0},
+    }

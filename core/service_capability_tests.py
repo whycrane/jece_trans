@@ -160,12 +160,17 @@ def _validate_translation(translated: str) -> str:
     protected = (
         ("P-101", "工程位号 P-101"),
         ("1.6", "数值 1.6"),
-        ("MPa", "单位 MPa"),
     )
     for token, label in protected:
         if token not in translated:
             raise RuntimeError(f"译文未完整保留{label}")
-    return "英译中通过，工程位号、数值和单位保留"
+    # The unit may be translated to its standard Chinese name.  Production
+    # document translation still protects engineering tokens with placeholders;
+    # this capability check should verify translation ability, not reject a
+    # valid “MPa” -> “兆帕” rendering.
+    if "MPa" not in translated and not re.search(r"兆\s*帕", translated):
+        raise RuntimeError("译文未体现压力单位 MPa/兆帕")
+    return "英译中通过，工程位号、数值和压力单位识别正常"
 
 
 def _runtime_translation_test(cfg: dict, capability: str) -> str:
@@ -273,6 +278,8 @@ async def run_capability(
         profile = get_profile(role, normalized)
         error = _safe_capability_error(err)
         safe_exception = RuntimeError(error)
+        # Uvicorn/TestClient logging reconfiguration may disable module loggers;
+        # administrator diagnostics must remain available without exposing secrets.
         logger.disabled = False
         logger.error(
             "管理员服务能力测试失败 service=%s capability=%s model=%s base_url=%s latency_ms=%s",

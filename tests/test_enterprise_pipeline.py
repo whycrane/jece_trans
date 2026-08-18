@@ -129,7 +129,7 @@ def test_new_pdf_worker_routes_only_to_pdf_trans_runtime():
 
 
 def test_translation_prompt_version_tracks_protected_token_retry_contract():
-    assert versioned_translation.PROMPT_VERSION == "document-ir-v3"
+    assert versioned_translation.PROMPT_VERSION == "document-ir-v4"
 
 
 def test_export_never_emits_untrusted_mineru_html(tmp_path: Path):

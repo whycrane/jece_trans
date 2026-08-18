@@ -138,7 +138,7 @@ def test_translation_uses_fixed_english_sample_and_preserves_engineering_tokens(
     )
 
     assert result.ok is True
-    assert result.summary == "英译中通过，工程位号、数值和单位保留"
+    assert result.summary == "英译中通过，工程位号、数值和压力单位识别正常"
     assert [source for source, _cfg_value in client.calls] == [TRANSLATION_SAMPLE]
 
 
@@ -159,7 +159,7 @@ def test_translation_uses_fixed_english_sample_and_preserves_engineering_tokens(
         ),
         ("泵 P-102 的设计压力为 1.6 MPa。", "译文未完整保留工程位号 P-101"),
         ("泵 P-101 的设计压力为 1.7 MPa。", "译文未完整保留数值 1.6"),
-        ("泵 P-101 的设计压力为 1.6 bar。", "译文未完整保留单位 MPa"),
+        ("泵 P-101 的设计压力为 1.6 bar。", "译文未体现压力单位 MPa/兆帕"),
     ],
 )
 def test_translation_rejects_invalid_output_with_safe_error(reply, error):
@@ -178,6 +178,7 @@ def test_translation_rejects_invalid_output_with_safe_error(reply, error):
     "reply",
     [
         "泵 P-101 的设计压力为 1.6 MPa。",
+        "泵P-101的设计压力为1.6兆帕。",
         "P-101 泵浦的设计压力：1.6 MPa。",
         "设计压力为 1.6 MPa 的泵（P-101）。",
     ],
